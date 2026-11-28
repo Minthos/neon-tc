@@ -929,9 +929,14 @@ inline JtcDirectBC7Asset encode_jtc_direct_bc7(const PBRTexture& src, bool hasCh
 
     int maxMips = 1;
     {
-        int w = src.width, h = src.height;
-        int minSize = std::max(4, cfg.plane1_div * 4);
-        while ((w >> maxMips) >= minSize && (h >> maxMips) >= minSize) ++maxMips;
+        int w0 = src.width, h0 = src.height;
+        int w1 = std::max(1, w0 / cfg.plane1_div);
+        int h1 = std::max(1, h0 / cfg.plane1_div);
+        while ((w0 >> maxMips) >= 4 && (h0 >> maxMips) >= 4 &&
+               (w1 >> maxMips) >= 1 && (h1 >> maxMips) >= 1 &&
+               ((w1 >> (maxMips - 1)) > 1 || (h1 >> (maxMips - 1)) > 1)) {
+            ++maxMips;
+        }
     }
     asset.num_mips = maxMips;
 

@@ -350,6 +350,10 @@ inline void encode_bc7_block(const float blk01[16][4], const float chWeights[4],
         for (int i = 0; i < 16; ++i) bw.put(idx[i], i == 0 ? 3 : 4);
         uint8_t cand[16]; bw.store(cand);
         eval_candidate(cand);
+        if (bestErr < 1e-4) {
+            std::memcpy(out, bestBlk, 16);
+            return;
+        }
     }
 
     // --- Candidates 2..13: Mode 5 (4 rot) & Mode 4 (4 rot x 2 idxMode) ---

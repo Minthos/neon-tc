@@ -1,7 +1,10 @@
 #include "bcn_ref.hpp"
 #include "gltf_scene.hpp"
 #include "gpu_jtc8_enc.hpp"
+#include "gpu_jtc_direct_enc.hpp"
 #include "jtc8_codec.hpp"
+#include "jtc_direct.hpp"
+#include "nntc_scene_helper.hpp"
 #include "pbr_gen.hpp"
 #include "scene_shaders.hpp"
 #include "vk_bench.hpp"
@@ -455,13 +458,14 @@ public:
         return mod;
     }
 
-    VkSampler create_sampler(bool aniso, float maxAniso = 16.0f, bool clampEdge = false, bool shadowCmp = false) {
+    VkSampler create_sampler(bool aniso, float maxAniso = 16.0f, bool clampEdge = false, bool shadowCmp = false, float mipLodBias = 0.0f) {
         VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sci.magFilter = VK_FILTER_LINEAR;
         sci.minFilter = VK_FILTER_LINEAR;
         sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
         VkSamplerAddressMode am = clampEdge ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
         sci.addressModeU = am; sci.addressModeV = am; sci.addressModeW = am;
+        sci.mipLodBias = mipLodBias;
         sci.anisotropyEnable = aniso ? VK_TRUE : VK_FALSE;
         sci.maxAnisotropy = aniso ? std::min(maxAniso, props.limits.maxSamplerAnisotropy) : 1.0f;
         sci.maxLod = 16.0f;
@@ -573,14 +577,22 @@ struct SceneSummaryRow {
     double render_mae_avg = 0;
 };
 
+inline std::vector<uint32_t> build_coplanar_surface_ids(const LoadedScene& scene, float cosThresh);
+
 struct RunModeFlags {
     bool run_uncomp = true;
     bool run_bcn = true;
+    bool run_nntc = true;
+    bool run_direct = true;
     bool run_jtc = true;
+    bool msaa4 = false;
+    bool gpu_direct_enc = true;
+    bool nntc_default = false;
 };
 
 // ---------------------------------------------------------------------------
-// Run benchmark (Uncompressed, HW BC1+BC5+BC1, and/or JTC-8ch + LRU) on one scene
+// Run benchmark (Uncompressed, HW BC1+BC5+BC1, NNTC, JTC-Direct-BC7, and/or JTC-8ch + LRU)
+// Supports both 1x and 4x MSAA (2-pass compacted surface-merged visibility buffer)!
 // ---------------------------------------------------------------------------
 inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysicalDevice pd,
                                                         const std::string& scene_name,
@@ -593,9 +605,11 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
     const int SW = 1920, SH = 1080;
     const int SHADOW_DIM = 2048;
     const uint32_t MAX_MISS_PER_MIP = 8192;
+    const bool useMsaa4 = flags.msaa4;
+    const std::string msTag = useMsaa4 ? "msaa4_" : "";
 
     // Stream-encode JTC-8ch directly during scene load when only JTC is requested (keeps host RAM < 2.5 GB at native 4K!)
-    const bool stream_jtc_encode = (!flags.run_uncomp && !flags.run_bcn && flags.run_jtc);
+    const bool stream_jtc_encode = (!flags.run_uncomp && !flags.run_bcn && !flags.run_nntc && !flags.run_direct && flags.run_jtc);
     std::vector<JTC8MaterialEncoded> streamedJtcMats;
     double streamedEncodeSec = 0.0;
 
@@ -678,9 +692,10 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
     vk.upload_buf(bufInds, scene.indices.data(), bufInds.size);
     vk.upload_buf(bufTriMat, scene.tri_mat_id.data(), bufTriMat.size);
 
-    // Upload lightweight 1-ch alpha masks for alpha-masked materials (shared across all 3 modes!)
+    // Upload lightweight 1-ch alpha masks for alpha-masked materials (shared across all modes!)
     VkSampler sampLinear = vk.create_sampler(false);
     VkSampler sampAniso16 = vk.create_sampler(true, 16.0f);
+    VkSampler sampAniso16Bias2 = vk.create_sampler(true, 16.0f, false, false, 2.0f);
     VkSampler sampAniso8Clamp = vk.create_sampler(true, 8.0f, true);
     VkSampler sampShadow = vk.create_sampler(false, 1.0f, true, true);
 
@@ -711,18 +726,38 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
         }
     }
 
-    // Create shared render targets: Shadow Map (2048^2 D32), Vis Buffer (1920x1080 R32UI + D32), Output (1920x1080 RGBA8)
+    // Create shared render targets: Shadow Map (2048^2 D32), Vis Buffer (1x or 4x MSAA), Output (1920x1080 RGBA8)
     auto imgShadow = vk.create_img(SHADOW_DIM, SHADOW_DIM, VK_FORMAT_D32_SFLOAT,
                                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 1, VK_IMAGE_ASPECT_DEPTH_BIT);
     auto imgVis = vk.create_img(SW, SH, VK_FORMAT_R32_UINT,
                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT, 1);
     auto imgDepth = vk.create_img(SW, SH, VK_FORMAT_D32_SFLOAT,
                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 1, VK_IMAGE_ASPECT_DEPTH_BIT);
+    VkSceneCtx::Img imgVisMS{}, imgDepthMS{};
+    VkSceneCtx::Buf bufEdgeMeta{}, bufEdgePx{}, bufTriSurf{};
+    if (useMsaa4) {
+        imgVisMS = vk.create_img(SW, SH, VK_FORMAT_R32_UINT,
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                 1, VK_IMAGE_ASPECT_COLOR_BIT, VK_SAMPLE_COUNT_4_BIT);
+        imgDepthMS = vk.create_img(SW, SH, VK_FORMAT_D32_SFLOAT,
+                                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                   1, VK_IMAGE_ASPECT_DEPTH_BIT, VK_SAMPLE_COUNT_4_BIT);
+        bufEdgeMeta = vk.create_buf(32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        bufEdgePx = vk.create_buf(size_t(SW) * SH * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        auto triSurfIds = build_coplanar_surface_ids(scene, 0.998f);
+        bufTriSurf = vk.create_buf(triSurfIds.size() * sizeof(uint32_t),
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        vk.upload_buf(bufTriSurf, triSurfIds.data(), bufTriSurf.size);
+    }
     auto imgOut = vk.create_img(SW, SH, VK_FORMAT_R8G8B8A8_UNORM,
                                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 1);
     {
         VkCommandBuffer cmd = vk.begin_cmd();
         VkContext::img_barrier(cmd, imgOut.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+        if (useMsaa4)
+            VkContext::img_barrier(cmd, imgVis.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
         vk.end_submit_wait(cmd);
     }
 
@@ -749,10 +784,13 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
     }
     {
         VkAttachmentDescription ads[2]{};
-        ads[0].format = VK_FORMAT_R32_UINT; ads[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        ads[0].format = VK_FORMAT_R32_UINT;
+        ads[0].samples = useMsaa4 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
         ads[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ads[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        ads[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; ads[0].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-        ads[1].format = VK_FORMAT_D32_SFLOAT; ads[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        ads[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ads[0].finalLayout = useMsaa4 ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        ads[1].format = VK_FORMAT_D32_SFLOAT;
+        ads[1].samples = useMsaa4 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
         ads[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; ads[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         ads[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; ads[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         VkAttachmentReference cref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
@@ -764,7 +802,7 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
         rpci.attachmentCount = 2; rpci.pAttachments = ads; rpci.subpassCount = 1; rpci.pSubpasses = &sp;
         VK_CHECK(vkCreateRenderPass(vk.device, &rpci, nullptr, &rpVis));
 
-        VkImageView views[2] = {imgVis.view, imgDepth.view};
+        VkImageView views[2] = {useMsaa4 ? imgVisMS.view : imgVis.view, useMsaa4 ? imgDepthMS.view : imgDepth.view};
         VkFramebufferCreateInfo fbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
         fbci.renderPass = rpVis; fbci.attachmentCount = 2; fbci.pAttachments = views;
         fbci.width = SW; fbci.height = SH; fbci.layers = 1;
@@ -799,7 +837,7 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
     VkPipelineLayout plShadow = VK_NULL_HANDLE, plVis = VK_NULL_HANDLE;
     VkPipeline pipeShadow = VK_NULL_HANDLE, pipeVis = VK_NULL_HANDLE;
     auto build_gfx = [&](const char* vs, const char* fs, VkRenderPass rp, uint32_t pcBytes, bool hasColor,
-                         uint32_t vw, uint32_t vh, VkPipelineLayout& outPl, VkPipeline& outPipe) {
+                         uint32_t vw, uint32_t vh, VkSampleCountFlagBits samples, VkPipelineLayout& outPl, VkPipeline& outPipe) {
         VkShaderModule vm = vk.compile_shader(vs, shaderc_glsl_vertex_shader, "gfx.vert");
         VkShaderModule fm = vk.compile_shader(fs, shaderc_glsl_fragment_shader, "gfx.frag");
         VkPipelineShaderStageCreateInfo stages[2] = {
@@ -826,7 +864,7 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
         rs.lineWidth = 1.0f;
         if (!hasColor) { rs.depthBiasEnable = VK_TRUE; rs.depthBiasConstantFactor = 1.5f; rs.depthBiasSlopeFactor = 1.75f; }
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.rasterizationSamples = samples;
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         ds.depthTestEnable = VK_TRUE; ds.depthWriteEnable = VK_TRUE; ds.depthCompareOp = VK_COMPARE_OP_LESS;
         VkPipelineColorBlendAttachmentState cba{}; cba.colorWriteMask = 0xF;
@@ -847,8 +885,8 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
         vkDestroyShaderModule(vk.device, vm, nullptr);
         vkDestroyShaderModule(vk.device, fm, nullptr);
     };
-    build_gfx(SHADER_SHADOW_VERT, SHADER_SHADOW_FRAG, rpShadow, 72, false, SHADOW_DIM, SHADOW_DIM, plShadow, pipeShadow);
-    build_gfx(SHADER_VIS_VERT, SHADER_VIS_FRAG, rpVis, 76, true, SW, SH, plVis, pipeVis);
+    build_gfx(SHADER_SHADOW_VERT, SHADER_SHADOW_FRAG, rpShadow, 72, false, SHADOW_DIM, SHADOW_DIM, VK_SAMPLE_COUNT_1_BIT, plShadow, pipeShadow);
+    build_gfx(SHADER_VIS_VERT, SHADER_VIS_FRAG, rpVis, 76, true, SW, SH, useMsaa4 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT, plVis, pipeVis);
 
     // Helper to record Shadow + Visibility passes
     Vec3 sunDir = (scene_name == "sponza") ? norm3({0.32f, 0.88f, 0.35f}) : norm3({-0.55f, 0.72f, -0.42f});
@@ -964,13 +1002,115 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
     std::array<std::vector<uint8_t>, 3> refFrames; // frames 0, 30, 59
     int snapIdx[3] = {0, num_frames / 2, num_frames - 1};
 
+    // Optional 4x MSAA 2-Pass Surface-Merging Classifier
+    VkDescriptorSetLayout dslCls = VK_NULL_HANDLE;
+    VkPipelineLayout plCls = VK_NULL_HANDLE;
+    VkPipeline pipeCls = VK_NULL_HANDLE;
+    VkDescriptorSet dsCls = VK_NULL_HANDLE;
+    if (useMsaa4) {
+        make_comp(build_shader_msaa4_classify(), "msaa4_classify.comp", {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        }, 16, dslCls, plCls, pipeCls);
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = vk.descPool; ai.descriptorSetCount = 1; ai.pSetLayouts = &dslCls;
+        VK_CHECK(vkAllocateDescriptorSets(vk.device, &ai, &dsCls));
+        VkDescriptorImageInfo iV{sampLinear, imgVisMS.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo iV1{VK_NULL_HANDLE, imgVis.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo bS{bufTriSurf.buf, 0, VK_WHOLE_SIZE}, bEM{bufEdgeMeta.buf, 0, 32}, bEP{bufEdgePx.buf, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w[5] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsCls, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iV, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsCls, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bS, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsCls, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iV1, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsCls, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bEM, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsCls, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bEP, nullptr},
+        };
+        vkUpdateDescriptorSets(vk.device, 5, w, 0, nullptr);
+    }
+
+    auto record_vis_and_classify = [&](VkCommandBuffer cmd, const FrameUniformsGPU& fu) {
+        record_vis(cmd, fu);
+        if (useMsaa4) {
+            VkContext::compute_barrier(cmd);
+            uint32_t initMeta[8] = {0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
+            vkCmdUpdateBuffer(cmd, bufEdgeMeta.buf, 0, sizeof(initMeta), initMeta);
+            VkMemoryBarrier ub{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            ub.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            ub.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &ub, 0, nullptr, 0, nullptr);
+            struct { uint32_t w, h, stats, pad; } pc{uint32_t(SW), uint32_t(SH), 0u, 0u};
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeCls);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plCls, 0, 1, &dsCls, 0, nullptr);
+            vkCmdPushConstants(cmd, plCls, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cmd, (SW + 15) / 16, (SH + 15) / 16, 1);
+            VkMemoryBarrier cb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            cb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            cb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                                 0, 1, &cb, 0, nullptr, 0, nullptr);
+        }
+    };
+
+    // Fast GPU scan of all 60 flythrough frames to identify exact visible materials (for NNTC encoder)
+    std::vector<uint8_t> visibleMats(numMats, 1);
+    if (flags.run_nntc) {
+        VkDescriptorSetLayout dslMark; VkPipelineLayout plMark; VkPipeline pipeMark;
+        make_comp(useMsaa4 ? SHADER_MARK_VISIBLE_MATS_MS4 : SHADER_MARK_VISIBLE_MATS_1X, "mark_vis.comp", {
+            {0, useMsaa4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        }, 8, dslMark, plMark, pipeMark);
+        auto bufUsed = vk.create_buf(numMats * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        std::vector<uint32_t> zeros(numMats, 0);
+        vk.upload_buf(bufUsed, zeros.data(), bufUsed.size);
+        VkDescriptorSet dsMark;
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = vk.descPool; ai.descriptorSetCount = 1; ai.pSetLayouts = &dslMark;
+        VK_CHECK(vkAllocateDescriptorSets(vk.device, &ai, &dsMark));
+        VkDescriptorImageInfo iV = useMsaa4
+            ? VkDescriptorImageInfo{sampLinear, imgVisMS.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+            : VkDescriptorImageInfo{VK_NULL_HANDLE, imgVis.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo bM{bufTriMat.buf, 0, VK_WHOLE_SIZE}, bU{bufUsed.buf, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w[3] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsMark, 0, 0, 1,
+             useMsaa4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iV, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsMark, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bM, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsMark, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bU, nullptr},
+        };
+        vkUpdateDescriptorSets(vk.device, 3, w, 0, nullptr);
+        for (int fi = 0; fi < num_frames; ++fi) {
+            auto fu = make_frame_u(fi);
+            VkCommandBuffer cmd = vk.begin_cmd();
+            record_vis(cmd, fu);
+            VkContext::compute_barrier(cmd);
+            struct { uint32_t w, h; } pc{uint32_t(SW), uint32_t(SH)};
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeMark);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plMark, 0, 1, &dsMark, 0, nullptr);
+            vkCmdPushConstants(cmd, plMark, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            vkCmdDispatch(cmd, (SW + 15) / 16, (SH + 15) / 16, 1);
+            vk.end_submit_wait(cmd);
+        }
+        vk.download_buf(bufUsed, zeros.data(), bufUsed.size);
+        uint32_t visCnt = 0;
+        for (uint32_t i = 0; i < numMats; ++i) { visibleMats[i] = zeros[i] ? 1 : 0; visCnt += visibleMats[i]; }
+        std::cout << "  [Visible Material Scan] " << visCnt << " / " << numMats << " materials visible across " << num_frames << " flythrough frames\n" << std::flush;
+        vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsMark);
+        vkDestroyPipeline(vk.device, pipeMark, nullptr); vkDestroyPipelineLayout(vk.device, plMark, nullptr); vkDestroyDescriptorSetLayout(vk.device, dslMark, nullptr);
+        vk.destroy_buf(bufUsed);
+    }
+
     // =======================================================================
     // MODE 1 & MODE 2: Hardware PBR Pipeline (Uncompressed RGBA8, then HW BC1+BC5+BC1)
     // =======================================================================
-    VkDescriptorSetLayout dslHw = VK_NULL_HANDLE;
-    VkPipelineLayout plHw = VK_NULL_HANDLE;
-    VkPipeline pipeHw = VK_NULL_HANDLE;
-    make_comp(build_shader_shade_hw_pbr(), "shade_hw_pbr.comp", {
+    VkDescriptorSetLayout dslHw = VK_NULL_HANDLE, dslHwMS = VK_NULL_HANDLE;
+    VkPipelineLayout plHw = VK_NULL_HANDLE, plHwMS = VK_NULL_HANDLE;
+    VkPipeline pipeHw = VK_NULL_HANDLE, pipeHwMS = VK_NULL_HANDLE;
+    make_comp(build_shader_shade_hw_pbr(1), "shade_hw_pbr.comp", {
         {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -982,6 +1122,23 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
         {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     }, 0, dslHw, plHw, pipeHw);
+    if (useMsaa4) {
+        make_comp(build_shader_shade_hw_pbr(2), "shade_hw_pbr_ms4.comp", {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        }, 0, dslHwMS, plHwMS, pipeHwMS);
+    }
 
     auto run_hw_mode = [&](bool use_bcn) {
         std::string modeName = use_bcn ? "HW-BC1+BC5+BC1" : "Uncompressed-RGBA8";
@@ -1103,16 +1260,46 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
         };
         vkUpdateDescriptorSets(vk.device, 10, w, 0, nullptr);
 
+        VkDescriptorSet dsHwMS = VK_NULL_HANDLE;
+        if (useMsaa4) {
+            VkDescriptorSetAllocateInfo ai2{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ai2.descriptorPool = vk.descPool; ai2.descriptorSetCount = 1; ai2.pSetLayouts = &dslHwMS;
+            VK_CHECK(vkAllocateDescriptorSets(vk.device, &ai2, &dsHwMS));
+            VkDescriptorImageInfo iVisMS{sampLinear, imgVisMS.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorBufferInfo bEM{bufEdgeMeta.buf, 0, 32}, bEP{bufEdgePx.buf, 0, VK_WHOLE_SIZE}, bTS{bufTriSurf.buf, 0, VK_WHOLE_SIZE};
+            VkWriteDescriptorSet w2[13] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHwMS, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iVisMS, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHwMS, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bV, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHwMS, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bI, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHwMS, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bM, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHwMS, 4, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHwMS, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iSh, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHwMS, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iOut, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHwMS, 7, 0, numMats, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, iA.data(), nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHwMS, 8, 0, numMats, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, iN.data(), nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHwMS, 9, 0, numMats, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, iO.data(), nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHwMS, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bEM, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHwMS, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bEP, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHwMS, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bTS, nullptr},
+            };
+            vkUpdateDescriptorSets(vk.device, 13, w2, 0, nullptr);
+        }
+
         // Warmup 20 frames so GPU locks full P0 boost clocks before Frame 0
-        for (int w = 0; w < 20; ++w) {
+        for (int wm = 0; wm < 20; ++wm) {
             auto fu = make_frame_u(0);
             vk.upload_buf(bufFrameU, &fu, sizeof(fu));
             VkCommandBuffer cmd = vk.begin_cmd();
-            record_vis(cmd, fu);
-            VkContext::compute_barrier(cmd);
+            record_vis_and_classify(cmd, fu);
+            if (!useMsaa4) VkContext::compute_barrier(cmd);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHw);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plHw, 0, 1, &dsHw, 0, nullptr);
             vkCmdDispatch(cmd, (SW + 15) / 16, (SH + 15) / 16, 1);
+            if (useMsaa4) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHwMS);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plHwMS, 0, 1, &dsHwMS, 0, nullptr);
+                vkCmdDispatchIndirect(cmd, bufEdgeMeta.buf, 0);
+            }
             vk.end_submit_wait(cmd);
         }
 
@@ -1126,12 +1313,17 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
             VkCommandBuffer cmd = vk.begin_cmd();
             vkCmdResetQueryPool(cmd, vk.queryPool, 0, 4);
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.queryPool, 0);
-            record_vis(cmd, fu);
+            record_vis_and_classify(cmd, fu);
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.queryPool, 1);
-            VkContext::compute_barrier(cmd);
+            if (!useMsaa4) VkContext::compute_barrier(cmd);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHw);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plHw, 0, 1, &dsHw, 0, nullptr);
             vkCmdDispatch(cmd, (SW + 15) / 16, (SH + 15) / 16, 1);
+            if (useMsaa4) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHwMS);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plHwMS, 0, 1, &dsHwMS, 0, nullptr);
+                vkCmdDispatchIndirect(cmd, bufEdgeMeta.buf, 0);
+            }
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.queryPool, 2);
             vk.end_submit_wait(cmd);
 
@@ -1150,18 +1342,18 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
                     if (!use_bcn) {
                         refFrames[si] = rgba;
                         if (save_previews && si == 1)
-                            save_rgba_as_ppm("results/render_" + scene_name + "_uncomp.ppm", SW, SH, rgba);
+                            save_rgba_as_ppm("results/render_" + scene_name + "_" + msTag + "uncomp.ppm", SW, SH, rgba);
                     } else {
                         if (!refFrames[si].empty()) {
                             double mae = 0;
-                            std::string dp = (save_previews && si == 1) ? ("results/diff_" + scene_name + "_bcn.ppm") : "";
+                            std::string dp = (save_previews && si == 1) ? ("results/diff_" + scene_name + "_" + msTag + "bcn.ppm") : "";
                             psnrs[si] = compute_frame_psnr_and_diff(refFrames[si], rgba, SW, SH, dp, mae);
                             mae_sum += mae;
                         } else {
                             psnrs[si] = 0.0;
                         }
                         if (save_previews && si == 1)
-                            save_rgba_as_ppm("results/render_" + scene_name + "_bcn.ppm", SW, SH, rgba);
+                            save_rgba_as_ppm("results/render_" + scene_name + "_" + msTag + "bcn.ppm", SW, SH, rgba);
                     }
                 }
             }
@@ -1198,6 +1390,7 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
 
         // Free mode textures immediately to keep 4 GB VRAM clean for next mode!
         vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsHw);
+        if (useMsaa4) vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsHwMS);
         for (uint32_t i = 0; i < numMats; ++i) {
             vk.destroy_img(imAlb[i]); vk.destroy_img(imNrm[i]); vk.destroy_img(imOrm[i]);
         }
@@ -1205,6 +1398,539 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
 
     if (flags.run_uncomp) run_hw_mode(false); // Uncompressed RGBA8+RG8+RGBA8
     if (flags.run_bcn)    run_hw_mode(true);  // Hardware Compressed BC1+BC5+BC1
+
+    // =======================================================================
+    // MODE 2b: JTC-Direct-BC7 (Zero-Cache 2-Tap Linear KLT in Pure HW BC7)
+    // =======================================================================
+    if (flags.run_direct) {
+        VkDescriptorSetLayout dslDir = VK_NULL_HANDLE, dslDirMS = VK_NULL_HANDLE;
+        VkPipelineLayout plDir = VK_NULL_HANDLE, plDirMS = VK_NULL_HANDLE;
+        VkPipeline pipeDir = VK_NULL_HANDLE, pipeDirMS = VK_NULL_HANDLE;
+        make_comp(build_shader_shade_direct_bc7(1), "shade_direct_bc7.comp", {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        }, 0, dslDir, plDir, pipeDir);
+        if (useMsaa4) {
+            make_comp(build_shader_shade_direct_bc7(2), "shade_direct_bc7_ms4.comp", {
+                {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            }, 0, dslDirMS, plDirMS, pipeDirMS);
+        }
+
+        struct alignas(16) DirectBC7MatGPU {
+            float M0[8][4];
+            float M1[8][4];
+            float biasLo[4];
+            float biasHi[4];
+        };
+
+        JtcDirectBC7GpuEncoder gpuDirEnc;
+        if (flags.gpu_direct_enc) {
+            uint32_t cap = std::max<uint32_t>(1024u, uint32_t(max_tex_dim));
+            gpuDirEnc.init(vk.phys, vk.device, vk.queueFamily, vk.queue, cap);
+        }
+
+        auto run_direct_bc7_mode = [&](int plane1_div, const std::string& modeName, const std::string& tag) {
+            std::cout << "\n  Encoding & uploading " << modeName << " for " << numMats << " materials ("
+                      << (flags.gpu_direct_enc ? "Vulkan GPU Compute" : "CPU") << ")...\n";
+            auto t0 = std::chrono::steady_clock::now();
+            if (flags.gpu_direct_enc) gpuDirEnc.reset_prof();
+
+            JtcDirectBC7Config cfg;
+            cfg.name = modeName;
+            cfg.plane1_div = plane1_div;
+            cfg.plane1_bc7 = true;
+            cfg.plane0_bc5_pair = false;
+
+            std::vector<VkSceneCtx::Img> imP0(numMats), imP1(numMats);
+            std::vector<DirectBC7MatGPU> matBufData(numMats);
+            uint64_t texBytes = alpha_mask_bytes + sizeof(DirectBC7MatGPU) * numMats;
+
+            for (uint32_t mi = 0; mi < numMats; ++mi) {
+                if (flags.gpu_direct_enc) {
+                    const auto& pbr = scene.materials[mi].pbr;
+                    int numMips = JtcDirectBC7GpuEncoder::compute_num_mips(pbr.width, pbr.height, plane1_div);
+                    int w1 = std::max(1, pbr.width / plane1_div);
+                    int h1 = std::max(1, pbr.height / plane1_div);
+                    imP0[mi] = vk.create_img(uint32_t(pbr.width), uint32_t(pbr.height), VK_FORMAT_BC7_UNORM_BLOCK,
+                                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(numMips));
+                    imP1[mi] = vk.create_img(uint32_t(w1), uint32_t(h1), VK_FORMAT_BC7_UNORM_BLOCK,
+                                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(numMips));
+                    float M0[8][4], M1[8][4], bias[8];
+                    texBytes += gpuDirEnc.encode_to_gpu_images(pbr, /*hasCh7=*/false, plane1_div,
+                                                               imP0[mi].img, imP0[mi].view,
+                                                               imP1[mi].img, imP1[mi].view,
+                                                               M0, M1, bias);
+                    for (int r = 0; r < 8; ++r) {
+                        for (int c = 0; c < 4; ++c) {
+                            matBufData[mi].M0[r][c] = M0[r][c];
+                            matBufData[mi].M1[r][c] = M1[r][c];
+                        }
+                        if (r < 4) matBufData[mi].biasLo[r] = bias[r];
+                        else       matBufData[mi].biasHi[r - 4] = bias[r];
+                    }
+                } else {
+                    JtcDirectBC7Asset a = encode_jtc_direct_bc7(scene.materials[mi].pbr, /*hasCh7=*/false, cfg);
+                    for (int r = 0; r < 8; ++r) {
+                        for (int c = 0; c < 4; ++c) {
+                            matBufData[mi].M0[r][c] = a.M0[r][c];
+                            matBufData[mi].M1[r][c] = a.M1[r][c];
+                        }
+                        if (r < 4) matBufData[mi].biasLo[r] = a.bias[r];
+                        else       matBufData[mi].biasHi[r - 4] = a.bias[r];
+                    }
+                    std::vector<std::vector<uint8_t>> m0, m1;
+                    m0.reserve(a.num_mips); m1.reserve(a.num_mips);
+                    for (int L = 0; L < a.num_mips; ++L) {
+                        texBytes += a.mips[L].tex0.size() + a.mips[L].tex1.size();
+                        m0.push_back(std::move(a.mips[L].tex0));
+                        m1.push_back(std::move(a.mips[L].tex1));
+                    }
+                    imP0[mi] = vk.create_img(a.mips[0].w0, a.mips[0].h0, VK_FORMAT_BC7_UNORM_BLOCK,
+                                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(m0.size()));
+                    imP1[mi] = vk.create_img(a.mips[0].w1, a.mips[0].h1, VK_FORMAT_BC7_UNORM_BLOCK,
+                                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(m1.size()));
+                    vk.upload_img_mips(imP0[mi], m0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                    vk.upload_img_mips(imP1[mi], m1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                }
+            }
+
+            auto bufDirMats = vk.create_buf(sizeof(DirectBC7MatGPU) * numMats,
+                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            vk.upload_buf(bufDirMats, matBufData.data(), sizeof(DirectBC7MatGPU) * numMats);
+
+            auto t1 = std::chrono::steady_clock::now();
+            std::cout << "    Encoded & uploaded " << std::fixed << std::setprecision(1) << (texBytes / 1e6)
+                      << " MB in " << std::chrono::duration<double>(t1 - t0).count() << " s";
+            if (flags.gpu_direct_enc) {
+                std::printf("  [pack %.0fms | sub1(stats) %.0fms | sub2(proj) %.0fms | sub3(mips+BC7+ridge) %.0fms | cpu %.0fms]",
+                            gpuDirEnc.prof_pack_ms, gpuDirEnc.prof_sub1_ms, gpuDirEnc.prof_sub2_ms,
+                            gpuDirEnc.prof_sub3_ms, gpuDirEnc.prof_cpu_ms);
+            }
+            std::cout << "\n";
+
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            dsai.descriptorPool = vk.descPool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &dslDir;
+            VkDescriptorSet dsDir;
+            VK_CHECK(vkAllocateDescriptorSets(vk.device, &dsai, &dsDir));
+
+            VkDescriptorImageInfo iVis{VK_NULL_HANDLE, imgVis.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorBufferInfo bV{bufVerts.buf, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bI{bufInds.buf, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bM{bufTriMat.buf, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bU{bufFrameU.buf, 0, VK_WHOLE_SIZE};
+            VkDescriptorImageInfo iSh{sampShadow, imgShadow.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo iOut{VK_NULL_HANDLE, imgOut.view, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorBufferInfo bDM{bufDirMats.buf, 0, VK_WHOLE_SIZE};
+            std::vector<VkDescriptorImageInfo> i0(numMats), i1(numMats);
+            for (uint32_t i = 0; i < numMats; ++i) {
+                i0[i] = {sampAniso16, imP0[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                i1[i] = {sampAniso16, imP1[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            }
+            VkWriteDescriptorSet w[10] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDir, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iVis, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDir, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bV, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDir, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bI, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDir, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bM, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDir, 4, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDir, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iSh, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDir, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iOut, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDir, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bDM, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDir, 8, 0, numMats, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, i0.data(), nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDir, 9, 0, numMats, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, i1.data(), nullptr, nullptr},
+            };
+            vkUpdateDescriptorSets(vk.device, 10, w, 0, nullptr);
+
+            VkDescriptorSet dsDirMS = VK_NULL_HANDLE;
+            if (useMsaa4) {
+                VkDescriptorSetAllocateInfo ai2{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                ai2.descriptorPool = vk.descPool; ai2.descriptorSetCount = 1; ai2.pSetLayouts = &dslDirMS;
+                VK_CHECK(vkAllocateDescriptorSets(vk.device, &ai2, &dsDirMS));
+                VkDescriptorImageInfo iVisMS{sampLinear, imgVisMS.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                VkDescriptorBufferInfo bEM{bufEdgeMeta.buf, 0, 32}, bEP{bufEdgePx.buf, 0, VK_WHOLE_SIZE}, bTS{bufTriSurf.buf, 0, VK_WHOLE_SIZE};
+                VkWriteDescriptorSet w2[13] = {
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDirMS, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iVisMS, nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDirMS, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bV, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDirMS, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bI, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDirMS, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bM, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDirMS, 4, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDirMS, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iSh, nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDirMS, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iOut, nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDirMS, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bDM, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDirMS, 8, 0, numMats, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, i0.data(), nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDirMS, 9, 0, numMats, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, i1.data(), nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDirMS, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bEM, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDirMS, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bEP, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDirMS, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bTS, nullptr},
+                };
+                vkUpdateDescriptorSets(vk.device, 13, w2, 0, nullptr);
+            }
+
+            // Warmup 20 frames for locked P0 clocks
+            for (int wm = 0; wm < 20; ++wm) {
+                auto fu = make_frame_u(0);
+                vk.upload_buf(bufFrameU, &fu, sizeof(fu));
+                VkCommandBuffer cmd = vk.begin_cmd();
+                record_vis_and_classify(cmd, fu);
+                if (!useMsaa4) VkContext::compute_barrier(cmd);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDir);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plDir, 0, 1, &dsDir, 0, nullptr);
+                vkCmdDispatch(cmd, (SW + 15) / 16, (SH + 15) / 16, 1);
+                if (useMsaa4) {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDirMS);
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plDirMS, 0, 1, &dsDirMS, 0, nullptr);
+                    vkCmdDispatchIndirect(cmd, bufEdgeMeta.buf, 0);
+                }
+                vk.end_submit_wait(cmd);
+            }
+
+            std::vector<double> visMs, shadeMs, totMs;
+            double psnrs[3] = {0, 0, 0};
+            double mae_sum = 0.0;
+
+            for (int fi = 0; fi < num_frames; ++fi) {
+                auto fu = make_frame_u(fi);
+                vk.upload_buf(bufFrameU, &fu, sizeof(fu));
+                VkCommandBuffer cmd = vk.begin_cmd();
+                vkCmdResetQueryPool(cmd, vk.queryPool, 0, 4);
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.queryPool, 0);
+                record_vis_and_classify(cmd, fu);
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.queryPool, 1);
+                if (!useMsaa4) VkContext::compute_barrier(cmd);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDir);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plDir, 0, 1, &dsDir, 0, nullptr);
+                vkCmdDispatch(cmd, (SW + 15) / 16, (SH + 15) / 16, 1);
+                if (useMsaa4) {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDirMS);
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plDirMS, 0, 1, &dsDirMS, 0, nullptr);
+                    vkCmdDispatchIndirect(cmd, bufEdgeMeta.buf, 0);
+                }
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.queryPool, 2);
+                vk.end_submit_wait(cmd);
+
+                uint64_t ts[3]{};
+                vkGetQueryPoolResults(vk.device, vk.queryPool, 0, 3, sizeof(ts), ts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                double vms = double(ts[1] - ts[0]) * tsPeriodMs;
+                double sms = double(ts[2] - ts[1]) * tsPeriodMs;
+                visMs.push_back(vms);
+                shadeMs.push_back(sms);
+                totMs.push_back(vms + sms);
+
+                for (int si = 0; si < 3; ++si) {
+                    if (fi == snapIdx[si]) {
+                        std::vector<uint8_t> rgba(SW * SH * 4);
+                        vk.download_img(imgOut, VK_IMAGE_LAYOUT_GENERAL, rgba.data(), rgba.size());
+                        if (!refFrames[si].empty()) {
+                            double mae = 0;
+                            std::string dp = (save_previews && si == 1) ? ("results/diff_" + scene_name + "_" + msTag + tag + ".ppm") : "";
+                            psnrs[si] = compute_frame_psnr_and_diff(refFrames[si], rgba, SW, SH, dp, mae);
+                            mae_sum += mae;
+                        }
+                        if (save_previews && si == 1)
+                            save_rgba_as_ppm("results/render_" + scene_name + "_" + msTag + tag + ".ppm", SW, SH, rgba);
+                    }
+                }
+            }
+
+            auto med = [](std::vector<double> v) {
+                if (v.size() > 1) v.erase(v.begin());
+                std::sort(v.begin(), v.end());
+                return v[v.size() / 2];
+            };
+
+            SceneSummaryRow row;
+            row.scene = scene_name;
+            row.device = devName;
+            row.mode = modeName;
+            row.vram_tex_mb = double(texBytes) / 1e6;
+            row.vram_lru_mb = 0.0;
+            row.vram_total_mb = row.vram_tex_mb;
+            row.eff_bpp = double(texBytes * 8ull) / double(total_mip0_px);
+            row.cold_frame_ms = totMs[0];
+            row.steady_vis_ms = med(visMs);
+            row.steady_shade_ms = med(shadeMs);
+            row.steady_total_ms = med(totMs);
+            row.render_psnr_f0 = psnrs[0];
+            row.render_psnr_f30 = psnrs[1];
+            row.render_psnr_f59 = psnrs[2];
+            row.render_mae_avg = mae_sum / 3.0;
+            summaries.push_back(row);
+
+            std::printf("  [%s] VRAM: %.1f MB (%.2f bpp) | Frame0: %.2f ms | Steady: %.2f ms (Vis %.2f + Shade %.2f) | Render PSNR: f0=%.2f f30=%.2f f59=%.2f dB (MAE=%.2f)\n",
+                        modeName.c_str(), row.vram_total_mb, row.eff_bpp, row.cold_frame_ms,
+                        row.steady_total_ms, row.steady_vis_ms, row.steady_shade_ms,
+                        psnrs[0], psnrs[1], psnrs[2], row.render_mae_avg);
+
+            vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsDir);
+            if (useMsaa4) vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsDirMS);
+            vk.destroy_buf(bufDirMats);
+            for (uint32_t i = 0; i < numMats; ++i) {
+                vk.destroy_img(imP0[i]); vk.destroy_img(imP1[i]);
+            }
+        };
+
+        run_direct_bc7_mode(2, "JTC-Direct-BC7(1x+1/2x)", "direct_half");
+        run_direct_bc7_mode(1, "JTC-Direct-BC7(1x+1x)",   "direct_full");
+        if (flags.gpu_direct_enc) gpuDirEnc.destroy();
+
+        vkDestroyPipeline(vk.device, pipeDir, nullptr);
+        vkDestroyPipelineLayout(vk.device, plDir, nullptr);
+        vkDestroyDescriptorSetLayout(vk.device, dslDir, nullptr);
+        if (useMsaa4) {
+            vkDestroyPipeline(vk.device, pipeDirMS, nullptr);
+            vkDestroyPipelineLayout(vk.device, plDirMS, nullptr);
+            vkDestroyDescriptorSetLayout(vk.device, dslDirMS, nullptr);
+        }
+    }
+
+    // =======================================================================
+    // MODE 2c: NNTC (richgel999/nntc, c0=2 BC5 + c1=4 1/4x RGBA8, fast vec4)
+    // =======================================================================
+    if (flags.run_nntc) {
+        VkDescriptorSetLayout dslNntc = VK_NULL_HANDLE, dslNntcMS = VK_NULL_HANDLE;
+        VkPipelineLayout plNntc = VK_NULL_HANDLE, plNntcMS = VK_NULL_HANDLE;
+        VkPipeline pipeNntc = VK_NULL_HANDLE, pipeNntcMS = VK_NULL_HANDLE;
+        make_comp(build_shader_shade_nntc(1), "shade_nntc.comp", {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        }, 0, dslNntc, plNntc, pipeNntc);
+        if (useMsaa4) {
+            make_comp(build_shader_shade_nntc(2), "shade_nntc_ms4.comp", {
+                {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            }, 0, dslNntcMS, plNntcMS, pipeNntcMS);
+        }
+
+        std::cout << "\n  Encoding/loading NNTC" << (flags.nntc_default ? "-Default" : "")
+                  << " (c0=2,c1=4) for " << numMats << " materials...\n" << std::flush;
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<const PBRTexture*> pbrPtrs(numMats);
+        for (uint32_t i = 0; i < numMats; ++i) pbrPtrs[i] = &scene.materials[i].pbr;
+        auto nntcMats = encode_scene_nntc(scene_name, pbrPtrs, visibleMats, flags.nntc_default);
+
+        std::vector<VkSceneCtx::Img> imL0(numMats), imL1(numMats);
+        std::vector<NntcMatGPU> matBufData(numMats);
+        uint64_t texBytes = alpha_mask_bytes;
+        for (uint32_t mi = 0; mi < numMats; ++mi) {
+            matBufData[mi] = nntcMats[mi].gpu;
+            texBytes += nntcMats[mi].total_bytes;
+            imL0[mi] = vk.create_img(nntcMats[mi].w0, nntcMats[mi].h0, nntcMats[mi].fmt0,
+                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(nntcMats[mi].mips0.size()));
+            imL1[mi] = vk.create_img(nntcMats[mi].w1, nntcMats[mi].h1, nntcMats[mi].fmt1,
+                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(nntcMats[mi].mips1.size()));
+            vk.upload_img_mips(imL0[mi], nntcMats[mi].mips0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            vk.upload_img_mips(imL1[mi], nntcMats[mi].mips1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            nntcMats[mi].mips0.clear(); nntcMats[mi].mips1.clear();
+        }
+        auto bufNntcMats = vk.create_buf(sizeof(NntcMatGPU) * numMats,
+                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        vk.upload_buf(bufNntcMats, matBufData.data(), sizeof(NntcMatGPU) * numMats);
+        auto t1 = std::chrono::steady_clock::now();
+        std::cout << "    Prepared & uploaded " << std::fixed << std::setprecision(1) << (texBytes / 1e6)
+                  << " MB in " << std::chrono::duration<double>(t1 - t0).count() << " s\n" << std::flush;
+
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        dsai.descriptorPool = vk.descPool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &dslNntc;
+        VkDescriptorSet dsNntc;
+        VK_CHECK(vkAllocateDescriptorSets(vk.device, &dsai, &dsNntc));
+
+        VkDescriptorImageInfo iVis{VK_NULL_HANDLE, imgVis.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo bV{bufVerts.buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo bI{bufInds.buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo bM{bufTriMat.buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo bU{bufFrameU.buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo iSh{sampShadow, imgShadow.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo iOut{VK_NULL_HANDLE, imgOut.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo bNM{bufNntcMats.buf, 0, VK_WHOLE_SIZE};
+        std::vector<VkDescriptorImageInfo> i0(numMats), i1(numMats);
+        for (uint32_t i = 0; i < numMats; ++i) {
+            i0[i] = {sampAniso16,      imL0[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            i1[i] = {sampAniso16Bias2, imL1[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        }
+        VkWriteDescriptorSet w[10] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntc, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iVis, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntc, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bV, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntc, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bI, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntc, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bM, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntc, 4, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntc, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iSh, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntc, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iOut, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntc, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bNM, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntc, 8, 0, numMats, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, i0.data(), nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntc, 9, 0, numMats, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, i1.data(), nullptr, nullptr},
+        };
+        vkUpdateDescriptorSets(vk.device, 10, w, 0, nullptr);
+
+        VkDescriptorSet dsNntcMS = VK_NULL_HANDLE;
+        if (useMsaa4) {
+            VkDescriptorSetAllocateInfo ai2{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ai2.descriptorPool = vk.descPool; ai2.descriptorSetCount = 1; ai2.pSetLayouts = &dslNntcMS;
+            VK_CHECK(vkAllocateDescriptorSets(vk.device, &ai2, &dsNntcMS));
+            VkDescriptorImageInfo iVisMS{sampLinear, imgVisMS.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorBufferInfo bEM{bufEdgeMeta.buf, 0, 32}, bEP{bufEdgePx.buf, 0, VK_WHOLE_SIZE}, bTS{bufTriSurf.buf, 0, VK_WHOLE_SIZE};
+            VkWriteDescriptorSet w2[13] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntcMS, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iVisMS, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntcMS, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bV, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntcMS, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bI, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntcMS, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bM, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntcMS, 4, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntcMS, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iSh, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntcMS, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iOut, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntcMS, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bNM, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntcMS, 8, 0, numMats, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, i0.data(), nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntcMS, 9, 0, numMats, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, i1.data(), nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntcMS, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bEM, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntcMS, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bEP, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsNntcMS, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bTS, nullptr},
+            };
+            vkUpdateDescriptorSets(vk.device, 13, w2, 0, nullptr);
+        }
+
+        for (int wm = 0; wm < 20; ++wm) {
+            auto fu = make_frame_u(0);
+            vk.upload_buf(bufFrameU, &fu, sizeof(fu));
+            VkCommandBuffer cmd = vk.begin_cmd();
+            record_vis_and_classify(cmd, fu);
+            if (!useMsaa4) VkContext::compute_barrier(cmd);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeNntc);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plNntc, 0, 1, &dsNntc, 0, nullptr);
+            vkCmdDispatch(cmd, (SW + 15) / 16, (SH + 15) / 16, 1);
+            if (useMsaa4) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeNntcMS);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plNntcMS, 0, 1, &dsNntcMS, 0, nullptr);
+                vkCmdDispatchIndirect(cmd, bufEdgeMeta.buf, 0);
+            }
+            vk.end_submit_wait(cmd);
+        }
+
+        std::vector<double> visMs, shadeMs, totMs;
+        double psnrs[3] = {0, 0, 0};
+        double mae_sum = 0.0;
+        for (int fi = 0; fi < num_frames; ++fi) {
+            auto fu = make_frame_u(fi);
+            vk.upload_buf(bufFrameU, &fu, sizeof(fu));
+            VkCommandBuffer cmd = vk.begin_cmd();
+            vkCmdResetQueryPool(cmd, vk.queryPool, 0, 4);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.queryPool, 0);
+            record_vis_and_classify(cmd, fu);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.queryPool, 1);
+            if (!useMsaa4) VkContext::compute_barrier(cmd);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeNntc);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plNntc, 0, 1, &dsNntc, 0, nullptr);
+            vkCmdDispatch(cmd, (SW + 15) / 16, (SH + 15) / 16, 1);
+            if (useMsaa4) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeNntcMS);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plNntcMS, 0, 1, &dsNntcMS, 0, nullptr);
+                vkCmdDispatchIndirect(cmd, bufEdgeMeta.buf, 0);
+            }
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.queryPool, 2);
+            vk.end_submit_wait(cmd);
+
+            uint64_t ts[3]{};
+            vkGetQueryPoolResults(vk.device, vk.queryPool, 0, 3, sizeof(ts), ts, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            double vms = double(ts[1] - ts[0]) * tsPeriodMs;
+            double sms = double(ts[2] - ts[1]) * tsPeriodMs;
+            visMs.push_back(vms); shadeMs.push_back(sms); totMs.push_back(vms + sms);
+
+            for (int si = 0; si < 3; ++si) {
+                if (fi == snapIdx[si]) {
+                    std::vector<uint8_t> rgba(SW * SH * 4);
+                    vk.download_img(imgOut, VK_IMAGE_LAYOUT_GENERAL, rgba.data(), rgba.size());
+                    if (!refFrames[si].empty()) {
+                        double mae = 0;
+                        std::string ntag = flags.nntc_default ? "nntc_default" : "nntc";
+                        std::string dp = (save_previews && si == 1) ? ("results/diff_" + scene_name + "_" + msTag + ntag + ".ppm") : "";
+                        psnrs[si] = compute_frame_psnr_and_diff(refFrames[si], rgba, SW, SH, dp, mae);
+                        mae_sum += mae;
+                    }
+                    if (save_previews && si == 1)
+                        save_rgba_as_ppm("results/render_" + scene_name + "_" + msTag + (flags.nntc_default ? "nntc_default" : "nntc") + ".ppm", SW, SH, rgba);
+                }
+            }
+        }
+
+        auto med = [](std::vector<double> v) {
+            if (v.size() > 1) v.erase(v.begin());
+            std::sort(v.begin(), v.end());
+            return v[v.size() / 2];
+        };
+
+        SceneSummaryRow row;
+        row.scene = scene_name;
+        row.device = devName;
+        row.mode = flags.nntc_default ? "NNTC-Default(c0=2 c1=4)" : "NNTC(c0=2 c1=4)";
+        row.vram_tex_mb = double(texBytes) / 1e6;
+        row.vram_lru_mb = 0.0;
+        row.vram_total_mb = row.vram_tex_mb;
+        row.eff_bpp = double(texBytes * 8ull) / double(total_mip0_px);
+        row.cold_frame_ms = totMs[0];
+        row.steady_vis_ms = med(visMs);
+        row.steady_shade_ms = med(shadeMs);
+        row.steady_total_ms = med(totMs);
+        row.render_psnr_f0 = psnrs[0];
+        row.render_psnr_f30 = psnrs[1];
+        row.render_psnr_f59 = psnrs[2];
+        row.render_mae_avg = mae_sum / 3.0;
+        summaries.push_back(row);
+
+        std::printf("  [%s] VRAM: %.1f MB (%.2f bpp) | Frame0: %.2f ms | Steady: %.2f ms (Vis %.2f + Shade %.2f) | Render PSNR: f0=%.2f f30=%.2f f59=%.2f dB (MAE=%.2f)\n",
+                    row.mode.c_str(), row.vram_total_mb, row.eff_bpp, row.cold_frame_ms,
+                    row.steady_total_ms, row.steady_vis_ms, row.steady_shade_ms,
+                    psnrs[0], psnrs[1], psnrs[2], row.render_mae_avg);
+
+        vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsNntc);
+        if (useMsaa4) vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsNntcMS);
+        vk.destroy_buf(bufNntcMats);
+        for (uint32_t i = 0; i < numMats; ++i) { vk.destroy_img(imL0[i]); vk.destroy_img(imL1[i]); }
+        vkDestroyPipeline(vk.device, pipeNntc, nullptr);
+        vkDestroyPipelineLayout(vk.device, plNntc, nullptr);
+        vkDestroyDescriptorSetLayout(vk.device, dslNntc, nullptr);
+        if (useMsaa4) {
+            vkDestroyPipeline(vk.device, pipeNntcMS, nullptr);
+            vkDestroyPipelineLayout(vk.device, plNntcMS, nullptr);
+            vkDestroyDescriptorSetLayout(vk.device, dslNntcMS, nullptr);
+        }
+    }
 
     // =======================================================================
     // MODE 3: 8-Channel JTC + Persistent GPU LRU Cache (Visibility Buffer)
@@ -1326,12 +2052,15 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
             vk.upload_buf(bufLruState, &zState, sizeof(zState));
         }
 
-        // Build the 4 JTC+LRU compute pipelines
+        // Build the JTC+LRU compute pipelines (1x + optional 4x MSAA indirect edge passes!)
         VkDescriptorSetLayout dslDisc, dslAlloc, dslDec, dslShade;
         VkPipelineLayout plDisc, plAlloc, plDec, plShade;
         VkPipeline pipeDisc, pipeAlloc, pipeDec, pipeShade;
+        VkDescriptorSetLayout dslDiscE = VK_NULL_HANDLE, dslShadeE = VK_NULL_HANDLE;
+        VkPipelineLayout plDiscE = VK_NULL_HANDLE, plShadeE = VK_NULL_HANDLE;
+        VkPipeline pipeDiscE = VK_NULL_HANDLE, pipeShadeE = VK_NULL_HANDLE;
 
-        make_comp(build_shader_lru_discover(), "lru_discover.comp", {
+        make_comp(build_shader_lru_discover(1), "lru_discover.comp", {
             {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1344,6 +2073,24 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
             {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         }, 0, dslDisc, plDisc, pipeDisc);
+        if (useMsaa4) {
+            make_comp(build_shader_lru_discover(2), "lru_discover_ms4.comp", {
+                {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            }, 0, dslDiscE, plDiscE, pipeDiscE);
+        }
 
         make_comp(SHADER_LRU_ALLOC, "lru_alloc.comp", {
             {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1372,7 +2119,7 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
             {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         }, 8, dslDec, plDec, pipeDec);
 
-        make_comp(build_shader_shade_jtc8_lru(), "shade_jtc8_lru.comp", {
+        make_comp(build_shader_shade_jtc8_lru(1), "shade_jtc8_lru.comp", {
             {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1387,6 +2134,26 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
             {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         }, 0, dslShade, plShade, pipeShade);
+        if (useMsaa4) {
+            make_comp(build_shader_shade_jtc8_lru(2), "shade_jtc8_lru_ms4.comp", {
+                {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {10, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, numMats, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            }, 0, dslShadeE, plShadeE, pipeShadeE);
+        }
 
         auto alloc_ds = [&](VkDescriptorSetLayout dsl) {
             VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -1398,6 +2165,8 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
         VkDescriptorSet dsAlloc = alloc_ds(dslAlloc);
         VkDescriptorSet dsDec = alloc_ds(dslDec);
         VkDescriptorSet dsShade = alloc_ds(dslShade);
+        VkDescriptorSet dsDiscE = useMsaa4 ? alloc_ds(dslDiscE) : VK_NULL_HANDLE;
+        VkDescriptorSet dsShadeE = useMsaa4 ? alloc_ds(dslShadeE) : VK_NULL_HANDLE;
 
         // Bind descriptors
         VkDescriptorImageInfo iVis{VK_NULL_HANDLE, imgVis.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1501,6 +2270,48 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
             };
             vkUpdateDescriptorSets(vk.device, 13, w, 0, nullptr);
         }
+        if (useMsaa4) {
+            VkDescriptorImageInfo iVisMS{sampLinear, imgVisMS.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorBufferInfo bEM{bufEdgeMeta.buf, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bEP{bufEdgePx.buf, 0, VK_WHOLE_SIZE};
+            VkDescriptorBufferInfo bTS{bufTriSurf.buf, 0, VK_WHOLE_SIZE};
+            VkWriteDescriptorSet wd[14] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iVisMS, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bV, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bI, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bM, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bMeta, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 5, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bPT, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bLU, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bQ, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 9, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bMC, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bMQ, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bEM, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bEP, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDiscE, 13, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bTS, nullptr},
+            };
+            vkUpdateDescriptorSets(vk.device, 14, wd, 0, nullptr);
+            VkWriteDescriptorSet ws[16] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iVisMS, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bV, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bI, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bM, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bMeta, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 5, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bPT, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 7, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iLru0Aniso, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 8, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iLru1Aniso, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iSh, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iOut, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 11, 0, numMats, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, iB0An.data(), nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 12, 0, numMats, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, iB1An.data(), nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 13, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bEM, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 14, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bEP, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsShadeE, 15, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bTS, nullptr},
+            };
+            vkUpdateDescriptorSets(vk.device, 16, ws, 0, nullptr);
+        }
 
         // Wake GPU out of idle P8 clock state before timing cold Frame 0!
         {
@@ -1508,14 +2319,14 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
             vk.upload_buf(bufFrameU, &fu0, sizeof(fu0));
             for (int w = 0; w < 40; ++w) {
                 VkCommandBuffer cmd = vk.begin_cmd();
-                record_vis(cmd, fu0);
+                record_vis_and_classify(cmd, fu0);
                 record_shadow(cmd);
                 vk.end_submit_wait(cmd);
             }
         }
 
         // Run the 60-frame flythrough with LIVE persistent GPU LRU cache!
-        std::ofstream fly_csv("results/flythrough_" + scene_name + ".csv");
+        std::ofstream fly_csv("results/flythrough_" + scene_name + "_" + msTag + "jtc8.csv");
         fly_csv << "frame,vis_ms,discover_ms,alloc_ms,decode_ms,shade_ms,total_ms,miss_m2,miss_m1,miss_m0,evictions,resident\n";
 
         std::vector<FrameMetrics> fms(num_frames);
@@ -1530,15 +2341,19 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
             vkCmdResetQueryPool(cmd, vk.queryPool, 0, 8);
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.queryPool, 0);
 
-            // 1. Visibility Buffer rasterization
-            record_vis(cmd, fu);
+            // 1. Visibility Buffer rasterization (+ MSAA4 classify if enabled)
+            record_vis_and_classify(cmd, fu);
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.queryPool, 1);
-            VkContext::compute_barrier(cmd);
 
             // 2. Pass 0: Tile Discovery & LRU Timestamp Touch
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDisc);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plDisc, 0, 1, &dsDisc, 0, nullptr);
             vkCmdDispatch(cmd, (SW + 15) / 16, (SH + 15) / 16, 1);
+            if (useMsaa4) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDiscE);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plDiscE, 0, 1, &dsDiscE, 0, nullptr);
+                vkCmdDispatchIndirect(cmd, bufEdgeMeta.buf, 0);
+            }
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.queryPool, 2);
             VkContext::compute_barrier(cmd);
 
@@ -1573,6 +2388,11 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeShade);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plShade, 0, 1, &dsShade, 0, nullptr);
             vkCmdDispatch(cmd, (SW + 15) / 16, (SH + 15) / 16, 1);
+            if (useMsaa4) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeShadeE);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plShadeE, 0, 1, &dsShadeE, 0, nullptr);
+                vkCmdDispatchIndirect(cmd, bufEdgeMeta.buf, 0);
+            }
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.queryPool, 5);
             vk.end_submit_wait(cmd);
 
@@ -1606,14 +2426,14 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
                     vk.download_img(imgOut, VK_IMAGE_LAYOUT_GENERAL, rgba.data(), rgba.size());
                     if (!refFrames[si].empty()) {
                         double mae = 0;
-                        std::string dp = (save_previews && si == 1) ? ("results/diff_" + scene_name + "_jtc8.ppm") : "";
+                        std::string dp = (save_previews && si == 1) ? ("results/diff_" + scene_name + "_" + msTag + "jtc8.ppm") : "";
                         psnrs[si] = compute_frame_psnr_and_diff(refFrames[si], rgba, SW, SH, dp, mae);
                         mae_sum += mae;
                     } else {
                         psnrs[si] = 0.0;
                     }
                     if (save_previews && si == 1)
-                        save_rgba_as_ppm("results/render_" + scene_name + "_jtc8.ppm", SW, SH, rgba);
+                        save_rgba_as_ppm("results/render_" + scene_name + "_" + msTag + "jtc8.ppm", SW, SH, rgba);
                 }
             }
         }
@@ -1675,6 +2495,12 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
         vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsAlloc);
         vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsDec);
         vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsShade);
+        if (useMsaa4) {
+            vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsDiscE);
+            vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsShadeE);
+            vkDestroyPipeline(vk.device, pipeDiscE, nullptr); vkDestroyPipelineLayout(vk.device, plDiscE, nullptr); vkDestroyDescriptorSetLayout(vk.device, dslDiscE, nullptr);
+            vkDestroyPipeline(vk.device, pipeShadeE, nullptr); vkDestroyPipelineLayout(vk.device, plShadeE, nullptr); vkDestroyDescriptorSetLayout(vk.device, dslShadeE, nullptr);
+        }
         vkDestroyPipeline(vk.device, pipeDisc, nullptr); vkDestroyPipelineLayout(vk.device, plDisc, nullptr); vkDestroyDescriptorSetLayout(vk.device, dslDisc, nullptr);
         vkDestroyPipeline(vk.device, pipeAlloc, nullptr); vkDestroyPipelineLayout(vk.device, plAlloc, nullptr); vkDestroyDescriptorSetLayout(vk.device, dslAlloc, nullptr);
         vkDestroyPipeline(vk.device, pipeDec, nullptr); vkDestroyPipelineLayout(vk.device, plDec, nullptr); vkDestroyDescriptorSetLayout(vk.device, dslDec, nullptr);
@@ -1688,6 +2514,13 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
 
     // Cleanup shared scene resources
     vkDestroyPipeline(vk.device, pipeHw, nullptr); vkDestroyPipelineLayout(vk.device, plHw, nullptr); vkDestroyDescriptorSetLayout(vk.device, dslHw, nullptr);
+    if (useMsaa4) {
+        vkDestroyPipeline(vk.device, pipeHwMS, nullptr); vkDestroyPipelineLayout(vk.device, plHwMS, nullptr); vkDestroyDescriptorSetLayout(vk.device, dslHwMS, nullptr);
+        vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsCls);
+        vkDestroyPipeline(vk.device, pipeCls, nullptr); vkDestroyPipelineLayout(vk.device, plCls, nullptr); vkDestroyDescriptorSetLayout(vk.device, dslCls, nullptr);
+        vk.destroy_img(imgVisMS); vk.destroy_img(imgDepthMS);
+        vk.destroy_buf(bufEdgeMeta); vk.destroy_buf(bufEdgePx); vk.destroy_buf(bufTriSurf);
+    }
     vkDestroyPipeline(vk.device, pipeShadow, nullptr); vkDestroyPipelineLayout(vk.device, plShadow, nullptr);
     vkDestroyPipeline(vk.device, pipeVis, nullptr); vkDestroyPipelineLayout(vk.device, plVis, nullptr);
     vkFreeDescriptorSets(vk.device, vk.descPool, 1, &dsAlpha);
@@ -1695,6 +2528,7 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
     vkDestroyFramebuffer(vk.device, fbShadow, nullptr); vkDestroyRenderPass(vk.device, rpShadow, nullptr);
     vkDestroyFramebuffer(vk.device, fbVis, nullptr); vkDestroyRenderPass(vk.device, rpVis, nullptr);
     vkDestroySampler(vk.device, sampLinear, nullptr); vkDestroySampler(vk.device, sampAniso16, nullptr);
+    vkDestroySampler(vk.device, sampAniso16Bias2, nullptr);
     vkDestroySampler(vk.device, sampAniso8Clamp, nullptr); vkDestroySampler(vk.device, sampShadow, nullptr);
     vk.destroy_img(imgShadow); vk.destroy_img(imgVis); vk.destroy_img(imgDepth); vk.destroy_img(imgOut);
     for (uint32_t i = 0; i < numMats; ++i) vk.destroy_img(alphaImgs[i]);
@@ -3086,19 +3920,31 @@ int main(int argc, char** argv) {
     bool run_sponza = true, run_bistro = true;
     bool compare_4k_msaa = false;
     int max_dim = 1024;
+    std::string csv_path;
     RunModeFlags flags{};
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--sponza-only") run_bistro = false;
         if (a == "--bistro-only") run_sponza = false;
-        if (a == "--jtc-only")    { flags.run_uncomp = false; flags.run_bcn = false; flags.run_jtc = true; }
-        if (a == "--bcn-only")    { flags.run_uncomp = false; flags.run_bcn = true;  flags.run_jtc = false; }
+        if (a == "--msaa4")       { flags.msaa4 = true; }
+        if (a == "--jtc-only")    { flags.run_uncomp = false; flags.run_bcn = false; flags.run_direct = false; flags.run_nntc = false; flags.run_jtc = true; }
+        if (a == "--bcn-only")    { flags.run_uncomp = false; flags.run_bcn = true;  flags.run_direct = false; flags.run_nntc = false; flags.run_jtc = false; }
+        if (a == "--direct-only") { flags.run_uncomp = true;  flags.run_bcn = false; flags.run_direct = true;  flags.run_nntc = false; flags.run_jtc = false; }
+        if (a == "--cpu-direct")  { flags.gpu_direct_enc = false; }
+        if (a == "--nntc-default"){ flags.nntc_default = true; }
+        if (a == "--nntc-only")   { flags.run_uncomp = true;  flags.run_bcn = false; flags.run_direct = false; flags.run_nntc = true;  flags.run_jtc = false; }
+        if (a == "--no-direct")   { flags.run_direct = false; }
+        if (a == "--no-nntc")     { flags.run_nntc = false; }
+        if (a == "--no-jtc")      { flags.run_jtc = false; }
         if (a == "--skip-uncomp") { flags.run_uncomp = false; }
         if (a == "--compare-4k-msaa") { compare_4k_msaa = true; }
+        if (a == "--csv" && i + 1 < argc) csv_path = argv[++i];
         if (a == "--q" && i + 1 < argc) q_base = std::stof(argv[++i]);
         if (a == "--frames" && i + 1 < argc) num_frames = std::stoi(argv[++i]);
         if (a == "--max-dim" && i + 1 < argc) max_dim = std::stoi(argv[++i]);
     }
+    if (csv_path.empty())
+        csv_path = flags.msaa4 ? "results/scene_summary_msaa4.csv" : "results/scene_summary.csv";
 
     VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     appInfo.pApplicationName = "JTC 3D Scene Bench";
@@ -3158,7 +4004,7 @@ int main(int argc, char** argv) {
         all_rows.insert(all_rows.end(), r.begin(), r.end());
     }
 
-    std::ofstream csv("results/scene_summary.csv");
+    std::ofstream csv(csv_path);
     csv << "scene,device,mode,vram_tex_mb,vram_lru_mb,vram_total_mb,eff_bpp,cold_frame_ms,steady_total_ms,"
         << "steady_vis_ms,steady_discover_ms,steady_decode_ms,steady_shade_ms,avg_misses_per_frame,"
         << "max_resident_tiles,render_psnr_f0,render_psnr_f30,render_psnr_f59,render_mae_avg\n";
@@ -3173,6 +4019,6 @@ int main(int argc, char** argv) {
     csv.close();
 
     vkDestroyInstance(inst, nullptr);
-    std::cout << "\nSaved results/scene_summary.csv and flythrough CSVs!\n";
+    std::cout << "\nSaved " << csv_path << " and flythrough CSVs!\n";
     return 0;
 }

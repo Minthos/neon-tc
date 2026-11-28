@@ -1290,6 +1290,230 @@ vec3 evalHwTriLinear(uint triId, vec2 screenPos) {
 }
 
 // ---------------------------------------------------------------------------
+// 7b. JTC-Direct-BC7 Zero-Cache 2-Tap Linear KLT Shader (1x and 4x MSAA!)
+//     ONLY 2 bindless BC7 textureGrad calls + 14 dot4 FMAs, ZERO LRU cache!
+// ---------------------------------------------------------------------------
+inline std::string build_shader_shade_direct_bc7(int msaa = 1) {
+    std::string hdr = (msaa == 2)
+        ? "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\nlayout(local_size_x = 64) in;\n"
+        : "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\nlayout(local_size_x = 16, local_size_y = 16) in;\n";
+    std::string visDecl = (msaa == 1)
+        ? "layout(set = 0, binding = 0, r32ui) readonly uniform uimage2D imgVis;\n"
+        : "layout(set = 0, binding = 0) uniform usampler2DMS texVisMS;\n"
+          "layout(std430, set = 0, binding = 10) readonly buffer EdgeMeta { uint indX, indY, indZ, edgeCount; };\n"
+          "layout(std430, set = 0, binding = 11) readonly buffer EdgePixels { uint edgePixels[]; };\n"
+          "layout(std430, set = 0, binding = 12) readonly buffer TriSurfBuf { uint triSurf[]; };\n";
+    std::string mainBody = (msaa != 1) ? (std::string(GLSL_MSAA4_SURFACE_MERGE) + R"GLSL(
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= edgeCount) return;
+    uint packed = edgePixels[idx];
+    ivec2 px = ivec2(int(packed & 0xFFFFu), int(packed >> 16u));
+
+    uint uIds[4];
+    vec2 uOff[4];
+    float uW[4];
+    int nU = gatherMsaa4Surfaces(px, uIds, uOff, uW);
+
+    vec3 hdrSum = vec3(0.0);
+    for (int k = 0; k < nU; ++k) {
+        uint id = uIds[k];
+        vec3 lin = (id == 0u) ? evalSkyLinear(px, fu) : evalDirectBC7TriLinear(id - 1u, vec2(px) + 0.5 + uOff[k]);
+        hdrSum += lin * uW[k];
+    }
+    imageStore(imgOut, px, vec4(tonemapACES(hdrSum), 1.0));
+}
+)GLSL") : std::string(R"GLSL(
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= fu.screenW || px.y >= fu.screenH) return;
+
+    uint vis = imageLoad(imgVis, px).r;
+    if (vis == 0xFFFFFFFFu) return;
+    if (vis == 0u) {
+        imageStore(imgOut, px, vec4(evalSky(px, fu), 1.0));
+        return;
+    }
+    vec3 lin = evalDirectBC7TriLinear(vis - 1u, vec2(px) + 0.5);
+    imageStore(imgOut, px, vec4(tonemapACES(lin), 1.0));
+}
+)GLSL");
+
+    return hdr
+        + GLSL_VIS_COMMON + GLSL_PBR_SHADE_COMMON + "\n" + visDecl + R"GLSL(
+struct DirectBC7Mat {
+    vec4 M0[8];
+    vec4 M1[8];
+    vec4 biasLo;
+    vec4 biasHi;
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer VertBuf { SceneVertex verts[]; };
+layout(std430, set = 0, binding = 2) readonly buffer IdxBuf  { uint indices[]; };
+layout(std430, set = 0, binding = 3) readonly buffer TriMatBuf { uint triMat[]; };
+layout(std140, set = 0, binding = 4) uniform FrameU { FrameUniforms fu; };
+layout(set = 0, binding = 5) uniform sampler2DShadow texShadow;
+layout(set = 0, binding = 6, rgba8) writeonly uniform image2D imgOut;
+layout(std430, set = 0, binding = 7) readonly buffer DirectMatBuf { DirectBC7Mat directMats[]; };
+layout(set = 0, binding = 8) uniform sampler2D texPlane0[];
+layout(set = 0, binding = 9) uniform sampler2D texPlane1[];
+
+vec3 evalDirectBC7TriLinear(uint triId, vec2 screenPos) {
+    uint matId = triMat[triId];
+    SceneVertex v0 = verts[indices[triId * 3u + 0u]];
+    SceneVertex v1 = verts[indices[triId * 3u + 1u]];
+    SceneVertex v2 = verts[indices[triId * 3u + 2u]];
+    VisSample vs = reconstructVis(triId, screenPos, fu, v0, v1, v2);
+
+    vec4 s0 = textureGrad(texPlane0[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy);
+    vec4 s1 = textureGrad(texPlane1[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy);
+
+    DirectBC7Mat dm = directMats[matId];
+    #define DROW(R) (dot(dm.M0[R], s0) + dot(dm.M1[R], s1))
+    vec3 albSrgb = vec3(DROW(0), DROW(1), DROW(2)) + dm.biasLo.rgb;
+    vec2 nxy     = (vec2(DROW(3), DROW(4)) + vec2(dm.biasLo.a, dm.biasHi.r)) * 2.0 - 1.0;
+    float rough  = DROW(5) + dm.biasHi.g;
+    float metal  = DROW(6) + dm.biasHi.b;
+    return shadeScenePBRLinear(albSrgb, nxy, rough, metal, 1.0, vs, fu, texShadow);
+}
+)GLSL" + mainBody;
+}
+
+// ---------------------------------------------------------------------------
+// 7c. NNTC (richgel999/nntc) Specialized Register-Only vec4 Shader (1x and 4x MSAA!)
+//     c0=2 (BC5 @ 1x) + c1=4 (RGBA8 @ 1/4x, mipLodBias +2.0), zero local spill!
+// ---------------------------------------------------------------------------
+inline std::string build_shader_shade_nntc(int msaa = 1) {
+    std::string hdr = (msaa == 2)
+        ? "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\nlayout(local_size_x = 64) in;\n"
+        : "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\nlayout(local_size_x = 16, local_size_y = 16) in;\n";
+    std::string visDecl = (msaa == 1)
+        ? "layout(set = 0, binding = 0, r32ui) readonly uniform uimage2D imgVis;\n"
+        : "layout(set = 0, binding = 0) uniform usampler2DMS texVisMS;\n"
+          "layout(std430, set = 0, binding = 10) readonly buffer EdgeMeta { uint indX, indY, indZ, edgeCount; };\n"
+          "layout(std430, set = 0, binding = 11) readonly buffer EdgePixels { uint edgePixels[]; };\n"
+          "layout(std430, set = 0, binding = 12) readonly buffer TriSurfBuf { uint triSurf[]; };\n";
+    std::string mainBody = (msaa != 1) ? (std::string(GLSL_MSAA4_SURFACE_MERGE) + R"GLSL(
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= edgeCount) return;
+    uint packed = edgePixels[idx];
+    ivec2 px = ivec2(int(packed & 0xFFFFu), int(packed >> 16u));
+
+    uint uIds[4];
+    vec2 uOff[4];
+    float uW[4];
+    int nU = gatherMsaa4Surfaces(px, uIds, uOff, uW);
+
+    vec3 hdrSum = vec3(0.0);
+    for (int k = 0; k < nU; ++k) {
+        uint id = uIds[k];
+        vec3 lin = (id == 0u) ? evalSkyLinear(px, fu) : evalNntcTriLinear(id - 1u, vec2(px) + 0.5 + uOff[k]);
+        hdrSum += lin * uW[k];
+    }
+    imageStore(imgOut, px, vec4(tonemapACES(hdrSum), 1.0));
+}
+)GLSL") : std::string(R"GLSL(
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= fu.screenW || px.y >= fu.screenH) return;
+
+    uint vis = imageLoad(imgVis, px).r;
+    if (vis == 0xFFFFFFFFu) return;
+    if (vis == 0u) {
+        imageStore(imgOut, px, vec4(evalSky(px, fu), 1.0));
+        return;
+    }
+    vec3 lin = evalNntcTriLinear(vis - 1u, vec2(px) + 0.5);
+    imageStore(imgOut, px, vec4(tonemapACES(lin), 1.0));
+}
+)GLSL");
+
+    return hdr
+        + GLSL_VIS_COMMON + GLSL_PBR_SHADE_COMMON + "\n" + visDecl + R"GLSL(
+struct NntcMat {
+    vec4 lo0, hi0;
+    vec4 lo1, hi1;
+    vec4 W[36];     // 9 outputs x 4 vec4s (14 features per row)
+    vec4 bias_[3];  // 9 biases
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer VertBuf { SceneVertex verts[]; };
+layout(std430, set = 0, binding = 2) readonly buffer IdxBuf  { uint indices[]; };
+layout(std430, set = 0, binding = 3) readonly buffer TriMatBuf { uint triMat[]; };
+layout(std140, set = 0, binding = 4) uniform FrameU { FrameUniforms fu; };
+layout(set = 0, binding = 5) uniform sampler2DShadow texShadow;
+layout(set = 0, binding = 6, rgba8) writeonly uniform image2D imgOut;
+layout(std430, set = 0, binding = 7) readonly buffer NntcMatBuf { NntcMat nntcMats[]; };
+layout(set = 0, binding = 8) uniform sampler2D texLat0[];
+layout(set = 0, binding = 9) uniform sampler2D texLat1[];
+
+vec3 evalNntcTriLinear(uint triId, vec2 screenPos) {
+    uint matId = triMat[triId];
+    SceneVertex v0 = verts[indices[triId * 3u + 0u]];
+    SceneVertex v1 = verts[indices[triId * 3u + 1u]];
+    SceneVertex v2 = verts[indices[triId * 3u + 2u]];
+    VisSample vs = reconstructVis(triId, screenPos, fu, v0, v1, v2);
+
+    vec2 s0 = textureGrad(texLat0[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy).rg;
+    // texLat1 is bound with sampAniso16Bias2 (mipLodBias = +2.0 = log2(block)), which Vulkan applies to textureGrad!
+    vec4 s1 = textureGrad(texLat1[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy);
+
+    NntcMat nm = nntcMats[matId];
+    vec2 z0 = nm.lo0.xy + s0 * (nm.hi0.xy - nm.lo0.xy);
+    vec4 z1 = nm.lo1 + s1 * (nm.hi1 - nm.lo1);
+
+    vec4 p0 = z1;
+    vec4 p1 = vec4(z0.x, z0.y, z0.x * z1.x, z0.x * z1.y);
+    vec4 p2 = vec4(z0.x * z1.z, z0.x * z1.w, z0.y * z1.x, z0.y * z1.y);
+    vec2 p3 = vec2(z0.y * z1.z, z0.y * z1.w);
+
+    #define NROW(R) (nm.bias_[(R)>>2][(R)&3] + dot(nm.W[(R)*4+0], p0) + dot(nm.W[(R)*4+1], p1) + dot(nm.W[(R)*4+2], p2) + dot(nm.W[(R)*4+3].xy, p3))
+    vec3 albSrgb = clamp(vec3(NROW(0), NROW(1), NROW(2)), 0.0, 1.0);
+    vec3 nrm01   = clamp(vec3(NROW(3), NROW(4), NROW(5)), 0.0, 1.0) * 2.0 - 1.0;
+    float nlen = length(nrm01); if (nlen > 0.2) nrm01 /= nlen;
+    float rough  = clamp(NROW(7), 0.0, 1.0);
+    float metal  = clamp(NROW(8), 0.0, 1.0);
+    return shadeScenePBRLinear(albSrgb, nrm01.xy, rough, metal, 1.0, vs, fu, texShadow);
+}
+)GLSL" + mainBody;
+}
+
+inline const char* SHADER_MARK_VISIBLE_MATS_1X = R"GLSL(
+#version 460
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0, r32ui) readonly uniform uimage2D imgVis;
+layout(std430, set = 0, binding = 1) readonly buffer TriMatBuf { uint triMat[]; };
+layout(std430, set = 0, binding = 2) buffer VisMats { uint matUsed[]; };
+layout(push_constant) uniform PC { uint w, h; } pc;
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.w) || px.y >= int(pc.h)) return;
+    uint vis = imageLoad(imgVis, px).r;
+    if (vis != 0u && vis != 0xFFFFFFFFu) {
+        matUsed[triMat[vis - 1u]] = 1u;
+    }
+}
+)GLSL";
+
+inline const char* SHADER_MARK_VISIBLE_MATS_MS4 = R"GLSL(
+#version 460
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform usampler2DMS texVisMS;
+layout(std430, set = 0, binding = 1) readonly buffer TriMatBuf { uint triMat[]; };
+layout(std430, set = 0, binding = 2) buffer VisMats { uint matUsed[]; };
+layout(push_constant) uniform PC { uint w, h; } pc;
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(pc.w) || px.y >= int(pc.h)) return;
+    for (int s = 0; s < 4; ++s) {
+        uint vis = texelFetch(texVisMS, px, s).r;
+        if (vis != 0u) matUsed[triMat[vis - 1u]] = 1u;
+    }
+}
+)GLSL";
+
+// ---------------------------------------------------------------------------
 // 8. Chunked Full-4K Ground-Truth 4x MSAA Accumulator & ACES Tonemap
 // Renders exact Full-4K Uncompressed 4x MSAA Ground Truth on a 4 GB GPU in <= 1.2 GB VRAM batches!
 // ---------------------------------------------------------------------------
