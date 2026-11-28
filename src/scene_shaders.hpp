@@ -1346,6 +1346,7 @@ struct DirectBC7Mat {
     vec4 M1[8];
     vec4 biasLo;
     vec4 biasHi;
+    uvec4 meta; // meta.x != 0 => Plane 1 is constant (skip texPlane1 fetch!)
 };
 
 layout(std430, set = 0, binding = 1) readonly buffer VertBuf { SceneVertex verts[]; };
@@ -1365,10 +1366,10 @@ vec3 evalDirectBC7TriLinear(uint triId, vec2 screenPos) {
     SceneVertex v2 = verts[indices[triId * 3u + 2u]];
     VisSample vs = reconstructVis(triId, screenPos, fu, v0, v1, v2);
 
-    vec4 s0 = textureGrad(texPlane0[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy);
-    vec4 s1 = textureGrad(texPlane1[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy);
-
     DirectBC7Mat dm = directMats[matId];
+    vec4 s0 = textureGrad(texPlane0[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy);
+    vec4 s1 = (dm.meta.x != 0u) ? vec4(0.0) : textureGrad(texPlane1[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy);
+
     #define DROW(R) (dot(dm.M0[R], s0) + dot(dm.M1[R], s1))
     vec3 albSrgb = vec3(DROW(0), DROW(1), DROW(2)) + dm.biasLo.rgb;
     vec2 nxy     = (vec2(DROW(3), DROW(4)) + vec2(dm.biasLo.a, dm.biasHi.r)) * 2.0 - 1.0;

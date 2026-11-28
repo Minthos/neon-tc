@@ -588,6 +588,9 @@ struct RunModeFlags {
     bool msaa4 = false;
     bool gpu_direct_enc = true;
     bool nntc_default = false;
+    bool direct_quarter = false;
+    bool direct_adaptive = true;
+    double adaptive_lambda = 1.5e-5;
 };
 
 // ---------------------------------------------------------------------------
@@ -1441,6 +1444,7 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
             float M1[8][4];
             float biasLo[4];
             float biasHi[4];
+            uint32_t meta[4];
         };
 
         JtcDirectBC7GpuEncoder gpuDirEnc;
@@ -1464,22 +1468,44 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
             std::vector<VkSceneCtx::Img> imP0(numMats), imP1(numMats);
             std::vector<DirectBC7MatGPU> matBufData(numMats);
             uint64_t texBytes = alpha_mask_bytes + sizeof(DirectBC7MatGPU) * numMats;
+            int adapHist[4]{}; // [0]=1x1, [1]=1/4x, [2]=1/2x, [3]=1x
 
             for (uint32_t mi = 0; mi < numMats; ++mi) {
                 if (flags.gpu_direct_enc) {
                     const auto& pbr = scene.materials[mi].pbr;
-                    int numMips = JtcDirectBC7GpuEncoder::compute_num_mips(pbr.width, pbr.height, plane1_div);
-                    int w1 = std::max(1, pbr.width / plane1_div);
-                    int h1 = std::max(1, pbr.height / plane1_div);
-                    imP0[mi] = vk.create_img(uint32_t(pbr.width), uint32_t(pbr.height), VK_FORMAT_BC7_UNORM_BLOCK,
-                                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(numMips));
-                    imP1[mi] = vk.create_img(uint32_t(w1), uint32_t(h1), VK_FORMAT_BC7_UNORM_BLOCK,
-                                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(numMips));
-                    float M0[8][4], M1[8][4], bias[8];
-                    texBytes += gpuDirEnc.encode_to_gpu_images(pbr, /*hasCh7=*/false, plane1_div,
-                                                               imP0[mi].img, imP0[mi].view,
-                                                               imP1[mi].img, imP1[mi].view,
-                                                               M0, M1, bias);
+                    const PBRTexture* nextPbr = (mi + 1 < numMats) ? &scene.materials[mi + 1].pbr : nullptr;
+                    float M0[8][4]{}, M1[8][4]{}, bias[8]{};
+                    uint32_t p1ConstFlag = 0u;
+                    if (plane1_div == 0) {
+                        int chosenDiv = 2;
+                        auto allocDst = [&](int cDiv, int nm0, int w1, int h1, int nm1,
+                                            VkImage& p0, VkImageView& v0, VkImage& p1, VkImageView& v1) {
+                            imP0[mi] = vk.create_img(uint32_t(pbr.width), uint32_t(pbr.height), VK_FORMAT_BC7_UNORM_BLOCK,
+                                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(nm0));
+                            imP1[mi] = vk.create_img(uint32_t(w1), uint32_t(h1), VK_FORMAT_BC7_UNORM_BLOCK,
+                                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(nm1));
+                            p0 = imP0[mi].img; v0 = imP0[mi].view;
+                            p1 = imP1[mi].img; v1 = imP1[mi].view;
+                        };
+                        texBytes += gpuDirEnc.encode_to_gpu_images_adaptive(pbr, /*hasCh7=*/false, flags.adaptive_lambda,
+                                                                            allocDst, M0, M1, bias, &chosenDiv, nullptr, nextPbr);
+                        if (chosenDiv == 0) { adapHist[0]++; p1ConstFlag = 1u; }
+                        else if (chosenDiv == 4) adapHist[1]++;
+                        else if (chosenDiv == 2) adapHist[2]++;
+                        else adapHist[3]++;
+                    } else {
+                        int numMips = JtcDirectBC7GpuEncoder::compute_num_mips(pbr.width, pbr.height, plane1_div);
+                        int w1 = std::max(1, pbr.width / plane1_div);
+                        int h1 = std::max(1, pbr.height / plane1_div);
+                        imP0[mi] = vk.create_img(uint32_t(pbr.width), uint32_t(pbr.height), VK_FORMAT_BC7_UNORM_BLOCK,
+                                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(numMips));
+                        imP1[mi] = vk.create_img(uint32_t(w1), uint32_t(h1), VK_FORMAT_BC7_UNORM_BLOCK,
+                                                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(numMips));
+                        texBytes += gpuDirEnc.encode_to_gpu_images(pbr, /*hasCh7=*/false, plane1_div,
+                                                                   imP0[mi].img, imP0[mi].view,
+                                                                   imP1[mi].img, imP1[mi].view,
+                                                                   M0, M1, bias, nullptr, nextPbr);
+                    }
                     for (int r = 0; r < 8; ++r) {
                         for (int c = 0; c < 4; ++c) {
                             matBufData[mi].M0[r][c] = M0[r][c];
@@ -1488,8 +1514,11 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
                         if (r < 4) matBufData[mi].biasLo[r] = bias[r];
                         else       matBufData[mi].biasHi[r - 4] = bias[r];
                     }
+                    matBufData[mi].meta[0] = p1ConstFlag;
                 } else {
-                    JtcDirectBC7Asset a = encode_jtc_direct_bc7(scene.materials[mi].pbr, /*hasCh7=*/false, cfg);
+                    JtcDirectBC7Config cpuCfg = cfg;
+                    if (cpuCfg.plane1_div == 0) cpuCfg.plane1_div = 2;
+                    JtcDirectBC7Asset a = encode_jtc_direct_bc7(scene.materials[mi].pbr, /*hasCh7=*/false, cpuCfg);
                     for (int r = 0; r < 8; ++r) {
                         for (int c = 0; c < 4; ++c) {
                             matBufData[mi].M0[r][c] = a.M0[r][c];
@@ -1498,6 +1527,7 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
                         if (r < 4) matBufData[mi].biasLo[r] = a.bias[r];
                         else       matBufData[mi].biasHi[r - 4] = a.bias[r];
                     }
+                    matBufData[mi].meta[0] = 0u;
                     std::vector<std::vector<uint8_t>> m0, m1;
                     m0.reserve(a.num_mips); m1.reserve(a.num_mips);
                     for (int L = 0; L < a.num_mips; ++L) {
@@ -1523,9 +1553,14 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
             std::cout << "    Encoded & uploaded " << std::fixed << std::setprecision(1) << (texBytes / 1e6)
                       << " MB in " << std::chrono::duration<double>(t1 - t0).count() << " s";
             if (flags.gpu_direct_enc) {
-                std::printf("  [pack %.0fms | sub1(stats) %.0fms | sub2(proj) %.0fms | sub3(mips+BC7+ridge) %.0fms | cpu %.0fms]",
+                std::printf("  [pack %.0fms | sub1 %.0fms | sub2 %.0fms | sub3 %.0fms (dn %.0f + bc7 %.0f + cp %.0f + rdg %.0f) | cpu %.0fms]",
                             gpuDirEnc.prof_pack_ms, gpuDirEnc.prof_sub1_ms, gpuDirEnc.prof_sub2_ms,
-                            gpuDirEnc.prof_sub3_ms, gpuDirEnc.prof_cpu_ms);
+                            gpuDirEnc.prof_sub3_ms, gpuDirEnc.prof_s3_down_ms, gpuDirEnc.prof_s3_bc7_ms,
+                            gpuDirEnc.prof_s3_cpy_ms, gpuDirEnc.prof_s3_rdg_ms, gpuDirEnc.prof_cpu_ms);
+                if (plane1_div == 0) {
+                    std::printf("  | Adaptive split(lam=%.1e): 1x1=%d, 1/4x=%d, 1/2x=%d, 1x=%d",
+                                flags.adaptive_lambda, adapHist[0], adapHist[1], adapHist[2], adapHist[3]);
+                }
             }
             std::cout << "\n";
 
@@ -1689,6 +1724,10 @@ inline std::vector<SceneSummaryRow> run_scene_benchmark(VkInstance inst, VkPhysi
             }
         };
 
+        if (flags.direct_adaptive)
+            run_direct_bc7_mode(0, "JTC-Direct-BC7(Adaptive)", "direct_adaptive");
+        if (flags.direct_quarter)
+            run_direct_bc7_mode(4, "JTC-Direct-BC7(1x+1/4x)", "direct_quarter");
         run_direct_bc7_mode(2, "JTC-Direct-BC7(1x+1/2x)", "direct_half");
         run_direct_bc7_mode(1, "JTC-Direct-BC7(1x+1x)",   "direct_full");
         if (flags.gpu_direct_enc) gpuDirEnc.destroy();
@@ -3931,6 +3970,9 @@ int main(int argc, char** argv) {
         if (a == "--bcn-only")    { flags.run_uncomp = false; flags.run_bcn = true;  flags.run_direct = false; flags.run_nntc = false; flags.run_jtc = false; }
         if (a == "--direct-only") { flags.run_uncomp = true;  flags.run_bcn = false; flags.run_direct = true;  flags.run_nntc = false; flags.run_jtc = false; }
         if (a == "--cpu-direct")  { flags.gpu_direct_enc = false; }
+        if (a == "--direct-quarter") { flags.direct_quarter = true; }
+        if (a == "--direct-adaptive") { flags.direct_adaptive = true; }
+        if (a == "--adaptive-lambda" && i + 1 < argc) { flags.adaptive_lambda = std::stod(argv[++i]); flags.direct_adaptive = true; }
         if (a == "--nntc-default"){ flags.nntc_default = true; }
         if (a == "--nntc-only")   { flags.run_uncomp = true;  flags.run_bcn = false; flags.run_direct = false; flags.run_nntc = true;  flags.run_jtc = false; }
         if (a == "--no-direct")   { flags.run_direct = false; }

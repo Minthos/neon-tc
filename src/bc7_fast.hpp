@@ -512,7 +512,7 @@ inline void encode_bc7_block(const float blk01[16][4], const float chWeights[4],
             int part = topP[ti];
             uint16_t mask = BC7_PART2[part];
             int anc1 = BC7_ANCHOR2[part];
-            int q[4][4]{}, pbit[4]{}, ep[4][4]{};
+            int q[4][4]{}, pbit[4]{};
             int idx[16]{};
 
             for (int sub = 0; sub < 2; ++sub) {
@@ -589,8 +589,7 @@ inline void encode_bc7_block(const float blk01[16][4], const float chWeights[4],
                         double e = 0.0;
                         int qt[4], et[4];
                         for (int c = 0; c < 4; ++c) {
-                            int v6 = std::clamp(int(std::lround(f[c] * (63.0f / 255.0f))), 0, 63);
-                            int q5 = std::clamp((v6 - pb + 1) >> 1, 0, 31);
+                            int q5 = std::clamp(int(std::lround((f[c] * (63.0f / 255.0f) - float(pb)) * 0.5f)), 0, 31);
                             int r6 = (q5 << 1) | pb;
                             int r8 = (r6 << 2) | (r6 >> 4);
                             qt[c] = q5; et[c] = r8;
@@ -608,7 +607,6 @@ inline void encode_bc7_block(const float blk01[16][4], const float chWeights[4],
                 quant5p(f1, q1t, pbit[sub * 2 + 1], e1t);
                 for (int c = 0; c < 4; ++c) {
                     q[c][sub * 2] = q0t[c]; q[c][sub * 2 + 1] = q1t[c];
-                    ep[c][sub * 2] = e0t[c]; ep[c][sub * 2 + 1] = e1t[c];
                 }
                 for (int k = 0; k < cnt; ++k) {
                     int i = pix[k], bk = 0; double be = 1e30;

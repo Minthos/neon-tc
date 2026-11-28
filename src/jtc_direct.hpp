@@ -52,9 +52,8 @@ inline void encode_bc4_block(const float vals[16], uint8_t out[8]) {
         return;
     }
 
-    // 2 iterations of closed-form least-squares endpoint refinement on 8-level ramp
+    // 3 iterations of closed-form least-squares endpoint refinement on 8-level ramp
     // Palette: p(k) = ((7 - k) * e0 + k * e1) / 7 for linear ramp index k in 0..7
-    int linIdx[16];
     for (int iter = 0; iter < 3; ++iter) {
         float span = std::max(f0 - f1, 1e-4f);
         float invSpan = 7.0f / span;
@@ -62,7 +61,6 @@ inline void encode_bc4_block(const float vals[16], uint8_t out[8]) {
         for (int i = 0; i < 16; ++i) {
             float v = clampf(vals[i], 0.0f, 1.0f) * 255.0f;
             int k = std::clamp(int(std::lround((f0 - v) * invSpan)), 0, 7);
-            linIdx[i] = k;
             double w0 = double(7 - k) / 7.0;
             double w1 = double(k) / 7.0;
             a00 += w0 * w0;
@@ -967,21 +965,117 @@ inline JtcDirectBC7Asset encode_jtc_direct_bc7(const PBRTexture& src, bool hasCh
     }
 
     // Full 8 eigenvectors:
-    //   - Multi-scale (plane1_div > 1): top 4 [0,1,2,3] at 1x, tail 4 [4,5,6,7] at 1/div x
-    //   - Full-res (plane1_div == 1): INTERLEAVE [0,2,4,6] in Plane 0 and [1,3,5,7] in Plane 1
-    //     so top orthogonal KLT modes (e.g., Albedo Luma & Normal X/Y) never compete in the same BC7 block!
-    std::vector<std::array<float, 8>> basis;
-    compute_top_k_pca(centered, chW, 8, basis);
-    const std::array<int, 8> perm = (cfg.plane1_div == 1)
-        ? std::array<int, 8>{0, 2, 4, 6, 1, 3, 5, 7}
-        : std::array<int, 8>{0, 1, 2, 3, 4, 5, 6, 7};
-
+    //   - Multi-scale (plane1_div > 1): Eckart-Young-Mirsky high-frequency-optimal KLT
+    //     on (Sigma_high + 0.05 * Sigma_tot), then diagonalize Sigma_tot inside each 4D plane.
+    //   - Full-res (plane1_div == 1): Sigma_tot KLT interleaved [0,2,4,6] / [1,3,5,7]
+    //     so top orthogonal KLT modes never compete in the same BC7 block.
     double F[8][8]{}, W[8][8]{};
-    for (int k = 0; k < 8; ++k) {
-        int pk = perm[k];
-        for (int r = 0; r < 8; ++r) {
-            W[r][k] = basis[pk][r];
-            F[k][r] = basis[pk][r] * double(chW[r] * chW[r]);
+    auto jacobi_sym = [](int N, double A[8][8], double V[8][8]) {
+        for (int i = 0; i < N; ++i)
+            for (int j = 0; j < N; ++j) V[i][j] = (i == j) ? 1.0 : 0.0;
+        for (int it = 0; it < 64; ++it) {
+            int p = 0, q = 1; double mx = 0.0;
+            for (int i = 0; i < N; ++i)
+                for (int j = i + 1; j < N; ++j)
+                    if (std::abs(A[i][j]) > mx) { mx = std::abs(A[i][j]); p = i; q = j; }
+            if (mx < 1e-13) break;
+            double tau = (A[q][q] - A[p][p]) / (2.0 * A[p][q]);
+            double t = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
+                                    : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
+            double co = 1.0 / std::sqrt(1.0 + t * t), si = t * co;
+            double app = A[p][p], aqq = A[q][q], apq = A[p][q];
+            A[p][p] = app - t * apq; A[q][q] = aqq + t * apq; A[p][q] = A[q][p] = 0.0;
+            for (int r = 0; r < N; ++r) {
+                if (r == p || r == q) continue;
+                double arp = A[r][p], arq = A[r][q];
+                A[r][p] = A[p][r] = co * arp - si * arq;
+                A[r][q] = A[q][r] = si * arp + co * arq;
+            }
+            for (int r = 0; r < N; ++r) {
+                double vrp = V[r][p], vrq = V[r][q];
+                V[r][p] = co * vrp - si * vrq;
+                V[r][q] = si * vrp + co * vrq;
+            }
+        }
+    };
+
+    if (cfg.plane1_div == 1) {
+        std::vector<std::array<float, 8>> basis;
+        compute_top_k_pca(centered, chW, 8, basis);
+        const int perm[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+        for (int k = 0; k < 8; ++k) {
+            int pk = perm[k];
+            for (int r = 0; r < 8; ++r) {
+                W[r][k] = basis[pk][r];
+                F[k][r] = basis[pk][r] * double(chW[r] * chW[r]);
+            }
+        }
+    } else {
+        const int div = cfg.plane1_div;
+        const int dw = std::max(1, src.width / div);
+        const int dh = std::max(1, src.height / div);
+        std::array<std::vector<float>, 8> boxLo;
+        for (int c = 0; c < 8; ++c) boxLo[c] = box_downsample_plane(centered[c], src.width, src.height, div);
+
+        double covTot[8][8]{}, covHi[8][8]{};
+        for (int y = 0; y < src.height; ++y) {
+            int by = std::min(dh - 1, y / div);
+            for (int x = 0; x < src.width; ++x) {
+                int bx = std::min(dw - 1, x / div);
+                size_t p = size_t(y) * src.width + x;
+                size_t bp = size_t(by) * dw + bx;
+                double yt[8], yh[8];
+                for (int c = 0; c < 8; ++c) {
+                    yt[c] = double(centered[c][p]) * double(chW[c]);
+                    yh[c] = double(centered[c][p] - boxLo[c][bp]) * double(chW[c]);
+                }
+                for (int i = 0; i < 8; ++i)
+                    for (int j = i; j < 8; ++j) {
+                        covTot[i][j] += yt[i] * yt[j];
+                        covHi[i][j]  += yh[i] * yh[j];
+                    }
+            }
+        }
+        double invN = 1.0 / double(std::max<size_t>(1, n0));
+        double A[8][8]{}, V[8][8]{};
+        for (int i = 0; i < 8; ++i)
+            for (int j = i; j < 8; ++j) {
+                covTot[i][j] = covTot[j][i] = covTot[i][j] * invN;
+                covHi[i][j]  = covHi[j][i]  = covHi[i][j] * invN;
+                A[i][j] = A[j][i] = covHi[i][j] + 0.05 * covTot[i][j];
+            }
+        jacobi_sym(8, A, V);
+        int ord[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        std::sort(ord, ord + 8, [&](int a, int b) { return A[a][a] > A[b][b]; });
+
+        double U[8][8]{};
+        for (int k = 0; k < 8; ++k)
+            for (int r = 0; r < 8; ++r) U[r][k] = V[r][ord[k]];
+
+        for (int plane = 0; plane < 2; ++plane) {
+            int off = plane * 4;
+            double S[8][8]{}, Q[8][8]{};
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j) {
+                    double s = 0.0;
+                    for (int r = 0; r < 8; ++r) {
+                        double t = 0.0;
+                        for (int c = 0; c < 8; ++c) t += covTot[r][c] * U[c][off + j];
+                        s += U[r][off + i] * t;
+                    }
+                    S[i][j] = s;
+                }
+            jacobi_sym(4, S, Q);
+            int pord[4] = {0, 1, 2, 3};
+            std::sort(pord, pord + 4, [&](int a, int b) { return S[a][a] > S[b][b]; });
+            for (int k = 0; k < 4; ++k)
+                for (int r = 0; r < 8; ++r) {
+                    double s = 0.0;
+                    for (int j = 0; j < 4; ++j) s += U[r][off + j] * Q[j][pord[k]];
+                    double wr = double(chW[r]);
+                    W[r][off + k] = (wr > 1e-9) ? (s / wr) : 0.0;
+                    F[off + k][r] = s * wr;
+                }
         }
     }
 
@@ -996,16 +1090,67 @@ inline JtcDirectBC7Asset encode_jtc_direct_bc7(const PBRTexture& src, bool hasCh
         }
     }
 
-    // Robust percentile [lo, hi] per latent channel
+    // Aliasing-free stratified jittered sampling + RD-optimal [lo, hi] per latent channel
     float lo[8]{}, hi[8]{};
-    for (int k = 0; k < 8; ++k) {
-        size_t step = std::max<size_t>(1, n0 / 65536);
-        std::vector<float> tmp; tmp.reserve((n0 + step - 1) / step);
-        for (size_t i = 0; i < n0; i += step) tmp.push_back(z0[k][i]);
-        std::sort(tmp.begin(), tmp.end());
-        lo[k] = tmp[size_t(double(tmp.size() - 1) * 0.0005)];
-        hi[k] = tmp[size_t(double(tmp.size() - 1) * 0.9995)];
-        if (hi[k] - lo[k] < 1e-4f) { lo[k] -= 0.01f; hi[k] += 0.01f; }
+    {
+        int stride = 1;
+        while (((src.width + stride - 1) / stride) * ((src.height + stride - 1) / stride) > 65536) stride <<= 1;
+        int sampW = (src.width + stride - 1) / stride;
+        int sampH = (src.height + stride - 1) / stride;
+        std::vector<size_t> sampIdx;
+        sampIdx.reserve(size_t(sampW) * sampH);
+        for (int sy = 0; sy < sampH; ++sy) {
+            int cellH = std::min(stride, src.height - sy * stride);
+            for (int sx = 0; sx < sampW; ++sx) {
+                int cellW = std::min(stride, src.width - sx * stride);
+                uint32_t h = uint32_t(sx) * 73856093u ^ uint32_t(sy) * 19349663u ^ 0x9e3779b9u;
+                h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13;
+                int x = sx * stride + int(h % uint32_t(cellW));
+                int y = sy * stride + int((h >> 16) % uint32_t(cellH));
+                sampIdx.push_back(size_t(y) * src.width + x);
+            }
+        }
+        const size_t nSamp = sampIdx.size();
+        const double invN = 1.0 / double(std::max<size_t>(1, nSamp));
+        std::vector<float> tmp(nSamp);
+        std::vector<double> p1(nSamp + 1, 0.0), p2(nSamp + 1, 0.0);
+        constexpr double alphaQ = 2.0e-5;
+        constexpr double fracs[] = {0.0, 0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005};
+        for (int k = 0; k < 8; ++k) {
+            for (size_t i = 0; i < nSamp; ++i) tmp[i] = z0[k][sampIdx[i]];
+            std::sort(tmp.begin(), tmp.end());
+            for (size_t i = 0; i < nSamp; ++i) {
+                double v = double(tmp[i]);
+                p1[i + 1] = p1[i] + v;
+                p2[i + 1] = p2[i] + v * v;
+            }
+            double bestCost = 1e300;
+            float bestLo = tmp.front(), bestHi = tmp.back();
+            for (double fLo : fracs) {
+                size_t iLo = size_t(double(nSamp - 1) * fLo);
+                double a = double(tmp[iLo]);
+                double cLo = (double(iLo) * a * a - 2.0 * a * p1[iLo] + p2[iLo]) * invN;
+                for (double fHi : fracs) {
+                    size_t iHi = (nSamp - 1) - size_t(double(nSamp - 1) * fHi);
+                    if (iHi <= iLo) continue;
+                    double b = double(tmp[iHi]);
+                    size_t nHi = nSamp - 1 - iHi;
+                    double s1Hi = p1[nSamp] - p1[iHi + 1];
+                    double s2Hi = p2[nSamp] - p2[iHi + 1];
+                    double cHi = (s2Hi - 2.0 * b * s1Hi + double(nHi) * b * b) * invN;
+                    double span = b - a;
+                    double cost = cLo + cHi + alphaQ * span * span;
+                    if (cost < bestCost) {
+                        bestCost = cost;
+                        bestLo = float(a);
+                        bestHi = float(b);
+                    }
+                }
+            }
+            lo[k] = bestLo;
+            hi[k] = bestHi;
+            if (hi[k] - lo[k] < 1e-4f) { lo[k] -= 0.01f; hi[k] += 0.01f; }
+        }
     }
 
     // Exact channel importance weights for BC7 block encoder: ||W[:,k]||_w^2 * (hi[k] - lo[k])^2

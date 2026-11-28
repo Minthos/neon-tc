@@ -21,5 +21,8 @@ results/*
 !results/scene_summary_sponza_nntc_default_cool.csv
 !results/sponza_gpu_vs_nntc_default.png
 !results/sponza_visual_diff_nntc_default_vs_direct.png
+!results/gpu_encoder_speedup.png
 !results/scene_direct_dashboard.png
+!results/scene_direct_sponza.png
+!results/scene_direct_bistro.png
 !results/scene_direct_bistro_msaa4.png
