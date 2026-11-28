@@ -1,0 +1,25 @@
+# Optional 3D scene assets (download on demand via scripts/download_assets.py)
+assets/
+
+# Compiled binaries & build artifacts
+jtc_bench
+scene_bench
+jtc_direct_bench
+nntc_compare
+*.o
+*.out
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Generated benchmark renders, diffs, and scratch CSVs
+results/*
+!results/scene_summary.csv
+!results/scene_summary_msaa4.csv
+!results/scene_summary_sponza_nntc_default.csv
+!results/scene_summary_sponza_nntc_default_cool.csv
+!results/sponza_gpu_vs_nntc_default.png
+!results/sponza_visual_diff_nntc_default_vs_direct.png
+!results/scene_direct_dashboard.png
+!results/scene_direct_bistro_msaa4.png

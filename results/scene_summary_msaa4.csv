@@ -1,0 +1,7 @@
+scene,device,mode,vram_tex_mb,vram_lru_mb,vram_total_mb,eff_bpp,cold_frame_ms,steady_total_ms,steady_vis_ms,steady_discover_ms,steady_decode_ms,steady_shade_ms,avg_misses_per_frame,max_resident_tiles,render_psnr_f0,render_psnr_f30,render_psnr_f59,render_mae_avg
+bistro,"NVIDIA GeForce GTX 1650",Uncompressed-RGBA8,2155.56,0,2155.56,107.26,4.3303,5.4937,3.41357,0,0,2.04595,0,0,99,99,99,0
+bistro,"NVIDIA GeForce GTX 1650",HW-BC1+BC5+BC1,440.651,0,440.651,21.9267,4.31296,5.02416,3.35248,0,0,1.67728,0,0,46.5006,44.1941,48.5709,0.745522
+bistro,"NVIDIA GeForce GTX 1650",JTC-Direct-BC7(1x+1/2x),279.938,0,279.938,13.9297,4.484,5.19722,3.39754,0,0,1.81395,0,0,50.8722,45.8051,51.3333,0.378084
+bistro,"NVIDIA GeForce GTX 1650",JTC-Direct-BC7(1x+1x),440.707,0,440.707,21.9295,4.50554,5.19434,3.39078,0,0,1.82813,0,0,55.3101,50.2687,54.81,0.209079
+bistro,"NVIDIA GeForce GTX 1650",NNTC(c0=2 c1=4),280.01,0,280.01,13.9333,4.94566,5.88835,3.39184,0,0,2.46989,0,0,50.3657,37.5903,44.8331,0.733719
+bistro,"NVIDIA GeForce GTX 1650",JTC-8ch+LRU,120.377,104.858,225.235,5.98997,10.0091,8.22861,3.3345,0.802816,0.671296,3.41584,246.898,8192,47.3915,42.4912,46.7891,0.613199

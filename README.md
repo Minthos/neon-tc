@@ -122,8 +122,8 @@ On Bistro (`196` materials, GTX 1650), this cuts total encoding time from **`123
 
 - **OS / Compiler**: Linux with `g++` supporting C++20 (`-std=c++20 -O3 -march=native`).
 - **Vulkan**: Vulkan 1.2 driver + headers (`libvulkan-dev`) and Google `shaderc` (`libshaderc-dev`).
-- **Python 3** (for charts & visual comparisons): `numpy`, `Pillow` (`PIL`).
-- **Assets**: Place glTF scenes under `assets/sponza/Sponza.gltf` and `assets/bistro/bistro.gltf`.
+- **Python 3** (for optional asset downloads, charts & visual comparisons): `numpy`, `Pillow` (`PIL`) for plotting (`download_assets.py` uses Python stdlib only).
+- **Optional 3D Scene Assets** (excluded from git so cloning stays lightweight): fetched on demand via `scripts/download_assets.py` into `assets/sponza/` (~51 MB) and `assets/bistro/` (~2.1 GB). Standalone `./jtc_bench` requires **no external assets** (it generates procedural PBR materials).
 - **Optional (for NNTC head-to-head comparison)**: Clone and build [`richgel999/nntc`](https://github.com/richgel999/nntc) at `/tmp/nntc/build/nntc_encode`.
 
 ### Building `jtc_bench` and `scene_bench`
@@ -134,6 +134,21 @@ make all
 
 # Or build just the 3D scene benchmark
 make scene_bench
+```
+
+### Downloading Optional 3D Scene Assets
+
+`scene_bench` automatically skips any scene whose assets are not present on disk:
+
+```bash
+# Lightweight quick start: Khronos Sponza (~51 MB)
+python3 scripts/download_assets.py --sponza
+
+# Full benchmark suite: add Amazon Lumberyard Bistro (~2.1 GB)
+python3 scripts/download_assets.py --bistro
+
+# Or download both at once (~2.15 GB)
+python3 scripts/download_assets.py --all
 ```
 
 ### Running the 3D Scene Benchmarks
@@ -333,4 +348,5 @@ Plain PCA + BC7 gets you partway there, but four targeted optimizations push qua
 | `src/scene_shaders.hpp` | GLSL shaders for visibility pass, 4× MSAA surface merging, Uncompressed, BCn, `JTC-Direct-BC7`, NNTC, and `JTC-8ch+LRU` |
 | `src/nntc_scene_helper.hpp` | Upstream `nntc_encode` (CUDA/CPU) scene harness, disk caching, and DDS/JSON loader |
 | `src/jtc8_codec.hpp`, `src/gpu_jtc8_enc.hpp` | Companion ultra-low-bitrate `JTC-8ch` virtual-texturing codec & Vulkan GPU encoder |
+| `scripts/download_assets.py` | Optional on-demand downloader for Khronos Sponza (~51 MB) and Amazon Lumberyard Bistro (~2.1 GB) |
 | `scripts/plot_scene_direct.py`, `scripts/plot_sponza_gpu_vs_nntc.py` | Pure-PIL benchmark dashboard & visual error-map generators |

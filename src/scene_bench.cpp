@@ -3967,14 +3967,39 @@ int main(int argc, char** argv) {
         if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { chosen = pd; break; }
     }
 
+    std::filesystem::create_directories("results");
+
+    const std::string sponza_gltf = "assets/sponza/Sponza.gltf";
+    const std::string bistro_gltf = "assets/bistro/bistro.gltf";
+    if (run_sponza && !std::filesystem::exists(sponza_gltf)) {
+        std::cout << "Skipping 'sponza' (" << sponza_gltf << " not found). "
+                  << "Download with: python3 scripts/download_assets.py --sponza\n";
+        run_sponza = false;
+    }
+    if (run_bistro && !std::filesystem::exists(bistro_gltf)) {
+        std::cout << "Skipping 'bistro' (" << bistro_gltf << " not found). "
+                  << "Download with: python3 scripts/download_assets.py --bistro\n";
+        run_bistro = false;
+    }
+    if (!run_sponza && !run_bistro) {
+        std::cerr << "\nNo 3D scene assets found under assets/.\n"
+                  << "Optional 3D scene assets are excluded from git; fetch them with:\n"
+                  << "  python3 scripts/download_assets.py --sponza   # ~51 MB\n"
+                  << "  python3 scripts/download_assets.py --bistro   # ~2.1 GB\n"
+                  << "  python3 scripts/download_assets.py --all      # both scenes\n"
+                  << "(For asset-free synthetic PBR benchmarks, run ./jtc_bench instead.)\n";
+        vkDestroyInstance(inst, nullptr);
+        return 1;
+    }
+
     std::vector<SceneSummaryRow> all_rows;
     if (compare_4k_msaa) {
         if (run_sponza) {
-            auto r = run_compare_4k_msaa4(inst, chosen, "sponza", "assets/sponza/Sponza.gltf", q_base, num_frames);
+            auto r = run_compare_4k_msaa4(inst, chosen, "sponza", sponza_gltf, q_base, num_frames);
             all_rows.insert(all_rows.end(), r.begin(), r.end());
         }
         if (run_bistro) {
-            auto r = run_compare_4k_msaa4(inst, chosen, "bistro", "assets/bistro/bistro.gltf", q_base, num_frames);
+            auto r = run_compare_4k_msaa4(inst, chosen, "bistro", bistro_gltf, q_base, num_frames);
             all_rows.insert(all_rows.end(), r.begin(), r.end());
         }
         std::ofstream csv("results/msaa4_compare_summary.csv");
@@ -3996,11 +4021,11 @@ int main(int argc, char** argv) {
     }
 
     if (run_sponza) {
-        auto r = run_scene_benchmark(inst, chosen, "sponza", "assets/sponza/Sponza.gltf", max_dim, q_base, num_frames, true, flags);
+        auto r = run_scene_benchmark(inst, chosen, "sponza", sponza_gltf, max_dim, q_base, num_frames, true, flags);
         all_rows.insert(all_rows.end(), r.begin(), r.end());
     }
     if (run_bistro) {
-        auto r = run_scene_benchmark(inst, chosen, "bistro", "assets/bistro/bistro.gltf", max_dim, q_base, num_frames, true, flags);
+        auto r = run_scene_benchmark(inst, chosen, "bistro", bistro_gltf, max_dim, q_base, num_frames, true, flags);
         all_rows.insert(all_rows.end(), r.begin(), r.end());
     }
 
