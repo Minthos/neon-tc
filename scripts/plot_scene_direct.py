@@ -94,8 +94,8 @@ def build_scene_dashboard():
     f_xs = load_font(11, False)
     f_tag = load_font(12, True)
 
-    dr.text((38, 22), "Full 3D Scene Benchmark: Sponza (1x), Bistro (1x) & Bistro (4x MSAA) — Including RD-Adaptive JTC-Direct-BC7", fill=TXT, font=f_h1)
-    dr.text((38, 66), "1920x1080, 16x Aniso Visibility-Buffer PBR + 2048 Shadow Map + 60-Frame Flythrough  |  NVIDIA GeForce GTX 1650 (4 GB VRAM)  |  GPU Encode: 0.2s Sponza / 1.0–1.4s Bistro", fill=MUTED, font=f_sub)
+    dr.text((38, 22), "3D Scene Benchmark: Sponza (1x), Bistro (1x) & Bistro (4x MSAA)", fill=TXT, font=f_h1)
+    dr.text((38, 66), "1920x1080, 16x Aniso Visibility-Buffer PBR + 2048 Shadow Map + 60-Frame Flythrough  |  NVIDIA GeForce GTX 1650 (4 GB VRAM)  |  GPU Encode: 0.15–0.23s Sponza, 1.0–1.4s Bistro", fill=MUTED, font=f_sub)
 
     groups = [
         ("Sponza 1x (26 mats)",       "sponza"),
@@ -174,7 +174,7 @@ def build_scene_dashboard():
     p2 = (1252, 108, 2444, 748)
     draw_rr(dr, p2, 14, CARD, BORDER, 1)
     dr.text((p2[0] + 22, p2[1] + 16), "B. 1080p Render Quality (Avg PSNR dB vs Uncomp GT) & VRAM", fill=TXT, font=f_h2)
-    dr.text((p2[0] + 22, p2[1] + 44), "Higher = Better  |  Bistro Adaptive (265 MB) beats NNTC (280 MB) by +6.08 dB at LESS VRAM; 1x+1x hits 53.78 dB!", fill=MUTED, font=f_sm)
+    dr.text((p2[0] + 22, p2[1] + 44), "Higher = Better  |  Bistro Adaptive (265 MB) beats NNTC (280 MB) by +6.07 dB at less VRAM; 1x+1x reaches 53.78 dB", fill=MUTED, font=f_sm)
 
     qx0, qy0, qx1, qy1 = p2[0] + 70, p2[1] + 94, p2[2] - 20, p2[3] - 96
     pmin, pmax = 36.0, 56.8
@@ -233,7 +233,7 @@ def build_scene_dashboard():
     p3 = (36, 772, 2444, 2028)
     draw_rr(dr, p3, 14, CARD, BORDER, 1)
     dr.text((p3[0] + 22, p3[1] + 16), "C. Complete 3D Scene Benchmark Results (GTX 1650, 1920x1080, 16x Aniso, 60-Frame Flythrough)", fill=TXT, font=f_h2)
-    dr.text((p3[0] + 22, p3[1] + 44), "Zero-Cache JTC-Direct-BC7 encodes all 196 Bistro materials in 1.0–1.4 s on GTX 1650 (5x faster than uploading Uncompressed RGBA8) and dominates every Pareto point!", fill=MUTED, font=f_sm)
+    dr.text((p3[0] + 22, p3[1] + 44), "Zero-cache JTC-Direct-BC7 encodes all 196 Bistro materials in 1.0–1.4 s on GTX 1650 (5x faster than uploading raw RGBA8) with exact 16x hardware aniso", fill=MUTED, font=f_sm)
 
     tx0, ty0, tx1, ty1 = p3[0] + 20, p3[1] + 78, p3[2] - 20, p3[3] - 18
     draw_rr(dr, (tx0, ty0, tx1, ty1), 10, (16, 20, 31), BORDER, 1)
@@ -462,23 +462,23 @@ if __name__ == "__main__":
     build_scene_dashboard()
     build_scene_visual(
         "sponza", "sponza", "",
-        "Crytek Sponza (1x) — 7-Mode PBR Render Comparison (With RD-Adaptive JTC-Direct-BC7)",
-        "1920x1080 16x Aniso Visibility-Buffer PBR  |  GPU Encode: 0.2s  |  Direct 1x+1/2x (45.1 MB) beats NNTC (45.1 MB) by +5.23 dB on Frame 30; Adaptive hits 46.72 dB!",
+        "Crytek Sponza (1x) — 7-Mode PBR Render Comparison",
+        "1920x1080 16x Aniso Visibility-Buffer PBR  |  GPU Encode: 0.16–0.23s  |  Direct 1x+1/2x (45.1 MB) beats NNTC (45.1 MB) by +5.23 dB on Frame 30; Adaptive reaches 46.72 dB",
         (420, 420, 320, 240), (1120, 480, 320, 240),
         "results/scene_direct_sponza.png",
     )
     build_scene_visual(
         "bistro", "bistro", "",
-        "Amazon Lumberyard Bistro (1x) — 7-Mode PBR Render Comparison (With RD-Adaptive JTC-Direct-BC7)",
-        "1920x1080 16x Aniso Visibility-Buffer PBR  |  4.21M Triangles, 196 PBR Materials  |  Adaptive encodes in 1.1 s (265 MB VRAM) and beats NNTC (280 MB) by +10.61 dB on Frame 30!",
+        "Amazon Lumberyard Bistro (1x) — 7-Mode PBR Render Comparison",
+        "1920x1080 16x Aniso Visibility-Buffer PBR  |  4.21M Triangles, 196 PBR Materials  |  Adaptive encodes in 1.1 s (265 MB VRAM) and beats NNTC (280 MB) by +10.61 dB on Frame 30",
         (1460, 620, 320, 240), (1140, 400, 320, 240),
         "results/scene_direct_bistro.png",
     )
     if os.path.exists("results/render_bistro_msaa4_nntc.ppm"):
         build_scene_visual(
             "bistro", "bistro_msaa4", "msaa4_",
-            "Amazon Lumberyard Bistro (4x MSAA) — 7-Mode PBR Render Comparison (With RD-Adaptive JTC-Direct-BC7)",
-            "1920x1080 4x MSAA Surface-Merged Visibility Buffer + 16x Aniso PBR  |  Adaptive (265 MB, 1.1 s GPU enc) beats NNTC (280 MB) by +10.22 dB on Frame 30!",
+            "Amazon Lumberyard Bistro (4x MSAA) — 7-Mode PBR Render Comparison",
+            "1920x1080 4x MSAA Surface-Merged Visibility Buffer + 16x Aniso PBR  |  Adaptive (265 MB, 1.1 s GPU enc) beats NNTC (280 MB) by +10.22 dB on Frame 30",
             (1460, 620, 320, 240), (1140, 400, 320, 240),
             "results/scene_direct_bistro_msaa4.png",
             compare_1x_crop=(1190, 320, 120, 90),

@@ -1,24 +1,30 @@
 # JTC-Direct-BC7 — Hardware-Native Linear Joint Texture Compression for PBR Materials
 
-JTC-Direct-BC7 is a zero-cache, random-access joint PBR texture compression codec and Vulkan Compute GPU encoder. It compresses a 7–8 channel PBR material stack (Albedo RGB, Normal XY, Roughness, Metallic, optional AO/Height) into two standard `VK_FORMAT_BC7_UNORM_BLOCK` mip chains—or a single 1x BC7 chain for low-rank materials in RD-Adaptive mode—plus a 304-byte per-material affine decode record, decoded inline in the shader via 14 `dot4` instructions with full hardware 16x anisotropic and trilinear filtering.
+JTC-Direct-BC7 is a random-access joint PBR texture compression format and Vulkan Compute GPU encoder.
 
-On an NVIDIA GeForce GTX 1650 (1920x1080, 16x anisotropic filtering):
+In a typical 3D renderer, each PBR material stores Albedo (RGB), Normal (XY), and Roughness/Metallic as separate block-compressed textures (for example `BC1 + BC5 + BC1`, 16 bpp base / 21.3 bpp with mipmaps). Because those maps share the same underlying surface geometry—cracks, mortar, wood grain, scratches—compressing them independently pays for the same spatial structure three times. Neural material codecs such as NVIDIA RTX NTC exploit that cross-channel correlation to reach very low bitrates, but they rely on per-texel nonlinear MLP decoders that add shader overhead, require specialized hardware for best speed, break exact hardware anisotropic filtering, and take tens of seconds per material to encode.
 
-- Vulkan Compute GPU encoding: encodes and uploads all 26 Sponza materials in 0.15–0.23 s (6–9 ms/material, 5,700x–8,200x faster than upstream NNTC-Default CUDA at 1,313.3 s on the same GPU) and all 196 Amazon Lumberyard Bistro materials (160.8 Mpx) in 1.0–1.4 s (5.1–7.1 ms/material, 112x faster than 16-thread CPU and 5.1x faster than uploading uncompressed RGBA8 at 5.6 s).
-- RD-Adaptive per-material resolution (`JTC-Direct-BC7 Adaptive`): selects 1x1 (single-fetch), 1/4x, 1/2x, or 1x for Plane 1 per material via a multi-mip rate-distortion model. On Bistro 1x and 4x MSAA, Adaptive uses 265.0 MB (13.19 bpp, 5.4% less VRAM than NNTC) while outperforming NNTC (`c0=2, c1=4`) by +5.92 to +6.07 dB (50.10–50.18 dB vs 44.03–44.26 dB), shading 27–29% faster, and outperforming `HW-BC1+BC5+BC1` (440.7 MB) by +3.71 to +3.76 dB with 39.9% less VRAM.
-- Operating points across bitrates:
-  - `1x+1/4x` (11.93–12.34 bpp): +4.01 to +5.08 dB over NNTC (13.93–14.34 bpp) using 14.0–14.4% less VRAM, and higher PSNR than `HW-BC1+BC5+BC1` (22 bpp) at 45% less VRAM.
-  - `1x+1/2x` (13.93–14.34 bpp, matching NNTC VRAM): +3.79 dB over NNTC-Default on Sponza and +4.93 to +5.11 dB over NNTC on Bistro, shading 23–38% faster.
-  - `1x+1x` (21.93–22.34 bpp, matching `HW-BC1+BC5+BC1` VRAM): 49.90 dB on Sponza and 53.74–53.78 dB on Bistro (+4.68 to +7.36 dB over `HW-BC1+BC5+BC1`).
+JTC-Direct-BC7 takes a strictly linear, hardware-native approach designed to work on any DX11/Vulkan/Metal GPU and encode fast enough for runtime procedural texture generation:
+
+- Joint packing into standard BC7: a per-material 8x8 linear transform (KLT/PCA) decorrelates all 7–8 PBR channels and packs them into one or two standard `VK_FORMAT_BC7_UNORM_BLOCK` mip chains ("Plane 0" at full resolution and an optional reduced- or full-resolution "Plane 1") plus a 304-byte per-material decode matrix.
+- Exact hardware 16x anisotropic filtering: because the runtime decoder is purely affine (`M0 * s0 + M1 * s1 + b`, 14 `dot4` instructions), it commutes with linear filtering. The GPU's fixed-function TMU handles BC7 decompression, mipmapping, and 16x anisotropic filtering with zero cache or indirection.
+- Fast GPU encoding: a pure-`fp32` Vulkan Compute encoder compresses and uploads an entire scene in milliseconds per material—fast enough for asset pipelines, interactive authoring, or baking procedurally generated textures at runtime.
+
+Summary on an NVIDIA GeForce GTX 1650 (1920x1080, 16x anisotropic filtering):
+
+- Encode speed: 0.15–0.23 s for all 26 Sponza materials (6–9 ms/material) and 1.0–1.4 s for all 196 Amazon Lumberyard Bistro materials (5.1–7.1 ms/material, 5x faster than uploading uncompressed RGBA8 over PCIe and 5,700x–8,200x faster than upstream NNTC-Default CUDA on the same GPU).
+- Quality and VRAM: in rate-distortion adaptive mode (`Adaptive`, default), Bistro uses 265.0 MB (13.19 bpp — 40% less VRAM than `BC1+BC5+BC1` and 5.4% less than `NNTC`), scores 50.10–50.18 dB rendered PSNR (+3.7 dB over `BC1+BC5+BC1`, +5.9 to +6.1 dB over `NNTC`), and shades faster than both.
+- Higher- and lower-bitrate operating points: a fixed `1x+1/4x` mode (11.93–12.34 bpp) still beats both `NNTC` and `BC1+BC5+BC1` in rendered PSNR at 45% less VRAM than `BCn`; a fixed `1x+1x` mode (21.93–22.34 bpp, matching `BC1+BC5+BC1` VRAM) reaches 49.90 dB on Sponza and 53.74–53.78 dB on Bistro (+4.7 to +7.4 dB over `BC1+BC5+BC1`).
 
 ---
 
 ## 1. Upstream Credits & Attribution
 
-This project builds upon ideas, baselines, assets, and libraries from the graphics community:
+This project builds on ideas, baselines, assets, and libraries from the graphics community:
 
-- NNTC — Non-Neural / Neural-Inspired Multi-Scale Texture Compression ([`richgel999/nntc`](https://github.com/richgel999/nntc) by Richard Geldreich, Jr.): primary inspiration for multi-scale latent-plane PBR material packing (`c0=2` full-res BC5 + `c1=4` quarter-res RGBA8) and the reference CPU/CUDA encoder (`nntc_encode`) used for head-to-head comparisons.
-- Random-Access Neural Compression of Material Textures (NTC) (Karthik Vaidyanathan, Marco Salvi, Bartlomiej Wronski, Tomas Akenine-Möller, Pontus Ebelin, Aaron Lefohn — NVIDIA Research, *ACM SIGGRAPH 2023*): foundational work demonstrating joint random-access compression of multi-channel PBR material sets with per-material decoders.
+- NNTC ([`richgel999/nntc`](https://github.com/richgel999/nntc) by Richard Geldreich, Jr.): inspiration for multi-scale latent-plane PBR material packing (`c0=2` full-res BC5 + `c1=4` quarter-res RGBA8) and the reference CPU/CUDA encoder (`nntc_encode`) used for head-to-head benchmarks.
+- Random-Access Neural Compression of Material Textures (NTC) (Karthik Vaidyanathan, Marco Salvi, Bartlomiej Wronski, Tomas Akenine-Möller, Pontus Ebelin, Aaron Lefohn — NVIDIA Research, *ACM SIGGRAPH 2023*): foundational work on joint random-access compression of multi-channel PBR material sets.
+- Multi-channel PBR correlation & PCA analysis: Sebastian Aaltonen (for emphasizing cross-channel PBR correlation in practical texture compression) and Bart Wronski (2020 analysis of PCA/SVD on PBR texture sets and the cross-channel block-contention pitfalls of feeding decorrelated channels into GPU block formats).
 - 3D Benchmark Scenes:
   - Sponza (glTF 2.0 PBR): originally modeled by Frank Meinl (Crytek), PBR glTF conversion via the Khronos Group glTF Sample Assets.
   - Amazon Lumberyard Bistro: originally created by Amazon Lumberyard and distributed via NVIDIA ORCA (CC-BY 4.0).
@@ -30,7 +36,7 @@ This project builds upon ideas, baselines, assets, and libraries from the graphi
 
 ---
 
-## 2. Algorithm & Optimizations
+## 2. Algorithm & Optimizations (Expert Overview)
 
 ### 2.1 Core Formulation: Hardware-Commutative Linear Latent Compression
 
@@ -42,7 +48,7 @@ $$
 
 with perceptual/shading channel weights $\mathbf{w} = [1.15,\, 1.15,\, 1.15,\, 1.35,\, 1.35,\, 1.0,\, 1.0,\, w_7]^T$ ($w_7 = 0$ when only 7 channels are active).
 
-Unlike nonlinear neural decoders (such as NTC's per-texel MLPs) or nonlinear cross-scale selectors (such as NNTC's `c0`/`c1` bilinear/quadratic interactions), JTC-Direct-BC7 restricts the runtime decoder to an affine transform over two hardware-compressed `VK_FORMAT_BC7_UNORM_BLOCK` texture planes:
+JTC-Direct-BC7 restricts the runtime decoder to an affine transform over two hardware-compressed `VK_FORMAT_BC7_UNORM_BLOCK` mip chains—Plane 0 (`s0`) at full resolution and Plane 1 (`s1`) at an operating-point-dependent resolution:
 
 $$
 \hat{\mathbf{y}}(\mathbf{u}) = \mathbf{M}_0\,\mathbf{s}_0(\mathbf{u}) + \mathbf{M}_1\,\mathbf{s}_1(\mathbf{u}) + \mathbf{b},
@@ -50,11 +56,11 @@ $$
 
 where $\mathbf{s}_0(\mathbf{u}), \mathbf{s}_1(\mathbf{u}) \in [0, 1]^4$ are returned directly by hardware `textureGrad()` with 16x anisotropic trilinear filtering.
 
-Key properties of a linear decoder on GPU hardware:
+Key properties on GPU hardware:
 
-1. Exact anisotropic commutation: because any linear operator $L$ commutes with convex filter kernels $K$ ($L(K * \mathbf{s}) = K * L(\mathbf{s})$), the GPU's fixed-function TMU performs full 16x anisotropic and trilinear filtering before decoding with zero filtering artifacts and zero multi-tap shader reconstruction.
-2. Zero cache, zero indirection, zero register spill: unlike tile-based virtual-texturing codecs (such as our companion `JTC-8ch+LRU` in `src/jtc8_codec.hpp`), there is no page table, no LRU cache, no tile-discovery pass, and no software decode pass.
-3. Single-fetch fast path and 14 `dot4` instructions: each material stores a 304-byte `DirectBC7Mat` SSBO record (`vec4 M0[8]`, `vec4 M1[8]`, `vec4 biasLo`, `vec4 biasHi`, `uvec4 meta`). Dequantization (`lo`, `hi - lo`) and the inverse KLT transform are pre-baked into $(\mathbf{M}_0, \mathbf{M}_1, \mathbf{b})$. When Adaptive selects a 1x1 constant Plane 1 (`meta.x != 0u`), the shader skips the `texPlane1` fetch entirely and shades the full PBR material from a single BC7 lookup:
+1. Exact anisotropic commutation: because any linear operator $L$ commutes with convex filter kernels $K$ ($L(K * \mathbf{s}) = K * L(\mathbf{s})$), the GPU's fixed-function TMU performs full 16x anisotropic and trilinear filtering before decoding with zero filtering distortion and zero multi-tap shader reconstruction.
+2. Zero cache, zero indirection, zero register spill: unlike virtual-texturing codecs (such as the companion `JTC-8ch+LRU` codec included in this repo for comparison), there is no page table, no LRU cache, no tile-discovery pass, and no software decode pass.
+3. Single-fetch fast path and 14 `dot4` instructions: each material stores a 304-byte `DirectBC7Mat` SSBO record (`vec4 M0[8]`, `vec4 M1[8]`, `vec4 biasLo`, `vec4 biasHi`, `uvec4 meta`). Dequantization (`lo`, `hi - lo`) and the inverse KLT transform are pre-baked into $(\mathbf{M}_0, \mathbf{M}_1, \mathbf{b})$. When a material's Plane 1 is constant (`1x1`, signaled by `meta.x != 0u`), the shader skips the second texture fetch completely and shades the entire PBR stack from a single BC7 lookup:
 
 ```glsl
 DirectBC7Mat dm = directMats[matId];
@@ -70,56 +76,61 @@ float metal  = DROW(6) + dm.biasHi.b;
 
 Four operating points are supported:
 
-- `JTC-Direct-BC7 (1x+1/4x)`: Plane 0 at 1x (8 bpp) + Plane 1 at 1/4x (0.5 bpp) = 8.5 bpp base / 11.33 bpp with mips (11.93–12.34 bpp effective with 1-bit alpha masks).
-- `JTC-Direct-BC7 (1x+1/2x)`: Plane 0 at 1x (8 bpp) + Plane 1 at 1/2x (2 bpp) = 10.0 bpp base / 13.33 bpp with mips (13.93–14.34 bpp effective, matching `NNTC c0=2, c1=4`).
-- `JTC-Direct-BC7 (Adaptive)` (default): selects 1x1 (8 bpp), 1/4x (8.5 bpp), 1/2x (10 bpp), or 1x (16 bpp) per material via Lagrangian RD optimization (`--adaptive-lambda`, default `1.5e-5`). On Bistro (196 materials), this selects 149x 1x1, 16x 1/4x, 0x 1/2x, and 31x 1x (13.19 bpp effective — smaller and faster than `1x+1/2x` with +0.96 to +0.99 dB higher PSNR).
-- `JTC-Direct-BC7 (1x+1x)`: both planes at 1x = 16.0 bpp base / 21.33 bpp with mips (21.93–22.34 bpp effective, matching `HW-BC1+BC5+BC1`).
+- `JTC-Direct-BC7 (1x+1/4x)`: Plane 0 at 1x (8 bpp) + Plane 1 at 1/4x (0.5 bpp) = 8.5 bpp base / 11.33 bpp with mips (11.93–12.34 bpp effective when 1-bit alpha masks are present).
+- `JTC-Direct-BC7 (1x+1/2x)`: Plane 0 at 1x (8 bpp) + Plane 1 at 1/2x (2 bpp) = 10.0 bpp base / 13.33 bpp with mips (13.93–14.34 bpp effective, an exact VRAM match to `NNTC c0=2, c1=4`).
+- `JTC-Direct-BC7 (Adaptive)` (default): selects Plane 1 resolution per material among 1x1 (8 bpp, single fetch), 1/4x (8.5 bpp), 1/2x (10 bpp), and 1x (16 bpp) via a multi-mip Lagrangian rate-distortion model (`--adaptive-lambda`, default `1.5e-5`). On Bistro (196 materials), this allocates 149x 1x1, 16x 1/4x, 0x 1/2x, and 31x 1x (13.19 bpp effective — smaller and faster than fixed `1x+1/2x` while gaining nearly +1 dB).
+- `JTC-Direct-BC7 (1x+1x)`: both planes at 1x = 16.0 bpp base / 21.33 bpp with mips (21.93–22.34 bpp effective, matching `HW-BC1+BC5+BC1` VRAM).
 
-### 2.2 Subspace Geometry, Channel Partitioning & PBR-Space BC7 Weights
+### 2.2 Solving PCA + Block-Compression Contention
 
-1. Spatial-frequency-aware Eckart–Young subspace split (`1x+1/2x`, `1x+1/4x`, `Adaptive`): in Pass 1 (`STATS`), the GPU computes the total weighted covariance $\boldsymbol{\Sigma}_w$, the within-4x4-block high-frequency covariance $\boldsymbol{\Sigma}_{\text{hi},4}$, and (for `1/4x` and `Adaptive`) the within-8x8-block covariance $\boldsymbol{\Sigma}_{\text{hi},8}$. For reduced-resolution Plane 1 modes, Plane 0's 4-channel basis uses the top-4 eigenvectors of the high-pass covariance (preserving fine detail at full resolution), while Plane 1 carries the complementary orthogonal subspace whose energy lives primarily at low spatial frequencies. Within each 4-channel subspace, we diagonalize the within-4x4-block covariance so BC7's shared block endpoints see uncorrelated local ramps.
-2. Exact GPU 35-partition solver for `1x+1x` (`SHADER_DIR_ENC_PART35`): when both planes are full resolution, putting two loud, uncorrelated modes in the same 4-channel BC7 block forces them to contend over shared endpoints and indices. Instead of a fixed `[0,2,4,6] / [1,3,5,7]` interleave, a GPU compute shader evaluates all $\binom{8}{4}/2 = 35$ complementary 4+4 channel partitions directly from sampled 4x4 blocks and picks the partition minimizing combined BC7 block rank-1 residual across both planes with zero CPU pixel reads.
-3. RD-optimal outlier clipping via $O(N)$ tail `std::nth_element`: each latent channel $z_k$ is normalized to $[0, 1]$ using an RD-optimal quantile range $[\text{lo}_k, \text{hi}_k]$ that balances tail clipping distortion against interior BC7 quantization step size, computed in linear time via `std::nth_element` over strided GPU samples.
-4. Exact PBR-space BC7 error metric: a unit quantization error $\Delta u_k$ in normalized latent channel $k$ induces weighted PBR MSE proportional to
+A known obstacle with applying PCA/KLT directly before GPU block compression is that formats like BC7 pack 4 channels into shared 4x4 block endpoints and interpolation indices, so uncorrelated latent channels compete for bit budget. JTC-Direct-BC7 addresses this with four coupled mechanisms:
+
+1. Spatial-frequency-aware Eckart–Young subspace split (`1x+1/2x`, `1x+1/4x`, `Adaptive`): in Pass 1 (`STATS`), the GPU computes the total weighted covariance $\boldsymbol{\Sigma}_w$, the within-4x4-block high-frequency covariance $\boldsymbol{\Sigma}_{\text{hi},4}$, and (for `1/4x` / `Adaptive`) the within-8x8-block covariance $\boldsymbol{\Sigma}_{\text{hi},8}$. When Plane 1 is subsampled, Plane 0's 4-channel basis is taken from the top-4 eigenvectors of the high-pass covariance so fine edges stay at full resolution, while Plane 1 carries the complementary orthogonal subspace whose energy is predominantly low-frequency. Within each 4-channel plane, we diagonalize the within-4x4-block covariance so BC7's local block endpoints see uncorrelated ramps.
+2. Exact GPU 35-partition channel solver for `1x+1x` (`SHADER_DIR_ENC_PART35`): when both planes are full resolution, placing two high-energy independent modes (such as albedo luminance and normal X) inside the same 4-channel BC7 block causes severe endpoint contention. Rather than using a fixed channel assignment, a compute shader evaluates all $\binom{8}{4}/2 = 35$ complementary 4+4 partitions directly on sampled 4x4 blocks and picks the split that minimizes combined BC7 block rank-1 residual across both planes.
+3. RD-optimal outlier clipping via $O(N)$ `std::nth_element`: each latent channel $z_k$ is mapped to $[0, 1]$ over an RD-optimal quantile interval $[\text{lo}_k, \text{hi}_k]$ that balances tail clipping error against interior BC7 quantization precision, computed in linear time on strided GPU samples.
+4. Exact PBR-space BC7 distortion weights: a unit quantization error $\Delta u_k$ in normalized latent channel $k$ induces weighted PBR MSE proportional to
 
 $$
 \omega_k = \left\|\mathbf{D}_w \mathbf{W}_{:,k}\right\|_2^2 \cdot \bigl(\text{hi}[k] - \text{lo}[k]\bigr)^2.
 $$
 
-Passing $\omega_k$ directly into every BC7 mode, endpoint, and partition error check turns every 4x4 block decision into direct weighted PBR-space distortion minimization.
+Passing $\omega_k$ into every BC7 mode, rotation, partition, and endpoint error check ensures that BC7 Modes 1/3/4/5/6/7 allocate precision directly according to reconstructed PBR error.
 
 ### 2.3 Multi-Mip Hardware-TMU 9x9 Ridge Regression Refit
 
-After encoding all mips to `VK_FORMAT_BC7_UNORM_BLOCK` and copying them directly into the target GPU images, we sample the live hardware-decoded BC7 images through `sampLinearClamp` across Mips 0, 1, and 2 simultaneously (computing exact 2x2 and 4x4 box-filtered ground truth in shared memory on the fly) and accumulate the 9x9 normal equations for $\boldsymbol{\phi}(\mathbf{x}) = [\mathbf{s}_0(\mathbf{x}),\, \mathbf{s}_1(\mathbf{x}),\, 1]^T$:
+Instead of keeping the analytic inverse-KLT matrix $\mathbf{W}$ after encoding, we sample the live hardware-decoded BC7 `VkImage`s through `sampLinearClamp` across Mips 0, 1, and 2 simultaneously (computing exact 2x2 and 4x4 box-filtered ground truth in shared memory) and accumulate the 9x9 normal equations for $\boldsymbol{\phi}(\mathbf{x}) = [\mathbf{s}_0(\mathbf{x}),\, \mathbf{s}_1(\mathbf{x}),\, 1]^T$:
 
 $$
 \left(\frac{1}{N}\sum_{\mathbf{x}} \boldsymbol{\phi}(\mathbf{x})\boldsymbol{\phi}(\mathbf{x})^T + \lambda \mathbf{I}_9\right) \mathbf{A}^T = \frac{1}{N}\sum_{\mathbf{x}} \boldsymbol{\phi}(\mathbf{x})\mathbf{y}(\mathbf{x})^T, \qquad \lambda = 10^{-6}.
 $$
 
-A single-workgroup GPU reduction (`SHADER_DIR_ENC_REDUCE`) collapses all workgroup sums into a single 480-byte host readback, and the host solves the 9x9 `fp64` system in under 0.1 ms. This cancels BC7 quantization bias, outlier clipping bias, and half/quarter-res bilinear upsampling bias across all mip levels, recovering roughly 0.5–1.2 dB with zero runtime cost.
+A single-workgroup GPU reduction (`SHADER_DIR_ENC_REDUCE`) collapses all workgroup sums into a 480-byte host readback, and the host solves the 9x9 `fp64` linear system in under 0.1 ms. This closed-form calibration simultaneously compensates for BC7 quantization bias, outlier clipping, and half/quarter-res bilinear upsampling across the mip chain, adding zero runtime cost.
 
 ### 2.4 Vulkan Compute GPU Encoder (`src/gpu_jtc_direct_enc.hpp`)
 
-Nine optimization stages reduced full-Bistro (196 materials, 160.8 Mpx) Adaptive encoding on a GTX 1650 from 15.4 s to 1.1 s (14.0x GPU speedup, 112x faster than 16-thread CPU, and 5.1x faster than uploading uncompressed RGBA8 at 5.6 s):
+All encoding executes in pure `fp32` Vulkan Compute across three command submissions per material, using pre-allocated reusable scratch resources (averaging 5.6 ms/material on Bistro Adaptive on a GTX 1650):
 
-1. `RGBA8_UNORM` input staging + double-buffered async CPU prefetch: packing PBR inputs as two `RGBA8_UNORM` textures halves upload bandwidth and shader VRAM reads, and overlapping the next material's CPU pack into a persistently mapped second staging slot while the GPU runs Submit 3 drops pack stalls from 162 ms to 2 ms.
-2. Strided multi-mip `STATS` + single-workgroup GPU reduction: striding 16x16 tiles to a fixed ~256x256 spatial budget for large textures and collapsing workgroup accumulators on-GPU shrinks host readbacks to under 1 KB (`sub1`: 1,100 ms to 236 ms).
-3. GPU 35-partition solver (`PART35`) + fused `PROJECT`: runs the exact 35-partition search inside Submit 2 with zero CPU pixel reads (`sub2`: 900 ms to 61 ms).
-4. 72-flip minimum-Hamming Hamiltonian-walk BC7 shader (Modes 1, 3, 4, 5, 6, 7):
-   - Evaluates Modes 1, 3, 4, 5, 6, and 7 per 4x4 block with lossless Mode-6 flat-block early-out and Mode-4/7 error gating.
-   - Replaces brute-force 64-partition subset recomputation with a 32-partition minimum-Hamming Hamiltonian walk (`BC7_P2_WALK32`) requiring 72 incremental pixel add/remove flips (vs 466 naive, 6.5x fewer ops) to screen primary 2-subset partitions before refining the top 2 candidates across Modes 1, 3, and 7.
-   - Deduplicates 4-level and 8-level 3D/1D least-squares line fits across Mode 5 and Mode 4 rotations.
-   - Copies all encoded BC7 mips directly into target `VK_FORMAT_BC7_UNORM_BLOCK` `VkImage`s via `vkCmdCopyBufferToImage` with no CPU round-trip.
-   - Cuts the Bistro BC7 compute pass from 9,500 ms to 465 ms (20.4x faster).
-5. Multi-mip `RIDGE` + 480-byte readback: executes in the same Submit 3 command buffer right after `vkCmdCopyBufferToImage` (63 ms total across all 196 Bistro materials).
+1. Staging and `STATS` (Submit 1): PBR inputs are packed as two `RGBA8_UNORM` textures into a persistently mapped double-buffered staging slot, overlapping the next material's CPU pack asynchronously while the GPU runs Submit 3. Pass 1 (`STATS`) strides 16x16 tiles over a ~256x256 spatial budget for large textures and collapses all covariance sums on-GPU into a sub-1 KB host readback for the 8x8 eigendecomposition and RD-Adaptive resolution decision.
+2. `PART35` and `PROJECT` (Submit 2): for `1x+1x` materials, `SHADER_DIR_ENC_PART35` finds the exact optimal 4+4 channel partition across all 35 splits on GPU; `PROJECT` then writes the full-resolution `RGBA16F` latent planes and strided samples for `nth_element` quantile bounds.
+3. Fused `DOWNSAMPLE` → `BC7` → `CopyBufferToImage` → `RIDGE` (Submit 3):
+   - `DOWNSAMPLE` builds the box-filtered latent mip pyramid on GPU (Plane 1 reuses mip `m + divShift` directly).
+   - `BC7` evaluates weighted BC7 Modes 1, 3, 4, 5, 6, and 7 per 4x4 block with lossless Mode-6 flat-block early-out, Mode-4/7 error gating, and deduplicated 3D/1D least-squares line fits across Mode 5 and Mode 4 rotations. For 2-subset modes (Modes 1, 3, 7), the 32 primary BC7 partitions are traversed via a precomputed minimum-Hamming Hamiltonian walk (`BC7_P2_WALK32`) requiring 72 incremental pixel add/remove flips (vs 466 naive, 6.5x fewer ops) to screen all 32 partitions before refining the top 2 candidates.
+   - `vkCmdCopyBufferToImage` copies all encoded BC7 mips directly into the caller's target `VkImage`s with no CPU round-trip.
+   - `RIDGE` samples the live hardware BC7 images across Mips 0/1/2 and reduces the 9x9 system to a single 480-byte host readback.
 
-![Vulkan Compute GPU Encoder Optimization & Bistro Pareto Frontier](results/gpu_encoder_speedup.png)
+![Vulkan Compute GPU Encoder Performance & Bistro Pareto Frontier](results/gpu_encoder_performance.png)
 
-### 2.5 3D Benchmark Pipeline & Companion Codecs
+### 2.5 Positioning Relative to Other Texture Compression Approaches
 
-- Visibility-buffer deferred shading (`src/scene_bench.cpp`, `src/scene_shaders.hpp`): renders 1920x1080 60-frame flythroughs with 16x anisotropic filtering, hardware shadow maps, and exact screen-space UV partial derivatives (`dUVdx`, `dUVdy`) reconstructed from triangle vertices.
-- 4x MSAA coplanar surface-merging: compacts multi-sample visibility edges into an indirect-dispatched compute pass (`vkCmdDispatchIndirect`) while merging coplanar triangle samples sharing a material/normal surface so interior pixels shade at 1x and edge pixels only shade unique surfaces.
-- Companion `JTC-8ch + LRU` codec (`src/jtc8_codec.hpp`, `src/gpu_jtc8_enc.hpp`): ultra-low-bitrate (4.4–9.8 bpp) 8-channel KLT + tile-entropy + GPU LRU virtual-texturing codec (2.31 ms per 1024x1024 material on GTX 1650 GPU) included to contrast zero-cache hardware-BC7 decoding against tile-cached virtual texturing.
+- Classic `BC1+BC5+BC1` (16 bpp base / 21.3 bpp w/ mips): universal hardware support and exact 16x aniso, but compresses each map blindly. JTC-Direct-BC7 matches or exceeds its shading speed while delivering either 36–40% less VRAM at higher PSNR (`1x+1/2x`, `Adaptive`) or +4.7 to +7.4 dB higher PSNR at equal VRAM (`1x+1x`).
+- Upstream `richgel999/nntc` (`c0=2, c1=4`, 10 bpp base / 13.3 bpp w/ mips): also runs on standard GPUs without MLPs, but uses nonlinear cross-scale decoding (degrading grazing-angle anisotropic filtering and increasing shading cost) and slow iterative encoding. At the same VRAM, JTC-Direct-BC7 is +3.8 to +5.1 dB higher in 3D rendered PSNR, shades 23–38% faster, and encodes several orders of magnitude faster on GPU.
+- Neural material codecs (NVIDIA RTX NTC / OpenNTC, 1.6–8 bpp base): reach much lower VRAM than any BC7-backed format (2x–5x smaller than `1x+1/2x`), making them the strongest option when extreme VRAM reduction is required on RTX 40/50-series GPUs with Cooperative Vectors and TAA. JTC-Direct-BC7 targets the practical 8.5–16 bpp production band on all GPUs where zero runtime overhead, exact hardware anisotropic filtering, and millisecond GPU encoding matter.
+- Companion `JTC-8ch + LRU` (`src/jtc8_codec.hpp`, `src/gpu_jtc8_enc.hpp`): included in this repository as a lower-bitrate (4.4–9.8 bpp compressed + 105 MB tile cache) variable-rate KLT virtual-texturing codec to contrast tile-cached software decoding against zero-cache hardware BC7 decoding in the same 3D scenes.
+
+### 2.6 3D Benchmark Pipeline
+
+- Visibility-buffer deferred shading (`src/scene_bench.cpp`, `src/scene_shaders.hpp`): renders 1920x1080 60-frame flythroughs with 16x anisotropic filtering, 2048x2048 hardware shadow maps, and exact screen-space UV partial derivatives (`dUVdx`, `dUVdy`) reconstructed from triangle vertices.
+- 4x MSAA coplanar surface-merging: compacts multi-sample visibility edges into an indirect-dispatched compute pass (`vkCmdDispatchIndirect`) while merging coplanar samples sharing a material/normal surface so interior pixels shade at 1x and edge pixels only shade unique surfaces.
 
 ---
 
@@ -131,7 +142,7 @@ Nine optimization stages reduced full-Bistro (196 materials, 160.8 Mpx) Adaptive
 - Vulkan: Vulkan 1.2 driver and headers (`libvulkan-dev`) and Google `shaderc` (`libshaderc-dev`).
 - Python 3 (optional, for asset downloads and plots): `numpy` and `Pillow` (`PIL`) for plotting (`download_assets.py` uses stdlib only).
 - Optional 3D scene assets (excluded from git): fetched on demand via `scripts/download_assets.py` into `assets/sponza/` (~51 MB) and `assets/bistro/` (~2.1 GB). Standalone `./jtc_bench` requires no external assets.
-- Optional (for NNTC comparison): clone and build [`richgel999/nntc`](https://github.com/richgel999/nntc) at `/tmp/nntc/build/nntc_encode`.
+- Optional (for NNTC head-to-head comparison): clone and build [`richgel999/nntc`](https://github.com/richgel999/nntc) at `/tmp/nntc/build/nntc_encode`.
 
 ### Building
 
@@ -164,7 +175,7 @@ python3 scripts/download_assets.py --all
 # Default comparison on Sponza & Bistro (1x, 1920x1080, 16x Aniso) including Adaptive, 1x+1/2x, 1x+1x
 ./scene_bench
 
-# Include 1x+1/4x operating point
+# Include the 1x+1/4x operating point as well
 ./scene_bench --direct-quarter
 
 # Sponza only
@@ -179,7 +190,7 @@ python3 scripts/download_assets.py --all
 # JTC-Direct-BC7 GPU-only run (skip NNTC and JTC-8ch)
 ./scene_bench --direct-only --direct-quarter
 
-# Sweep RD-Adaptive lambda (smaller = higher quality / more 1x mats; larger = lower VRAM / more 1x1 mats)
+# Tune RD-Adaptive lambda (smaller = higher quality / more 1x mats; larger = lower VRAM / more 1x1 mats)
 ./scene_bench --direct-only --adaptive-lambda 1.5e-5
 
 # Force CPU encoder for JTC-Direct-BC7
@@ -221,8 +232,8 @@ python3 scripts/plot_scene_direct.py
 # Sponza GPU-to-GPU (JTC-Direct-BC7 Vulkan vs NNTC-Fast/Default CUDA) chart & Frame-30 error strip
 python3 scripts/plot_sponza_gpu_vs_nntc.py
 
-# Vulkan Compute GPU encoder speedup progression, Bistro Pareto & 1.09 s pipeline breakdown
-python3 scripts/plot_gpu_encoder_opt.py
+# Vulkan Compute GPU encoder performance, Bistro Pareto & pipeline breakdown
+python3 scripts/plot_gpu_encoder_profile.py
 ```
 
 ---
@@ -245,7 +256,7 @@ All measurements below were captured on an NVIDIA GeForce GTX 1650 (`sm_75`, 4 G
 | NNTC-Fast (`--rounds 8 --k 0`), CUDA | 14.34 bpp | 6,623 ms (6.62 s) | ~159 s | — | ~8.3x |
 | NNTC-Default (`--rounds 20 --k 4`), CUDA | 14.34 bpp | 54,700 ms (54.7 s) | 1,313.3 s (21.9 min) | — | 1.0x |
 
-Upstream `nntc_encode` performs iterative conjugate-gradient / sparse solves and multi-round BC5 analysis-by-synthesis with substantial `fp64` arithmetic (where consumer Turing GPUs have 1/32 `fp64` throughput). JTC-Direct-BC7 is a closed-form `fp32` Vulkan Compute pipeline with `RGBA8_UNORM` double-buffered staging, a 72-flip Hamiltonian-walk BC7 shader, direct BC7-to-`VkImage` GPU copies, and a single sub-0.1 ms `fp64` 9x9 host ridge solve. Because compressed BC7 mipmaps are 8x smaller than `RGBA8` mipmaps, encoding and uploading on the GPU finishes roughly 5x faster than transferring raw uncompressed textures over PCIe.
+Upstream `nntc_encode` performs iterative conjugate-gradient / sparse solves and multi-round BC5 analysis-by-synthesis with substantial `fp64` arithmetic (where consumer Turing GPUs run `fp64` at 1/32 rate). JTC-Direct-BC7 is a closed-form `fp32` Vulkan Compute pipeline with a single sub-0.1 ms `fp64` 9x9 host solve. Because compressed BC7 mip chains are 8x smaller than uncompressed `RGBA8` mip chains, encoding and uploading on the GPU finishes roughly 5x faster than uploading raw uncompressed textures over PCIe.
 
 ### 4.2 Sponza (1920x1080, 1x, 16x Aniso — 26 PBR Materials)
 
@@ -303,50 +314,56 @@ Upstream `nntc_encode` performs iterative conjugate-gradient / sparse solves and
 
 ---
 
-## 5. How It Works (Overview)
+## 5. Deep Dive for Intermediate Programmers
 
-### Compressing PBR Channels Together
+If you have written a shader that samples an albedo map, a normal map, and a roughness/metallic map, you have all the background needed to understand how JTC-Direct-BC7 works.
 
-In a typical game engine, a material is stored as three separate compressed textures:
+### Step 1: Why Compressing PBR Textures Separately Wastes Space
 
-- Albedo (RGB) in BC1 (4 bpp)
-- Normal (XY) in BC5 (8 bpp)
-- Roughness + Metallic in BC1 or BC5 (4–8 bpp)
+In a standard renderer, one material (say a brick wall) is stored as three separate compressed textures:
 
-That adds up to 16–20+ bpp before mipmaps, and each compressor operates independently. On real materials, surface boundaries (like brick vs. mortar) appear at the same pixels across albedo, normal, and roughness, so compressing them separately duplicates the same edge structure three times.
+- Albedo (RGB) in BC1 (4 bpp) — prone to banding and blocky edges.
+- Normal (XY) in BC5 (8 bpp) — two high-precision channels.
+- Roughness + Metallic in BC1 or BC5 (4–8 bpp) — often mostly constant or tightly tied to the brick/mortar pattern.
 
-### PCA / KLT Rotation and Adaptive Plane-1 Resolution
+That totals 16–20+ bpp before mipmaps, and each texture compressor works blind to the other two. On real materials, wherever brick meets mortar, albedo, normal, and roughness all change at the same pixels. Storing that same edge layout in three independent block-compressed textures spends a large share of the VRAM budget repeating the same geometry.
 
-Treating each texel as an 8-element vector `(R, G, B, Nx, Ny, Roughness, Metallic, Aux)`, we compute a custom per-material 8x8 KLT (PCA) rotation—similar to converting RGB to YCbCr in JPEG, but tailored to each material's exact cross-channel correlations.
+### Step 2: Rotating Channels Together with PCA / KLT
 
-After rotation into 8 uncorrelated latent channels `L0..L7`:
+Think of each texel as an 8-number point `(R, G, B, Nx, Ny, Roughness, Metallic, Aux)`. Just as JPEG converts RGB to YCbCr (one brightness channel plus two lower-energy color-difference channels), PCA / KLT computes the best custom 8x8 rotation matrix for each individual material.
 
-- `L0..L3` hold almost all sharp detail (typically 96–99% of total variance).
-- `L4..L7` hold gentle, low-energy residual detail—and on simpler materials (painted plaster, glass, monotone metal), `L4..L7` are nearly zero.
+After rotating the 8 correlated PBR channels into 8 uncorrelated latent channels `L0..L7`:
 
-In RD-Adaptive mode, the encoder checks the energy in `L4..L7` and picks one of four Plane 1 sizes per material:
+- `L0..L3` capture almost all of the sharp visual detail (typically 96–99% of total variance).
+- `L4..L7` contain mostly gentle residual detail—and on simpler materials (painted plaster, glass, monotone metal), `L4..L7` are close to zero.
 
-- 1x1 constant (8 bpp base): drops Plane 1 entirely and skips the second texture fetch in the shader (149 of 196 Bistro materials).
-- 1/4x (8.5 bpp base) or 1/2x (10 bpp base): stores smooth residual detail at quarter or half resolution.
-- 1x (16 bpp base): allocates full resolution to both planes for complex multi-material surfaces (31 of 196 Bistro materials).
+We pack `L0..L3` into one standard 4-channel BC7 texture ("Plane 0", 8 bpp) and `L4..L7` into a second BC7 texture ("Plane 1") whose resolution matches how much detail is actually left in `L4..L7`:
 
-### Why a Linear Decoder Works Well on GPUs
+- 1x1 constant (8 bpp base): `L4..L7` carry almost no detail, so Plane 1 is dropped and the shader skips the second texture fetch altogether (149 of 196 Bistro materials qualify).
+- 1/4x (8.5 bpp base) or 1/2x (10 bpp base): `L4..L7` vary smoothly across the surface, so Plane 1 is stored at quarter or half resolution.
+- 1x (16 bpp base): complex multi-material surfaces get full resolution on both planes (31 of 196 Bistro materials).
 
-GPU Texture Mapping Units (TMUs) perform 16x anisotropic and trilinear filtering in dedicated hardware, averaging up to 32 texels before returning a `vec4`. With a nonlinear decoder (such as an MLP), filtering in latent space does not match filtering in PBR space, and decoding adds shader instructions and register pressure. With a purely linear decoder (`output = M0 * s0 + M1 * s1 + bias`), filtering commutes exactly:
+### Step 3: Why a Linear Decoder Works Well on GPUs
+
+To turn the 8 latent values `(s0, s1)` back into `(R, G, B, Nx, Ny, Rough, Metal)` inside the shader, you could use a small neural network (like NTC) or a nonlinear polynomial (like NNTC). The tradeoff is how GPUs filter textures.
+
+A GPU's Texture Mapping Unit (TMU) performs 16x anisotropic and trilinear filtering in dedicated hardware, averaging up to 32 neighboring texels before returning a single `vec4`. With a nonlinear decoder, `decode(average(texels)) != average(decode(texels))`, so hardware filtering in latent space introduces artifacts at grazing angles unless you switch to stochastic filtering plus TAA or pay for multiple shader decodes per pixel.
+
+With a purely linear decoder (`output = M0 * s0 + M1 * s1 + bias`), filtering and decoding commute exactly:
 
 $$
 M \cdot \bigl(\text{avg}(s)\bigr) + b \;=\; \text{avg}\bigl(M \cdot s + b\bigr).
 $$
 
-The shader issues one or two standard `textureGrad()` calls and reconstructs all PBR channels in 14 `dot()` instructions. On Sponza and Bistro 1x, `JTC-Direct-BC7 (Adaptive)` shades faster than `BC1+BC5+BC1` (0.92 ms vs 1.05 ms on Sponza; 1.01 ms vs 1.02 ms on Bistro) because most materials need only 1–2 texture fetches instead of 3 and read 40% less VRAM.
+The shader issues one or two ordinary `textureGrad()` calls—getting full hardware BC7 decompression, mipmapping, and 16x anisotropic filtering—and reconstructs all PBR channels in 14 `dot()` instructions. On Sponza and Bistro 1x, `JTC-Direct-BC7 (Adaptive)` shades faster than standard `BC1+BC5+BC1` (0.92 ms vs 1.05 ms on Sponza; 1.01 ms vs 1.02 ms on Bistro) because most materials issue 1–2 texture fetches instead of 3 and read 40% less VRAM.
 
-### Summary of Main Optimizations
+### Step 4: The Five Optimizations Behind Quality and Speed
 
-1. Spatial-frequency subspace split and GPU 35-partition search: measures within-4x4-block variance so sharp edges land in full-res Plane 0 and smooth gradients go to Plane 1. For full-res `1x+1x` materials, `SHADER_DIR_ENC_PART35` tests all 35 ways to partition 8 channels into two 4-channel BC7 blocks so loud independent modes do not compete for the same block endpoints.
-2. PBR-space weighted BC7 with a 72-flip Hamiltonian walk: passes per-channel visual sensitivity weights $\omega_k$ into the BC7 encoder (Modes 1, 3, 4, 5, 6, 7). The 32 primary 2-subset partition patterns are traversed in minimum-Hamming order (`BC7_P2_WALK32`), flipping on average 2 pixels per step (72 flips total vs 466 naive, 6.5x fewer ops).
-3. Multi-mip hardware-TMU ridge regression refit: samples the compressed BC7 `VkImage`s through the hardware bilinear sampler across Mips 0, 1, and 2 and solves a 9x9 ridge system on the host (< 0.1 ms) for the optimal `(M0, M1, bias)` matrix, compensating for BC7 quantization and upsampling bias with zero runtime overhead.
-4. RD-Adaptive per-material resolution and single-fetch fast path: predicts error and VRAM cost of 1x1, 1/4x, 1/2x, and 1x from Pass-1 covariance stats before BC7 encoding begins.
-5. Pure-`fp32` Vulkan Compute pipeline (1.0–1.4 s on Bistro): uses `RGBA8_UNORM` double-buffered async CPU prefetch, strided `STATS`/`RIDGE` reductions collapsing to a 480-byte host readback, linear-time `nth_element` outlier clipping, and direct `vkCmdCopyBufferToImage` uploads.
+1. Spatial-frequency subspace split and GPU 35-partition search: instead of splitting `L0..L3` vs `L4..L7` by global variance alone, the encoder measures within-4x4-block variance so sharp edges always land in full-res Plane 0 while smooth gradients go to Plane 1. For full-res `1x+1x` materials, `SHADER_DIR_ENC_PART35` tests all 35 ways to divide 8 channels into two 4-channel BC7 blocks so loud independent modes (like albedo brightness and normal X) do not fight over the same BC7 block endpoints.
+2. PBR-space weighted BC7 with a 72-flip Hamiltonian walk: inside a BC7 block, `L0` typically has far more visual impact than `L3`. Passing each latent channel's exact PBR sensitivity weight $\omega_k$ into the BC7 encoder (Modes 1, 3, 4, 5, 6, 7) directs endpoints and index bits toward channels that matter visually. To keep 2-subset BC7 modes (Modes 1, 3, 7) fast on GPU, the 32 primary 2-region partition patterns are traversed in minimum-Hamming order (`BC7_P2_WALK32`), flipping on average 2 pixels per step (72 flips total vs 466 naive, 6.5x fewer ops).
+3. Multi-mip hardware-TMU ridge regression refit: immediately after compressing the textures to BC7, a compute pass samples the live BC7 `VkImage`s through the hardware bilinear sampler across Mips 0, 1, and 2 and solves a 9x9 least-squares (ridge) system on the host (< 0.1 ms) for the optimal `(M0, M1, bias)` matrix. This cleans up systematic BC7 quantization, outlier clipping, and upsampling bias across the mip chain at zero runtime cost.
+4. RD-Adaptive per-material resolution: a lightweight multi-mip rate-distortion formula predicts the error and VRAM cost of 1x1, 1/4x, 1/2x, and 1x Plane 1 directly from the Pass-1 covariance stats before BC7 encoding begins, automatically dropping Plane 1 on simple materials and reserving full `1x+1x` for complex ones.
+5. Fast `fp32` Vulkan Compute encoder (5–7 ms/material): packing inputs as `RGBA8_UNORM` with double-buffered async CPU prefetch (overlapping the next material's pack with the current GPU encode), reducing `STATS`/`RIDGE` on-GPU to sub-1 KB readbacks, using linear-time `nth_element` quantile clipping, and copying encoded BC7 blocks directly into target `VkImage`s keeps the entire Bistro scene at 1.0–1.4 s on a GTX 1650.
 
 ### Repository Map
 
@@ -360,4 +377,4 @@ The shader issues one or two standard `textureGrad()` calls and reconstructs all
 | `src/nntc_scene_helper.hpp` | Upstream `nntc_encode` (CUDA/CPU) scene harness, disk caching, and DDS/JSON loader |
 | `src/jtc8_codec.hpp`, `src/gpu_jtc8_enc.hpp` | Companion ultra-low-bitrate `JTC-8ch` virtual-texturing codec & Vulkan GPU encoder |
 | `scripts/download_assets.py` | Optional on-demand downloader for Khronos Sponza (~51 MB) and Amazon Lumberyard Bistro (~2.1 GB) |
-| `scripts/plot_scene_direct.py`, `scripts/plot_sponza_gpu_vs_nntc.py`, `scripts/plot_gpu_encoder_opt.py` | Pure-PIL benchmark dashboards, GPU encoder breakdown & visual error-map generators |
+| `scripts/plot_scene_direct.py`, `scripts/plot_sponza_gpu_vs_nntc.py`, `scripts/plot_gpu_encoder_profile.py` | Pure-PIL benchmark dashboards, GPU encoder breakdown & visual error-map generators |

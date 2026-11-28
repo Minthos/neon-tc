@@ -62,7 +62,7 @@ def build_chart():
     f_badge = load_font(16, True)
 
     title = "Sponza 3D Full GPU-to-GPU Comparison — NVIDIA GeForce GTX 1650"
-    sub   = "1920×1080  |  16× Anisotropic Filtering  |  26 PBR Materials (24 visible textured)  |  Stage 9 Vulkan Compute GPU Encoder vs Upstream NNTC CUDA"
+    sub   = "1920×1080  |  16× Anisotropic Filtering  |  26 PBR Materials (24 visible textured)  |  Vulkan Compute (JTC-Direct-BC7) vs Upstream NNTC CUDA"
     dr.text((44, 24), title, font=f_title, fill=TXT)
     dr.text((44, 64), sub, font=f_sub, fill=MUTED)
 
@@ -87,7 +87,7 @@ def build_chart():
     # -----------------------------------------------------------------------
     cx, cy, w, h = cards[0]
     dr.text((cx + 24, cy + 18), "A. Same-GPU Encode Time (Log Scale, All Visible Sponza Materials)", font=f_ct, fill=TXT)
-    dr.text((cx + 24, cy + 46), "GTX 1650: Optimized Vulkan Compute (JTC-Direct-BC7) vs CUDA 12.0 sm_75 (NNTC)", font=f_sm, fill=MUTED)
+    dr.text((cx + 24, cy + 46), "GTX 1650: Vulkan Compute (JTC-Direct-BC7) vs CUDA 12.0 sm_75 (NNTC)", font=f_sm, fill=MUTED)
 
     px0, py0, px1, py1 = cx + 86, cy + 88, cx + w - 30, cy + h - 92
     lmin, lmax = math.log10(0.06), math.log10(4000.0)
@@ -170,7 +170,7 @@ def build_chart():
 
     draw_rr(dr, [px0 + 16, py0 + 8, px0 + 528, py0 + 68], 10, (14, 58, 52), C_DHALF, 2)
     dr.text((px0 + 30, py0 + 15), "+3.79 dB over NNTC-Default @ 45.1 MB", font=f_badge, fill=C_DHALF)
-    dr.text((px0 + 30, py0 + 39), "1x+1/4x (38.8 MB) even beats HW BCn (70.3 MB) at 45% less VRAM!", font=f_sm, fill=TXT)
+    dr.text((px0 + 30, py0 + 39), "1x+1/4x (38.8 MB) also beats HW BCn (70.3 MB) at 45% less VRAM", font=f_sm, fill=TXT)
 
     # -----------------------------------------------------------------------
     # Panel C: Steady 1080p Frame Breakdown (Vis + Shade)
