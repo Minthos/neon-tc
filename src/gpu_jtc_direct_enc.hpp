@@ -617,6 +617,85 @@ void main() {
 )GLSL";
 
 // ---------------------------------------------------------------------------
+// Pass 3-Toksvig Init & Downsample: Exact Telescoping Normal-Variance-to-Roughness
+//   Mip Filtering in Latent Space (prevents distant specular collapse on micro-grain!)
+// ---------------------------------------------------------------------------
+inline const char* SHADER_DIR_ENC_TOK_INIT = R"GLSL(
+#version 460
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba8) readonly uniform image2D imgY0;
+layout(set = 0, binding = 1, rgba8) readonly uniform image2D imgY1;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D dstTok0;
+
+layout(push_constant) uniform PC { int W, H; } pc;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.W || px.y >= pc.H) return;
+    vec4 y0 = imageLoad(imgY0, px);
+    vec4 y1 = imageLoad(imgY1, px);
+    float nx = y0.a * 2.0 - 1.0;
+    float ny = y1.r * 2.0 - 1.0;
+    float nz = sqrt(max(0.0, 1.0 - nx * nx - ny * ny));
+    imageStore(dstTok0, px, vec4(nx, ny, nz, y1.g));
+}
+)GLSL";
+
+inline const char* SHADER_DIR_ENC_DOWNSAMPLE_TOK = R"GLSL(
+#version 460
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba16f) readonly uniform image2D srcLat0;
+layout(set = 0, binding = 1, rgba16f) readonly uniform image2D srcLat1;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D dstLat0;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D dstLat1;
+layout(set = 0, binding = 4, rgba16f) readonly uniform image2D srcTok;
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D dstTok;
+
+layout(push_constant) uniform PC {
+    int srcW, srcH, dstW, dstH;
+    int skipP1, pad0, pad1, pad2;
+    vec4 fCol5P0;
+    vec4 fCol5P1;
+} pc;
+
+float tokRough(vec4 t) {
+    float L = clamp(length(t.xyz), 0.05, 1.0);
+    float varN = clamp((1.0 - L) / max(L, 0.25), 0.0, 1.0);
+    return clamp(sqrt(t.w * t.w + 0.55 * varN), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.dstW || px.y >= pc.dstH) return;
+
+    ivec2 p00 = min(px * 2, ivec2(pc.srcW - 1, pc.srcH - 1));
+    ivec2 p10 = min(px * 2 + ivec2(1, 0), ivec2(pc.srcW - 1, pc.srcH - 1));
+    ivec2 p01 = min(px * 2 + ivec2(0, 1), ivec2(pc.srcW - 1, pc.srcH - 1));
+    ivec2 p11 = min(px * 2 + ivec2(1, 1), ivec2(pc.srcW - 1, pc.srcH - 1));
+
+    vec4 t00 = imageLoad(srcTok, p00);
+    vec4 t10 = imageLoad(srcTok, p10);
+    vec4 t01 = imageLoad(srcTok, p01);
+    vec4 t11 = imageLoad(srcTok, p11);
+    vec4 tAvg = 0.25 * (t00 + t10 + t01 + t11);
+    imageStore(dstTok, px, tAvg);
+
+    float prevR = 0.25 * (tokRough(t00) + tokRough(t10) + tokRough(t01) + tokRough(t11));
+    float newR  = tokRough(tAvg);
+    float dR    = newR - prevR;
+
+    vec4 a0 = 0.25 * (imageLoad(srcLat0, p00) + imageLoad(srcLat0, p10) + imageLoad(srcLat0, p01) + imageLoad(srcLat0, p11));
+    imageStore(dstLat0, px, a0 + pc.fCol5P0 * dR);
+    if (pc.skipP1 == 0) {
+        vec4 a1 = 0.25 * (imageLoad(srcLat1, p00) + imageLoad(srcLat1, p10) + imageLoad(srcLat1, p01) + imageLoad(srcLat1, p11));
+        imageStore(dstLat1, px, a1 + pc.fCol5P1 * dR);
+    }
+}
+)GLSL";
+
+// ---------------------------------------------------------------------------
 // Pass 4: Hardware-Exact Weighted BC7 Modes 1, 3, 4, 5, 6, 7 Compute Encoder
 //   - Zero-spill register layout: packHalf2x16 ptsH[16] + bit-packed indices!
 //   - Instant fast-path for constant/flat blocks, Mode 6 residual rotation pruning,
@@ -1750,13 +1829,13 @@ public:
 
         // Descriptor pool
         VkDescriptorPoolSize sizes[] = {
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 128},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16},
         };
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpci.maxSets = 64;
+        dpci.maxSets = 128;
         dpci.poolSizeCount = 4;
         dpci.pPoolSizes = sizes;
         VK_CHECK(vkCreateDescriptorPool(device, &dpci, nullptr, &descPool));
@@ -1774,31 +1853,36 @@ public:
 
         // Create scratch images: imgY0, imgY1 (R8G8B8A8_UNORM, 1 mip -> 2x faster upload & VRAM reads!)
         imgY0 = create_img(capDim, capDim, VK_FORMAT_R8G8B8A8_UNORM,
-                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1);
+                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 1);
         imgY1 = create_img(capDim, capDim, VK_FORMAT_R8G8B8A8_UNORM,
-                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1);
+                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 1);
 
-        // Scratch latent mip pyramids: imgLat0, imgLat1 (R16G16B16A16_SFLOAT, MAX_MIPS mips)
+        // Scratch latent mip pyramids: imgLat0, imgLat1, imgTokMip (R16G16B16A16_SFLOAT, MAX_MIPS mips)
         capMips = 1;
         while ((capDim >> capMips) >= 1 && capMips < MAX_MIPS) ++capMips;
         imgLat0 = create_img(capDim, capDim, VK_FORMAT_R16G16B16A16_SFLOAT,
                              VK_IMAGE_USAGE_STORAGE_BIT, capMips);
         imgLat1 = create_img(capDim, capDim, VK_FORMAT_R16G16B16A16_SFLOAT,
                              VK_IMAGE_USAGE_STORAGE_BIT, capMips);
+        imgTokMip = create_img(capDim, capDim, VK_FORMAT_R16G16B16A16_SFLOAT,
+                               VK_IMAGE_USAGE_STORAGE_BIT, capMips);
         lat0Views.resize(capMips);
         lat1Views.resize(capMips);
+        tokViews.resize(capMips);
         for (uint32_t m = 0; m < capMips; ++m) {
             lat0Views[m] = create_mip_view(imgLat0.img, VK_FORMAT_R16G16B16A16_SFLOAT, m);
             lat1Views[m] = create_mip_view(imgLat1.img, VK_FORMAT_R16G16B16A16_SFLOAT, m);
+            tokViews[m]  = create_mip_view(imgTokMip.img, VK_FORMAT_R16G16B16A16_SFLOAT, m);
         }
 
         // Transition scratch images once to GENERAL
         {
             VkCommandBuffer cmd = begin_cmd();
-            barrier_img(cmd, imgY0.img, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
-            barrier_img(cmd, imgY1.img, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            barrier_img(cmd, imgY0.img, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            barrier_img(cmd, imgY1.img, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
             barrier_img(cmd, imgLat0.img, capMips, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
             barrier_img(cmd, imgLat1.img, capMips, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+            barrier_img(cmd, imgTokMip.img, capMips, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
             end_submit_wait(cmd);
         }
 
@@ -1884,6 +1968,21 @@ public:
             {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         }, 20, dslDown, plDown, pipeDown);
 
+        make_pipe(SHADER_DIR_ENC_TOK_INIT, "dir_enc_tok_init.comp", {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        }, 8, dslTokInit, plTokInit, pipeTokInit);
+
+        make_pipe(SHADER_DIR_ENC_DOWNSAMPLE_TOK, "dir_enc_down_tok.comp", {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        }, 64, dslDownTok, plDownTok, pipeDownTok);
+
         make_pipe(SHADER_DIR_ENC_BC7, "dir_enc_bc7.comp", {
             {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -1904,6 +2003,7 @@ public:
         dsPart35   = alloc_ds(dslPart35);
         dsProj     = alloc_ds(dslProj);
         dsRidge    = alloc_ds(dslRidge);
+        dsTokInit  = alloc_ds(dslTokInit);
 
         VkDescriptorImageInfo iY0{VK_NULL_HANDLE, imgY0.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo iY1{VK_NULL_HANDLE, imgY1.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1974,6 +2074,34 @@ public:
 
         dsBc7P0.resize(capMips);
         dsBc7P1.resize(capMips);
+        {
+            VkDescriptorImageInfo iT0{VK_NULL_HANDLE, tokViews[0], VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet wt[3] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsTokInit, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsTokInit, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsTokInit, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iT0, nullptr, nullptr},
+            };
+            vkUpdateDescriptorSets(device, 3, wt, 0, nullptr);
+        }
+        dsDownTok.resize(capMips > 1 ? capMips - 1 : 0);
+        for (uint32_t m = 0; m + 1 < capMips; ++m) {
+            dsDownTok[m] = alloc_ds(dslDownTok);
+            VkDescriptorImageInfo s0{VK_NULL_HANDLE, lat0Views[m], VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo s1{VK_NULL_HANDLE, lat1Views[m], VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo d0{VK_NULL_HANDLE, lat0Views[m + 1], VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo d1{VK_NULL_HANDLE, lat1Views[m + 1], VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo st{VK_NULL_HANDLE, tokViews[m], VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo dt{VK_NULL_HANDLE, tokViews[m + 1], VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet wt[6] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDownTok[m], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &s0, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDownTok[m], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &s1, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDownTok[m], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &d0, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDownTok[m], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &d1, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDownTok[m], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &st, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDownTok[m], 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dt, nullptr, nullptr},
+            };
+            vkUpdateDescriptorSets(device, 6, wt, 0, nullptr);
+        }
         for (uint32_t m = 0; m < capMips; ++m) {
             dsBc7P0[m] = alloc_ds(dslBc7);
             dsBc7P1[m] = alloc_ds(dslBc7);
@@ -2011,15 +2139,18 @@ public:
         kill_pipe(pipePart35, plPart35, dslPart35);
         kill_pipe(pipeProj, plProj, dslProj);
         kill_pipe(pipeDown, plDown, dslDown);
+        kill_pipe(pipeTokInit, plTokInit, dslTokInit);
+        kill_pipe(pipeDownTok, plDownTok, dslDownTok);
         kill_pipe(pipeBc7, plBc7, dslBc7);
         kill_pipe(pipeRidge, plRidge, dslRidge);
 
         for (auto v : lat0Views) if (v) vkDestroyImageView(device, v, nullptr);
         for (auto v : lat1Views) if (v) vkDestroyImageView(device, v, nullptr);
-        lat0Views.clear(); lat1Views.clear();
+        for (auto v : tokViews) if (v) vkDestroyImageView(device, v, nullptr);
+        lat0Views.clear(); lat1Views.clear(); tokViews.clear();
 
         destroy_img(imgY0); destroy_img(imgY1);
-        destroy_img(imgLat0); destroy_img(imgLat1);
+        destroy_img(imgLat0); destroy_img(imgLat1); destroy_img(imgTokMip);
         destroy_buf(bufStats); destroy_buf(bufRidge); destroy_buf(bufQuant); destroy_buf(bufPartOut); destroy_buf(bufReduceOut);
         destroy_buf(bufProjU); destroy_buf(bufBc7Out); destroy_buf(bufStage); destroy_buf(bufReadback);
 
@@ -2059,18 +2190,33 @@ public:
         return maxMips;
     }
 
+    // Zero-copy GPU synthesis scratch targets (RGBA8_UNORM, permanently in VK_IMAGE_LAYOUT_GENERAL):
+    //   imgY0 = (albedoR, albedoG, albedoB, nx*0.5+0.5)
+    //   imgY1 = (ny*0.5+0.5, roughness, metallic, ch7)
+    // Callers can write procedurally synthesized PBR maps directly into scratch_y0_view()/scratch_y1_view()
+    // via a compute shader and immediately invoke encode_from_gpu_images_adaptive() with zero CPU/PCIe round-trip!
+    VkImage scratch_y0_image() const { return imgY0.img; }
+    VkImage scratch_y1_image() const { return imgY1.img; }
+    VkImageView scratch_y0_view() const { return imgY0.view; }
+    VkImageView scratch_y1_view() const { return imgY1.view; }
+
     // Fixed-ratio encode directly into caller's pre-allocated BC7 images (dstP0, dstP1).
     uint64_t encode_to_gpu_images(const PBRTexture& src, bool hasCh7, int plane1_div,
                                   VkImage dstP0, VkImageView dstP0View,
                                   VkImage dstP1, VkImageView dstP1View,
                                   float outM0[8][4], float outM1[8][4], float outBias[8],
                                   JtcDirectBC7Asset* outAsset = nullptr,
-                                  const PBRTexture* nextSrc = nullptr) {
+                                  const PBRTexture* nextSrc = nullptr,
+                                  bool toksvigNormals = false,
+                                  float* outLatMean0 = nullptr,
+                                  float* outLatMean1 = nullptr) {
         auto allocFixed = [&](int, int, int, int, int,
                               VkImage& p0, VkImageView& v0, VkImage& p1, VkImageView& v1) {
             p0 = dstP0; v0 = dstP0View; p1 = dstP1; v1 = dstP1View;
         };
-        return encode_core(src, hasCh7, plane1_div, 0.0, allocFixed, outM0, outM1, outBias, nullptr, outAsset, nextSrc);
+        return encode_core(&src, src.width, src.height, hasCh7, plane1_div, 0.0, allocFixed,
+                           outM0, outM1, outBias, nullptr, outAsset, nextSrc,
+                           toksvigNormals, outLatMean0, outLatMean1, VK_NULL_HANDLE, VK_NULL_HANDLE);
     }
 
     // Per-material Rate-Distortion Adaptive encode:
@@ -2089,9 +2235,50 @@ public:
                                            float outM0[8][4], float outM1[8][4], float outBias[8],
                                            int* outChosenDiv = nullptr,
                                            JtcDirectBC7Asset* outAsset = nullptr,
-                                           const PBRTexture* nextSrc = nullptr) {
-        return encode_core(src, hasCh7, /*req_plane1_div=*/0, rdLambda, allocDst,
-                           outM0, outM1, outBias, outChosenDiv, outAsset, nextSrc);
+                                           const PBRTexture* nextSrc = nullptr,
+                                           bool toksvigNormals = false,
+                                           float* outLatMean0 = nullptr,
+                                           float* outLatMean1 = nullptr) {
+        return encode_core(&src, src.width, src.height, hasCh7, /*req_plane1_div=*/0, rdLambda, allocDst,
+                           outM0, outM1, outBias, outChosenDiv, outAsset, nextSrc,
+                           toksvigNormals, outLatMean0, outLatMean1, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    }
+
+    // Zero-copy GPU-resident image encode (fixed plane1_div):
+    //   If gpuSrcY0 == VK_NULL_HANDLE, reads directly from scratch_y0_image()/scratch_y1_image().
+    //   Otherwise copies on-GPU from gpuSrcY0/gpuSrcY1 (assumed in GENERAL layout) into scratch images.
+    uint64_t encode_from_gpu_images(int W0, int H0, bool hasCh7, int plane1_div,
+                                    VkImage dstP0, VkImageView dstP0View,
+                                    VkImage dstP1, VkImageView dstP1View,
+                                    float outM0[8][4], float outM1[8][4], float outBias[8],
+                                    bool toksvigNormals = false,
+                                    float* outLatMean0 = nullptr,
+                                    float* outLatMean1 = nullptr,
+                                    VkImage gpuSrcY0 = VK_NULL_HANDLE,
+                                    VkImage gpuSrcY1 = VK_NULL_HANDLE) {
+        auto allocFixed = [&](int, int, int, int, int,
+                              VkImage& p0, VkImageView& v0, VkImage& p1, VkImageView& v1) {
+            p0 = dstP0; v0 = dstP0View; p1 = dstP1; v1 = dstP1View;
+        };
+        return encode_core(nullptr, W0, H0, hasCh7, plane1_div, 0.0, allocFixed,
+                           outM0, outM1, outBias, nullptr, nullptr, nullptr,
+                           toksvigNormals, outLatMean0, outLatMean1, gpuSrcY0, gpuSrcY1);
+    }
+
+    // Zero-copy GPU-resident image RD-Adaptive encode (with optional Toksvig normal-to-roughness mip filtering
+    // and normalized latent mean export for variance-preserving hex-tiling!).
+    uint64_t encode_from_gpu_images_adaptive(int W0, int H0, bool hasCh7, double rdLambda,
+                                             const AllocDstFn& allocDst,
+                                             float outM0[8][4], float outM1[8][4], float outBias[8],
+                                             int* outChosenDiv = nullptr,
+                                             bool toksvigNormals = false,
+                                             float* outLatMean0 = nullptr,
+                                             float* outLatMean1 = nullptr,
+                                             VkImage gpuSrcY0 = VK_NULL_HANDLE,
+                                             VkImage gpuSrcY1 = VK_NULL_HANDLE) {
+        return encode_core(nullptr, W0, H0, hasCh7, /*req_plane1_div=*/0, rdLambda, allocDst,
+                           outM0, outM1, outBias, outChosenDiv, nullptr, nullptr,
+                           toksvigNormals, outLatMean0, outLatMean1, gpuSrcY0, gpuSrcY1);
     }
 
     void pack_pbr_to_stage(const PBRTexture& tex, size_t slotByteOff) {
@@ -2166,21 +2353,25 @@ public:
 #endif
     }
 
-    uint64_t encode_core(const PBRTexture& src, bool hasCh7, int req_plane1_div, double rdLambda,
+    uint64_t encode_core(const PBRTexture* cpuSrc, int W0, int H0, bool hasCh7, int req_plane1_div, double rdLambda,
                          const AllocDstFn& allocDst,
                          float outM0[8][4], float outM1[8][4], float outBias[8],
                          int* outChosenDiv = nullptr,
                          JtcDirectBC7Asset* outAsset = nullptr,
-                         const PBRTexture* nextSrc = nullptr) {
-        const int W0 = src.width, H0 = src.height;
+                         const PBRTexture* nextSrc = nullptr,
+                         bool toksvigNormals = false,
+                         float* outLatMean0 = nullptr,
+                         float* outLatMean1 = nullptr,
+                         VkImage gpuSrcY0 = VK_NULL_HANDLE,
+                         VkImage gpuSrcY1 = VK_NULL_HANDLE) {
         const bool isAdaptive = (req_plane1_div == 0);
         const int initDiv = isAdaptive ? 2 : req_plane1_div;
         const int initMips = compute_num_mips(W0, H0, initDiv);
         const int initDivShift = (initDiv == 4) ? 2 : ((initDiv == 2) ? 1 : 0);
 
         // Tiny / oversized fallback to CPU (e.g., 1x1 or 4x4 uniform materials take < 0.05 ms on CPU!)
-        if (W0 < 16 || H0 < 16 || uint32_t(W0) > capDim || uint32_t(H0) > capDim ||
-            uint32_t(initMips + initDivShift) > capMips) {
+        if (cpuSrc && (W0 < 16 || H0 < 16 || uint32_t(W0) > capDim || uint32_t(H0) > capDim ||
+            uint32_t(initMips + initDivShift) > capMips)) {
             prefetchedSrc = nullptr;
             int fallbackDiv = isAdaptive ? 1 : req_plane1_div;
             int fmips = compute_num_mips(W0, H0, fallbackDiv);
@@ -2190,13 +2381,15 @@ public:
             VkImageView dstP0View = VK_NULL_HANDLE, dstP1View = VK_NULL_HANDLE;
             allocDst(fallbackDiv, fmips, fw1, fh1, fmips, dstP0, dstP0View, dstP1, dstP1View);
             if (outChosenDiv) *outChosenDiv = fallbackDiv;
+            if (outLatMean0) for (int c = 0; c < 4; ++c) outLatMean0[c] = 0.5f;
+            if (outLatMean1) for (int c = 0; c < 4; ++c) outLatMean1[c] = 0.5f;
 
             JtcDirectBC7Config cfg;
             cfg.name = "JTC-Direct-BC7";
             cfg.plane1_div = fallbackDiv;
             cfg.plane1_bc7 = true;
             cfg.plane0_bc5_pair = false;
-            JtcDirectBC7Asset a = encode_jtc_direct_bc7(src, hasCh7, cfg);
+            JtcDirectBC7Asset a = encode_jtc_direct_bc7(*cpuSrc, hasCh7, cfg);
             for (int r = 0; r < 8; ++r) {
                 for (int c = 0; c < 4; ++c) { outM0[r][c] = a.M0[r][c]; outM1[r][c] = a.M1[r][c]; }
                 outBias[r] = a.bias[r];
@@ -2243,17 +2436,21 @@ public:
         for (int c = 0; c < 8; ++c) sumChW2 += double(chW[c]) * double(chW[c]);
 
         // -------------------------------------------------------------------
-        // Submit 1: Pack PBRTexture -> 2 x RGBA8_UNORM (or reuse async prefetched slot!) & Run Pass 1 (STATS)
+        // Submit 1: Pack PBRTexture -> 2 x RGBA8_UNORM (or use zero-copy GPU input!) & Run Pass 1 (STATS)
         // -------------------------------------------------------------------
         const size_t p1Off = (n0 * 4 + 31) & ~size_t(31);
         int curStageSlot = 0;
         auto tp0 = std::chrono::steady_clock::now();
-        if (prefetchedSrc == &src) {
-            curStageSlot = prefetchedSlot;
-            prefetchedSrc = nullptr;
+        if (cpuSrc) {
+            if (prefetchedSrc == cpuSrc) {
+                curStageSlot = prefetchedSlot;
+                prefetchedSrc = nullptr;
+            } else {
+                prefetchedSrc = nullptr;
+                pack_pbr_to_stage(*cpuSrc, 0);
+            }
         } else {
             prefetchedSrc = nullptr;
-            pack_pbr_to_stage(src, 0);
         }
         const size_t curStageOff = size_t(curStageSlot) * stageSlotBytes;
         auto tp1 = std::chrono::steady_clock::now();
@@ -2298,20 +2495,40 @@ public:
 
         {
             VkCommandBuffer cmd = begin_cmd();
-            barrier_img(cmd, imgY0.img, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-            barrier_img(cmd, imgY1.img, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            if (cpuSrc) {
+                barrier_img(cmd, imgY0.img, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                barrier_img(cmd, imgY1.img, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 
-            VkBufferImageCopy r0{};
-            r0.bufferOffset = curStageOff;
-            r0.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            r0.imageExtent = {uint32_t(W0), uint32_t(H0), 1};
-            VkBufferImageCopy r1 = r0;
-            r1.bufferOffset = curStageOff + p1Off;
-            vkCmdCopyBufferToImage(cmd, bufStage.buf, imgY0.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r0);
-            vkCmdCopyBufferToImage(cmd, bufStage.buf, imgY1.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r1);
+                VkBufferImageCopy r0{};
+                r0.bufferOffset = curStageOff;
+                r0.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                r0.imageExtent = {uint32_t(W0), uint32_t(H0), 1};
+                VkBufferImageCopy r1 = r0;
+                r1.bufferOffset = curStageOff + p1Off;
+                vkCmdCopyBufferToImage(cmd, bufStage.buf, imgY0.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r0);
+                vkCmdCopyBufferToImage(cmd, bufStage.buf, imgY1.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r1);
 
-            barrier_img(cmd, imgY0.img, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-            barrier_img(cmd, imgY1.img, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+                barrier_img(cmd, imgY0.img, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+                barrier_img(cmd, imgY1.img, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            } else if (gpuSrcY0 != VK_NULL_HANDLE && gpuSrcY1 != VK_NULL_HANDLE &&
+                       (gpuSrcY0 != imgY0.img || gpuSrcY1 != imgY1.img)) {
+                barrier_img(cmd, gpuSrcY0, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                barrier_img(cmd, gpuSrcY1, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                barrier_img(cmd, imgY0.img, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                barrier_img(cmd, imgY1.img, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                VkImageCopy ic{};
+                ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                ic.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                ic.extent = {uint32_t(W0), uint32_t(H0), 1};
+                vkCmdCopyImage(cmd, gpuSrcY0, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, imgY0.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+                vkCmdCopyImage(cmd, gpuSrcY1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, imgY1.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+                barrier_img(cmd, gpuSrcY0, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+                barrier_img(cmd, gpuSrcY1, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+                barrier_img(cmd, imgY0.img, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+                barrier_img(cmd, imgY1.img, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+            } else {
+                barrier_comp(cmd);
+            }
 
             int pc1[5] = {W0, H0, statMode, int(wgStrideV4), int(wgStep)};
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeStats);
@@ -2727,6 +2944,32 @@ public:
                 invSpan[k] = 1.0f / (hi[k] - lo[k]);
             }
         }
+
+        // Exact roughness forward column Fcol5[k] (accounts for GPU PART35 permutation!)
+        float fCol5[8]{};
+        for (int k = 0; k < 8; ++k) fCol5[k] = float(Wmat[5][k] * double(chW[5] * chW[5]));
+        if (toksvigNormals) {
+            // Widen latent bounds strictly by the exact Mip-0 normal-variance Toksvig roughness delta
+            // so higher roughness at coarse mips is never clipped while smooth surfaces pay zero overhead.
+            double varN = std::max(0.0, (covTot[3][3] + covTot[4][4]) / double(chW[3] * chW[3]));
+            double r0 = std::clamp(mean[5], 0.0, 1.0);
+            double rMax = std::min(1.0, std::sqrt(r0 * r0 + 0.55 * std::min(1.0, 2.5 * varN)));
+            float maxDR = float(std::clamp(rMax - r0, 0.0, 0.70));
+            for (int k = 0; k < 8; ++k) {
+                float shift = fCol5[k] * maxDR;
+                if (shift > 0.0f) hi[k] += shift;
+                else              lo[k] += shift;
+                invSpan[k] = 1.0f / std::max(1e-4f, hi[k] - lo[k]);
+            }
+        }
+        // Export exact normalized latent channel means for variance-preserving latent-space hex-tiling:
+        //   Because z_k = F_k . (y - mean) has E[z_k] = 0, its normalized [0,1] BC7 value is -lo[k] / (hi[k]-lo[k]).
+        if (outLatMean0) {
+            for (int c = 0; c < 4; ++c) outLatMean0[c] = std::clamp(-lo[c] * invSpan[c], 0.0f, 1.0f);
+        }
+        if (outLatMean1) {
+            for (int c = 0; c < 4; ++c) outLatMean1[c] = std::clamp(-lo[4 + c] * invSpan[4 + c], 0.0f, 1.0f);
+        }
         float bcW0[4]{}, bcW1[4]{};
         for (int k = 0; k < 8; ++k) {
             double colNorm2 = 0.0;
@@ -2786,17 +3029,46 @@ public:
 
             // Pass 3: Downsample imgLat0 (& imgLat1 unless p1Const) down to mip (numMips0 - 1 + divShift)
             int totalDownSteps = numMips0 - 1 + divShift;
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDown);
-            for (int m = 0; m < totalDownSteps; ++m) {
-                int sw = std::max(1, W0 >> m);
-                int sh = std::max(1, H0 >> m);
-                int dw = std::max(1, W0 >> (m + 1));
-                int dh = std::max(1, H0 >> (m + 1));
-                int pc3[5] = {sw, sh, dw, dh, p1Const ? 1 : 0};
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plDown, 0, 1, &dsDown[m], 0, nullptr);
-                vkCmdPushConstants(cmd, plDown, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc3), pc3);
-                vkCmdDispatch(cmd, uint32_t((dw + 15) / 16), uint32_t((dh + 15) / 16), 1);
+            if (toksvigNormals && totalDownSteps > 0) {
+                int pcTok0[2] = {W0, H0};
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeTokInit);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plTokInit, 0, 1, &dsTokInit, 0, nullptr);
+                vkCmdPushConstants(cmd, plTokInit, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcTok0), pcTok0);
+                vkCmdDispatch(cmd, gx, gy, 1);
                 barrier_comp(cmd);
+
+                struct DownTokPC {
+                    int srcW, srcH, dstW, dstH;
+                    int skipP1, pad0, pad1, pad2;
+                    float fCol5P0[4], fCol5P1[4];
+                };
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDownTok);
+                for (int m = 0; m < totalDownSteps; ++m) {
+                    DownTokPC pc3{};
+                    pc3.srcW = std::max(1, W0 >> m);
+                    pc3.srcH = std::max(1, H0 >> m);
+                    pc3.dstW = std::max(1, W0 >> (m + 1));
+                    pc3.dstH = std::max(1, H0 >> (m + 1));
+                    pc3.skipP1 = p1Const ? 1 : 0;
+                    for (int c = 0; c < 4; ++c) { pc3.fCol5P0[c] = fCol5[c]; pc3.fCol5P1[c] = fCol5[4 + c]; }
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plDownTok, 0, 1, &dsDownTok[m], 0, nullptr);
+                    vkCmdPushConstants(cmd, plDownTok, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc3), &pc3);
+                    vkCmdDispatch(cmd, uint32_t((pc3.dstW + 15) / 16), uint32_t((pc3.dstH + 15) / 16), 1);
+                    barrier_comp(cmd);
+                }
+            } else {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeDown);
+                for (int m = 0; m < totalDownSteps; ++m) {
+                    int sw = std::max(1, W0 >> m);
+                    int sh = std::max(1, H0 >> m);
+                    int dw = std::max(1, W0 >> (m + 1));
+                    int dh = std::max(1, H0 >> (m + 1));
+                    int pc3[5] = {sw, sh, dw, dh, p1Const ? 1 : 0};
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plDown, 0, 1, &dsDown[m], 0, nullptr);
+                    vkCmdPushConstants(cmd, plDown, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc3), pc3);
+                    vkCmdDispatch(cmd, uint32_t((dw + 15) / 16), uint32_t((dh + 15) / 16), 1);
+                    barrier_comp(cmd);
+                }
             }
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, tsPool, 1);
 
@@ -2862,7 +3134,8 @@ public:
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, tsPool, 3);
 
             // Pass 5: Multi-Mip Hardware-BC7 9x9 Ridge Regression Refit directly on dstP0 & dstP1!
-            int pc5[5] = {W0, H0, numMips0, p1Const ? -1 : divShift, int(wgStep)};
+            // When toksvigNormals is enabled, fit Ridge on Mip 0 only so box-averaged Mip 1/2 GT never undoes Toksvig roughness!
+            int pc5[5] = {W0, H0, toksvigNormals ? 1 : numMips0, p1Const ? -1 : divShift, int(wgStep)};
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeRidge);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plRidge, 0, 1, &dsRidge, 0, nullptr);
             vkCmdPushConstants(cmd, plRidge, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc5), pc5);
@@ -3048,8 +3321,8 @@ private:
         poolDoneCv.wait(lk, [&]() { return poolDone.load(std::memory_order_acquire) >= poolN - 1; });
     }
 
-    Img imgY0, imgY1, imgLat0, imgLat1;
-    std::vector<VkImageView> lat0Views, lat1Views;
+    Img imgY0, imgY1, imgLat0, imgLat1, imgTokMip;
+    std::vector<VkImageView> lat0Views, lat1Views, tokViews;
     Buf bufStats, bufRidge, bufQuant, bufPartOut, bufReduceOut, bufProjU, bufBc7Out, bufStage, bufReadback;
     void* projUPtr = nullptr;
     void* stagePtr = nullptr;
@@ -3058,12 +3331,12 @@ private:
     const PBRTexture* prefetchedSrc = nullptr;
     int prefetchedSlot = 0;
 
-    VkDescriptorSetLayout dslStats = VK_NULL_HANDLE, dslReduce = VK_NULL_HANDLE, dslPart35 = VK_NULL_HANDLE, dslProj = VK_NULL_HANDLE, dslDown = VK_NULL_HANDLE, dslBc7 = VK_NULL_HANDLE, dslRidge = VK_NULL_HANDLE;
-    VkPipelineLayout plStats = VK_NULL_HANDLE, plReduce = VK_NULL_HANDLE, plPart35 = VK_NULL_HANDLE, plProj = VK_NULL_HANDLE, plDown = VK_NULL_HANDLE, plBc7 = VK_NULL_HANDLE, plRidge = VK_NULL_HANDLE;
-    VkPipeline pipeStats = VK_NULL_HANDLE, pipeReduce = VK_NULL_HANDLE, pipePart35 = VK_NULL_HANDLE, pipeProj = VK_NULL_HANDLE, pipeDown = VK_NULL_HANDLE, pipeBc7 = VK_NULL_HANDLE, pipeRidge = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dslStats = VK_NULL_HANDLE, dslReduce = VK_NULL_HANDLE, dslPart35 = VK_NULL_HANDLE, dslProj = VK_NULL_HANDLE, dslDown = VK_NULL_HANDLE, dslTokInit = VK_NULL_HANDLE, dslDownTok = VK_NULL_HANDLE, dslBc7 = VK_NULL_HANDLE, dslRidge = VK_NULL_HANDLE;
+    VkPipelineLayout plStats = VK_NULL_HANDLE, plReduce = VK_NULL_HANDLE, plPart35 = VK_NULL_HANDLE, plProj = VK_NULL_HANDLE, plDown = VK_NULL_HANDLE, plTokInit = VK_NULL_HANDLE, plDownTok = VK_NULL_HANDLE, plBc7 = VK_NULL_HANDLE, plRidge = VK_NULL_HANDLE;
+    VkPipeline pipeStats = VK_NULL_HANDLE, pipeReduce = VK_NULL_HANDLE, pipePart35 = VK_NULL_HANDLE, pipeProj = VK_NULL_HANDLE, pipeDown = VK_NULL_HANDLE, pipeTokInit = VK_NULL_HANDLE, pipeDownTok = VK_NULL_HANDLE, pipeBc7 = VK_NULL_HANDLE, pipeRidge = VK_NULL_HANDLE;
 
-    VkDescriptorSet dsStats = VK_NULL_HANDLE, dsRedStats = VK_NULL_HANDLE, dsRedRidge = VK_NULL_HANDLE, dsPart35 = VK_NULL_HANDLE, dsProj = VK_NULL_HANDLE, dsRidge = VK_NULL_HANDLE;
-    std::vector<VkDescriptorSet> dsDown, dsBc7P0, dsBc7P1;
+    VkDescriptorSet dsStats = VK_NULL_HANDLE, dsRedStats = VK_NULL_HANDLE, dsRedRidge = VK_NULL_HANDLE, dsPart35 = VK_NULL_HANDLE, dsProj = VK_NULL_HANDLE, dsRidge = VK_NULL_HANDLE, dsTokInit = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> dsDown, dsDownTok, dsBc7P0, dsBc7P1;
 
     uint32_t find_mem(uint32_t bits, VkMemoryPropertyFlags props) const {
         VkPhysicalDeviceMemoryProperties mp{};
