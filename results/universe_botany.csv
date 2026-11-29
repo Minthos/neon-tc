@@ -1,13 +1,13 @@
 idx,seed,species,dna_summary,stages,dna_bytes,tris
-0,0xb07a000100001111,Giant Redwood + Cones,4 stages | 554 bytes DNA | tier 0,4,554,8898
-1,0xb07a000200002222,Braided Flowering Oak + Brackets,6 stages | 818 bytes DNA | tier 0,6,818,26300
-2,0xb07a000300003333,Banyan Prop-Root Mangrove,4 stages | 554 bytes DNA | tier 0,4,554,32274
-3,0xb07a000400004444,Weeping Veil-Willow,4 stages | 554 bytes DNA | tier 0,4,554,15962
-4,0xb07a000500005555,Segmented Bamboo Grove,3 stages | 422 bytes DNA | tier 1,3,422,19472
-5,0xb07a000600006666,3D Pinnate Date Palm,3 stages | 422 bytes DNA | tier 0,3,422,29328
-6,0xb07a000700007777,Saguaro & Prickly-Pear Cacti,4 stages | 554 bytes DNA | tier 1,4,554,9740
-7,0xb07a000800008888,3D Lotus Agave & Flowering Shrub,4 stages | 554 bytes DNA | tier 1,4,554,35536
-8,0xb07a000900009999,3D Pinnate Fern + Fiddleheads,3 stages | 422 bytes DNA | tier 2,3,422,40384
-9,0xb07a000a0000aaaa,Cattail Reeds & Meadow Grass,3 stages | 422 bytes DNA | tier 2,3,422,10508
-10,0xb07a000b0000bbbb,3D Trumpet & Cupped Wildflowers,4 stages | 554 bytes DNA | tier 2,4,554,14366
-11,0xb07a000c0000cccc,Extrap: Xeno Goblet + Bio-Lanterns,5 stages | 686 bytes DNA | tier 0,5,686,23520
+0,0xb07a000100001111,Giant Redwood + Cones,5 stages | 686 bytes DNA | tier 0,5,686,41433
+1,0xb07a000200002222,Braided Flowering Oak + Brackets,6 stages | 818 bytes DNA | tier 0,6,818,58230
+2,0xb07a000300003333,Banyan Prop-Root Mangrove,4 stages | 554 bytes DNA | tier 0,4,554,58776
+3,0xb07a000400004444,Weeping Veil-Willow,4 stages | 554 bytes DNA | tier 0,4,554,51536
+4,0xb07a000500005555,Segmented Bamboo Grove,3 stages | 422 bytes DNA | tier 1,3,422,57226
+5,0xb07a000600006666,3D Pinnate Date Palm + Dates,4 stages | 554 bytes DNA | tier 0,4,554,41712
+6,0xb07a000700007777,Saguaro & Prickly-Pear Cacti,5 stages | 686 bytes DNA | tier 1,5,686,19764
+7,0xb07a000800008888,3D Lotus Agave & Flowering Shrub,4 stages | 554 bytes DNA | tier 1,4,554,43536
+8,0xb07a000900009999,3D Pinnate Fern + Fiddleheads,3 stages | 422 bytes DNA | tier 2,3,422,46356
+9,0xb07a000a0000aaaa,Cattail Reeds & Meadow Grass,3 stages | 422 bytes DNA | tier 2,3,422,16340
+10,0xb07a000b0000bbbb,3D Trumpet & Cupped Wildflowers,4 stages | 554 bytes DNA | tier 2,4,554,22282
+11,0xb07a000c0000cccc,Extrap: Xeno Goblet + Bio-Lanterns,5 stages | 686 bytes DNA | tier 0,5,686,29352

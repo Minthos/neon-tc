@@ -1087,33 +1087,40 @@ int main(int argc, char** argv) {
             };
             const SpecCfg specs[12] = {
                 // Row 1: Towering Conifers, Braided Deciduous, Prop-Root Banyan & Weeping Willow
-                {0xB07A000100001111ull, 0, univ::FORM_CONIFER_SPIRE,  0.0f, 15.5f, 5.4f, 5.4f, 18.0f, -1, "Giant Redwood + Cones"},
-                {0xB07A000200002222ull, 0, univ::FORM_BRAIDED_OAK,    0.0f, 12.2f, 4.4f, 4.5f, 16.0f,  0, "Braided Flowering Oak + Brackets"},
-                {0xB07A000300003333ull, 4, univ::FORM_BANYAN_MANGROVE,0.0f, 13.8f, 4.2f, 4.2f, 18.0f,  2, "Banyan Prop-Root Mangrove"},
+                {0xB07A000100001111ull, 0, univ::FORM_CONIFER_SPIRE,  0.0f, 16.5f, 5.6f, 5.8f, 19.0f, -1, "Giant Redwood + Cones"},
+                {0xB07A000200002222ull, 0, univ::FORM_BRAIDED_OAK,    0.0f, 12.6f, 4.4f, 4.5f, 16.0f,  0, "Braided Flowering Oak + Brackets"},
+                {0xB07A000300003333ull, 4, univ::FORM_BANYAN_MANGROVE,0.0f, 14.0f, 4.3f, 4.3f, 18.0f,  2, "Banyan Prop-Root Mangrove"},
                 {0xB07A000400004444ull, 1, univ::FORM_WEEPING_WILLOW, 0.0f, 13.0f, 4.3f, 4.3f, 16.0f,  3, "Weeping Veil-Willow"},
                 // Row 2: Segmented Bamboo, 3D Pinnate Date Palm, Saguaro/Cladode Cacti & Lotus/Shrub
-                {0xB07A000500005555ull, 1, univ::FORM_BAMBOO_GROVE,   0.0f, 11.2f, 4.0f, 4.2f, 14.0f,  3, "Segmented Bamboo Grove"},
-                {0xB07A000600006666ull, 3, univ::FORM_PINNATE_PALM,   0.0f, 14.2f, 5.2f, 5.4f, 17.0f, -1, "3D Pinnate Date Palm"},
-                {0xB07A000700007777ull, 2, univ::FORM_CACTUS_CLADODE, 0.0f,  8.6f, 2.8f, 2.7f, 10.0f, -1, "Saguaro & Prickly-Pear Cacti"},
-                {0xB07A000800008888ull, 2, univ::FORM_LOTUS_SHRUB,    0.0f,  5.6f, 1.8f, 1.3f,  7.0f,  0, "3D Lotus Agave & Flowering Shrub"},
+                {0xB07A000500005555ull, 1, univ::FORM_BAMBOO_GROVE,   0.0f, 11.4f, 4.0f, 4.2f, 14.0f,  3, "Segmented Bamboo Grove"},
+                {0xB07A000600006666ull, 3, univ::FORM_PINNATE_PALM,   0.0f, 14.2f, 5.0f, 5.3f, 17.0f, -1, "3D Pinnate Date Palm + Dates"},
+                {0xB07A000700007777ull, 2, univ::FORM_CACTUS_CLADODE, 0.0f,  8.2f, 2.7f, 2.7f, 10.0f, -1, "Saguaro & Prickly-Pear Cacti"},
+                {0xB07A000800008888ull, 2, univ::FORM_LOTUS_SHRUB,    0.0f,  5.9f, 1.95f,1.45f, 7.0f,  0, "3D Lotus Agave & Flowering Shrub"},
                 // Row 3: 3D Fern + Fiddleheads, Cattail Reeds & Grass, Wildflower Trio & Xeno-Lantern Flora
-                {0xB07A000900009999ull, 0, univ::FORM_FERN_FIDDLEHEAD,0.0f,  5.0f, 1.8f, 1.1f,  6.0f, -1, "3D Pinnate Fern + Fiddleheads"},
-                {0xB07A000A0000AAAAull, 1, univ::FORM_CATTAIL_GRASS,  0.0f,  5.2f, 1.5f, 1.3f,  6.0f, -1, "Cattail Reeds & Meadow Grass"},
-                {0xB07A000B0000BBBBull, 0, univ::FORM_WILDFLOWER_TRIO,0.0f,  3.8f, 1.3f, 0.9f,  5.0f, -1, "3D Trumpet & Cupped Wildflowers"},
-                {0xB07A000C0000CCCCull, 7, univ::FORM_XENO_BIOLUM,    0.9f, 12.2f, 4.6f, 4.6f, 16.0f, -1, "Extrap: Xeno Goblet + Bio-Lanterns"},
+                {0xB07A000900009999ull, 0, univ::FORM_FERN_FIDDLEHEAD,0.0f,  3.8f, 1.45f,0.85f, 5.5f, -1, "3D Pinnate Fern + Fiddleheads"},
+                {0xB07A000A0000AAAAull, 1, univ::FORM_CATTAIL_GRASS,  0.0f,  4.4f, 1.35f,1.25f, 5.5f, -1, "Cattail Reeds & Meadow Grass"},
+                {0xB07A000B0000BBBBull, 0, univ::FORM_WILDFLOWER_TRIO,0.0f,  4.6f, 1.55f,1.08f, 5.0f, -1, "3D Trumpet & Cupped Wildflowers"},
+                {0xB07A000C0000CCCCull, 7, univ::FORM_XENO_BIOLUM,    0.9f, 12.2f, 4.5f, 4.5f, 16.0f, -1, "Extrap: Xeno Goblet + Bio-Lanterns"},
             };
 
-            auto make_flat_plinth = [&](univ::MeshData& m, float ext) {
-                int N = 40;
+            auto plinth_y = [](float wx, float wz, uint32_t seed) {
+                float r2 = wx * wx + wz * wz;
+                float rim = std::min(1.0f, r2 / 22.0f);
+                return univ::fbm2_cpu(wx * 0.085f, wz * 0.085f, seed, 4) * 0.85f * rim
+                     + (univ::ridged2_cpu(wx * 0.045f, wz * 0.045f, seed + 31u, 3) - 0.3f) * 2.2f * std::clamp((std::sqrt(r2) - 10.0f) / 24.0f, 0.0f, 1.0f);
+            };
+            auto make_natural_plinth = [&](univ::MeshData& m, float ext, uint32_t seed) {
+                int N = 64;
                 uint32_t b = uint32_t(m.opaqueVerts.size());
                 for (int iz = 0; iz <= N; ++iz) {
                     float wz = -ext + (float(iz) / N) * 2.0f * ext;
                     for (int ix = 0; ix <= N; ++ix) {
                         float wx = -ext + (float(ix) / N) * 2.0f * ext;
-                        float r2 = wx * wx + wz * wz;
-                        float wy = -0.02f * std::min(r2, 400.0f) * 0.01f
-                                 + (univ::fbm2_cpu(wx * 0.12f, wz * 0.12f, 777u, 3)) * 0.18f * std::min(1.0f, r2 / 14.0f);
-                        m.add_vert(false, {wx, wy, wz}, {0, 1, 0}, wx * 0.20f, wz * 0.20f, 0.0f, 0.0f, 0.0f, wy);
+                        float wy = plinth_y(wx, wz, seed);
+                        float hL = plinth_y(wx - 0.3f, wz, seed), hR = plinth_y(wx + 0.3f, wz, seed);
+                        float hD = plinth_y(wx, wz - 0.3f, seed), hU = plinth_y(wx, wz + 0.3f, seed);
+                        univ::Vec3 n = univ::norm3({hL - hR, 0.6f, hD - hU});
+                        m.add_vert(false, {wx, wy, wz}, n, wx * 0.22f, wz * 0.22f, 0.0f, 0.0f, 0.0f, wy);
                     }
                 }
                 int st = N + 1;
@@ -1122,6 +1129,15 @@ int main(int argc, char** argv) {
                         uint32_t i00 = b + uint32_t(iz * st + ix);
                         m.add_quad(false, i00, i00 + uint32_t(st), i00 + uint32_t(st) + 1, i00 + 1);
                     }
+                // Scatter natural river stones / rocks around specimen micro-habitat!
+                univ::SeedRng sr(seed ^ 0x9E37u);
+                for (int k = 0; k < 7; ++k) {
+                    float a = sr.range(0.0f, 6.283f);
+                    float rr = sr.range(2.2f, 8.5f);
+                    float sx = std::cos(a) * rr, sz = std::sin(a) * rr - 1.5f;
+                    float rad = sr.range(0.18f, 0.58f);
+                    univ::build_mineral_boulder(m, {sx, plinth_y(sx, sz, seed) - rad * 0.30f, sz}, rad, (k & 1) ? 1 : 0, sr.next_u64());
+                }
             };
 
             for (int i = 0; i < 12; ++i) {
@@ -1129,35 +1145,70 @@ int main(int argc, char** argv) {
                 const auto& wc = worldCfgs[sc.worldIdx];
                 auto pg = univ::generate_planet_from_physics(wc.seed, wc.phys, &wc.td);
                 pg.hasLiquid = false;
-                pg.fogDensity *= 0.40f;
-                // Tailor clean foliage atlas variants for showcase readability
+                pg.fogDensity *= 0.42f;
+                // Sculptural golden-hour side lighting for dramatic 3D botanical modeling!
+                if (i != 11) {
+                    pg.sunDir[0] = 0.72f; pg.sunDir[1] = 0.44f; pg.sunDir[2] = 0.54f;
+                    pg.sunIntensity = 3.35f;
+                }
+                // Tailor rich natural pigments per showcase card
+                if (i == 0) {
+                    // Warm reddish sequoia bark + deep forest emerald needles
+                    pg.surfaceMats[4].colA[0]=0.36f; pg.surfaceMats[4].colA[1]=0.18f; pg.surfaceMats[4].colA[2]=0.11f;
+                    pg.foliageMats[0] = univ::generate_foliage_genome(0x60001ull, univ::FFAM_CONIFER_NEEDLES);
+                    pg.foliageMats[0].colBase[0] = 0.08f; pg.foliageMats[0].colBase[1] = 0.28f; pg.foliageMats[0].colBase[2] = 0.13f;
+                    pg.foliageMats[0].colTip[0]  = 0.18f; pg.foliageMats[0].colTip[1]  = 0.44f; pg.foliageMats[0].colTip[2]  = 0.19f;
+                }
                 if (i == 1 || i == 6 || i == 7 || i == 10) {
                     pg.foliageMats[2] = univ::generate_foliage_genome(0x40001ull + uint64_t(i), univ::FFAM_FLOWER_BLOSSOM);
-                    pg.foliageMats[2].colBase[0] = 0.94f; pg.foliageMats[2].colBase[1] = 0.24f; pg.foliageMats[2].colBase[2] = 0.46f;
-                    pg.foliageMats[2].colTip[0]  = 1.00f; pg.foliageMats[2].colTip[1]  = 0.72f; pg.foliageMats[2].colTip[2]  = 0.82f;
-                    pg.foliageMats[2].colVein[0] = 0.98f; pg.foliageMats[2].colVein[1] = 0.80f; pg.foliageMats[2].colVein[2] = 0.14f;
+                    pg.foliageMats[2].colBase[0] = 0.96f; pg.foliageMats[2].colBase[1] = 0.22f; pg.foliageMats[2].colBase[2] = 0.46f;
+                    pg.foliageMats[2].colTip[0]  = 1.00f; pg.foliageMats[2].colTip[1]  = 0.74f; pg.foliageMats[2].colTip[2]  = 0.84f;
+                    pg.foliageMats[2].colVein[0] = 1.00f; pg.foliageMats[2].colVein[1] = 0.82f; pg.foliageMats[2].colVein[2] = 0.14f;
+                }
+                if (i == 5) {
+                    // Golden-amber hanging date clusters!
+                    pg.foliageMats[2].colBase[0] = 0.88f; pg.foliageMats[2].colBase[1] = 0.56f; pg.foliageMats[2].colBase[2] = 0.12f;
+                    pg.foliageMats[2].colTip[0]  = 0.98f; pg.foliageMats[2].colTip[1]  = 0.76f; pg.foliageMats[2].colTip[2]  = 0.22f;
                 }
                 if (sc.twigLayout >= 0) {
                     pg.foliageMats[0] = univ::generate_foliage_genome(0x50001ull + uint64_t(i), univ::FFAM_BROADLEAF_SPRAY);
                     pg.foliageMats[0].layout[0] = float(sc.twigLayout);
-                    pg.foliageMats[0].colBase[0] = 0.14f; pg.foliageMats[0].colBase[1] = 0.34f; pg.foliageMats[0].colBase[2] = 0.11f;
-                    pg.foliageMats[0].colTip[0]  = 0.24f; pg.foliageMats[0].colTip[1]  = 0.50f; pg.foliageMats[0].colTip[2]  = 0.16f;
+                    pg.foliageMats[0].colBase[0] = 0.12f; pg.foliageMats[0].colBase[1] = 0.34f; pg.foliageMats[0].colBase[2] = 0.10f;
+                    pg.foliageMats[0].colTip[0]  = 0.26f; pg.foliageMats[0].colTip[1]  = 0.54f; pg.foliageMats[0].colTip[2]  = 0.16f;
                 }
-                if (i == 0) {
-                    pg.foliageMats[0] = univ::generate_foliage_genome(0x60001ull, univ::FFAM_CONIFER_NEEDLES);
-                    pg.foliageMats[0].colBase[0] = 0.10f; pg.foliageMats[0].colBase[1] = 0.28f; pg.foliageMats[0].colBase[2] = 0.14f;
-                    pg.foliageMats[0].colTip[0]  = 0.18f; pg.foliageMats[0].colTip[1]  = 0.42f; pg.foliageMats[0].colTip[2]  = 0.20f;
+                if (i == 4) {
+                    // Luminous jade-green segmented bamboo culms!
+                    pg.foliageMats[1].colBase[0] = 0.24f; pg.foliageMats[1].colBase[1] = 0.48f; pg.foliageMats[1].colBase[2] = 0.14f;
+                    pg.foliageMats[1].colTip[0]  = 0.42f; pg.foliageMats[1].colTip[1]  = 0.64f; pg.foliageMats[1].colTip[2]  = 0.22f;
+                }
+                if (i == 8) {
+                    // Luminous golden-chartreuse spiral fiddlehead croziers rising from emerald fern heart!
+                    pg.foliageMats[2] = pg.foliageMats[1];
+                    pg.foliageMats[2].colBase[0] = 0.48f; pg.foliageMats[2].colBase[1] = 0.72f; pg.foliageMats[2].colBase[2] = 0.14f;
+                    pg.foliageMats[2].colTip[0]  = 0.74f; pg.foliageMats[2].colTip[1]  = 0.88f; pg.foliageMats[2].colTip[2]  = 0.24f;
                 }
                 app.bake_world_palette(pg, 10.0);
 
                 univ::MeshData m;
-                make_flat_plinth(m, 34.0f);
+                uint32_t plSeed = 777u + uint32_t(i) * 97u;
+                make_natural_plinth(m, 34.0f, plSeed);
 
                 auto dna = univ::evolve_botany_dna(sc.seed, wc.phys, sc.formId, 4, 6, 8, 9, sc.biolum);
                 // Render hero specimen + companion behind it using the EXACT SAME build_morpho_organism()!
-                univ::build_morpho_organism(m, dna, {0.0f, 0.0f, 0.0f}, 1.0f, nullptr);
+                univ::build_morpho_organism(m, dna, {0.0f, plinth_y(0.0f, 0.0f, plSeed), 0.0f}, 1.0f, nullptr);
                 float offX = (sc.camDist > 9.0f) ? 4.8f : (sc.camDist * 0.42f);
-                univ::build_morpho_organism(m, dna, {offX, 0.0f, -offX * 0.65f}, 0.85f, nullptr);
+                float offZ = -offX * 0.65f;
+                univ::build_morpho_organism(m, dna, {offX, plinth_y(offX, offZ, plSeed), offZ}, 0.85f, nullptr);
+                // Subtle foreground grass tufts around lush tree & wildflower bases for natural grounding!
+                if (i <= 4 || i == 10) {
+                    int accentForm = (i == 10) ? univ::FORM_CATTAIL_GRASS : univ::FORM_FERN_FIDDLEHEAD;
+                    auto tuft = univ::evolve_botany_dna(sc.seed ^ 0x777u, wc.phys, accentForm, 4, 7, 7, 9, 0.0f);
+                    if (i == 10) tuft.stageCount = 1; // pure fine swaying grass carpet around wildflowers!
+                    float scT = (i == 10) ? 0.52f : 0.55f;
+                    float dx = (i == 10) ? 0.65f : 2.2f;
+                    univ::build_morpho_organism(m, tuft, {-dx, plinth_y(-dx, 0.8f, plSeed), 0.8f}, scT, nullptr, true);
+                    univ::build_morpho_organism(m, tuft, { dx * 1.1f, plinth_y(dx * 1.1f, 0.6f, plSeed), 0.6f}, scT * 0.9f, nullptr, true);
+                }
 
                 univ::Vec3 eye = {offX * 0.24f, sc.camY, sc.camDist};
                 univ::Vec3 tgt = {offX * 0.24f, sc.tgtY, -0.5f};

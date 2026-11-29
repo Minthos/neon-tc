@@ -189,40 +189,55 @@ inline float eval_terrain_height(const TerrainDNA& td, float x, float z) {
     // 4. Analytical Voronoi karst limestone towers & coastal sea-stacks (Guilin / Ha Long)
     if (td.karstWeight > 0.01f) {
         float f1 = 0.0f, cellR = 0.5f;
-        voronoi2_cpu(x * td.karstScale + wx * 0.35f, z * td.karstScale + wz * 0.35f, s + 641u, f1, cellR);
-        float spire = 1.0f - smoothstep_cpu(0.10f, 0.50f, f1);
-        float karstH = std::pow(spire, 0.65f) * (0.45f + 0.95f * cellR) * td.upliftAmp * 1.15f;
-        // Clear valley floor between karst monoliths so emerald river flows freely!
-        h = h * (1.0f - 0.58f * td.karstWeight) + karstH * td.karstWeight;
+        voronoi2_cpu(x * td.karstScale + wx * 0.42f, z * td.karstScale + wz * 0.42f, s + 641u, f1, cellR);
+        float crag = 0.78f + 0.44f * ridged2_cpu(x * 0.045f, z * 0.045f, s + 683u, 3);
+        float spire = 1.0f - smoothstep_cpu(0.06f, 0.46f, f1);
+        float karstH = std::pow(spire, 0.78f) * crag * (0.50f + 1.05f * cellR) * td.upliftAmp * 1.28f;
+        // Flat alluvial river plain between steep karst monoliths so emerald river & bamboo groves thrive!
+        float valleyFloor = base * 2.2f - 1.6f;
+        h = valleyFloor * (1.0f - 0.12f * td.karstWeight) + karstH * td.karstWeight;
     }
 
     // 5. Anisotropic asymmetric aeolian sand dunes / glacial sastrugi (Sahara barchan!)
     if (td.duneAmp > 0.05f) {
         float ca = std::cos(td.duneAngle), sa = std::sin(td.duneAngle);
         float along  = (x * ca + z * sa) * td.duneFreq;
-        float across = (-x * sa + z * ca) * td.duneFreq * 0.32f;
-        float phase  = along * 6.283185f + 2.4f * fbm2_cpu(across + 3.1f, along * 0.22f, s + 751u, 3);
-        // Asymmetric windward slope + crisp leeward slip-face!
-        float wave   = std::sin(phase + 0.44f * std::sin(phase));
+        float across = (-x * sa + z * ca) * td.duneFreq * 0.30f;
+        float warpD  = 2.6f * fbm2_cpu(across + 3.1f, along * 0.24f, s + 751u, 3);
+        float phase  = along * 6.283185f + warpD;
+        // Asymmetric windward slope + razor-crisp leeward slip-face!
+        float wave   = std::sin(phase + 0.48f * std::sin(phase));
         float crest  = 0.5f + 0.5f * wave;
-        float sub    = 0.16f * std::sin(phase * 2.15f + 0.9f);
-        h += (crest - 0.45f + sub) * td.duneAmp;
+        float sub    = 0.14f * std::sin(phase * 2.15f + 0.9f);
+        h += (crest - 0.38f + sub) * td.duneAmp;
+        // Natural sunken desert oasis hollow nestled smoothly in midground when dunes dominate!
+        if (td.duneAmp > 4.0f) {
+            float ox = (x + 4.0f) * 0.052f, oz = (z + 6.0f) * 0.044f;
+            float d2 = ox * ox + oz * oz;
+            float oasisDep = std::exp(-d2 * 1.85f) * 9.5f;
+            h = h * (1.0f - 0.65f * std::exp(-d2 * 2.2f)) - oasisDep + 1.8f;
+        }
     }
 
     // 6. Analytical impact craters & central volcanic caldera rim + basin
     if (td.craterWeight > 0.01f) {
-        h += (crater_field_cpu(x, z, s + 821u, 52.0f) + 0.45f * crater_field_cpu(x, z, s + 911u, 18.0f)) * td.craterWeight;
+        h += (crater_field_cpu(x, z, s + 821u, 52.0f) + 0.45f * crater_field_cpu(x, z, s + 911u, 18.0f)
+            + 0.22f * crater_field_cpu(x, z, s + 977u, 7.5f)) * td.craterWeight;
     }
     if (td.calderaRadius > 4.0f) {
         float d = std::sqrt((x - 10.0f) * (x - 10.0f) + (z + 8.0f) * (z + 8.0f)) / td.calderaRadius;
         float basin = (1.0f - smoothstep_cpu(0.25f, 0.95f, d)) * (td.upliftAmp * 0.65f);
-        float rim   = std::exp(-std::pow((d - 1.05f) / 0.24f, 2.0f)) * (td.upliftAmp * 0.58f);
+        float rim   = std::exp(-std::pow((d - 1.05f) / 0.24f, 2.0f)) * (td.upliftAmp * 0.65f);
         h += rim - basin;
     }
 
+    // 7. Fine geological micro-relief (crisp alpine rock crags, talus ribs & erosion rills)
+    float microAmp = (td.duneAmp > 4.0f) ? 0.14f : (0.42f + 0.55f * td.ridgeWeight);
+    h += (ridged2_cpu(x * 0.085f, z * 0.085f, s + 1091u, 3) - 0.45f) * microAmp;
+
     // Gentle valley framing so hero showcase cameras always enjoy foreground + scenic vistas
     float rDist = std::sqrt(x * x + z * z);
-    h += smoothstep_cpu(24.0f, 135.0f, rDist) * (td.upliftAmp * 0.38f) - 1.2f;
+    h += smoothstep_cpu(26.0f, 135.0f, rDist) * (td.upliftAmp * 0.36f) - 1.1f;
     return h;
 }
 
@@ -231,7 +246,7 @@ inline float eval_terrain_height(const PlanetGenome& p, float x, float z) {
 }
 
 inline Vec3 eval_terrain_normal(const PlanetGenome& p, float x, float z) {
-    const float e = 0.45f;
+    const float e = 0.32f;
     float hL = eval_terrain_height(p, x - e, z), hR = eval_terrain_height(p, x + e, z);
     float hD = eval_terrain_height(p, x, z - e), hU = eval_terrain_height(p, x, z + e);
     return norm3({hL - hR, 2.0f * e, hD - hU});
@@ -240,7 +255,7 @@ inline Vec3 eval_terrain_normal(const PlanetGenome& p, float x, float z) {
 // =============================================================================
 // 2. Terrain Mesh, Liquid Surface & Fractured Mineral Boulders
 // =============================================================================
-inline void build_terrain_mesh(MeshData& mesh, const PlanetGenome& p, float halfExtent = 135.0f, int gridN = 180) {
+inline void build_terrain_mesh(MeshData& mesh, const PlanetGenome& p, float halfExtent = 135.0f, int gridN = 256) {
     uint32_t baseV = uint32_t(mesh.opaqueVerts.size());
     float step = (2.0f * halfExtent) / float(gridN);
     for (int iz = 0; iz <= gridN; ++iz) {
@@ -600,6 +615,27 @@ inline void emit_morpho_organ(MeshData& mesh, const MorphoStage& st,
         uint32_t tipV = mesh.add_vert(false, tipP, dirs[segs], 0.5f, 0.5f, float(st.matSlot), 2.0f, emiss, 1.0f);
         for (int s = 0; s < sides; ++s) {
             mesh.add_tri(false, ringIdx[segs * (sides + 1) + s], tipV, ringIdx[segs * (sides + 1) + s + 1]);
+        }
+    }
+    // Delicate 3D protruding stamen filaments + glowing pollen anthers inside flared trumpet bells!
+    if (isBell && st.bellFlare > 0.0f && st.vCrease < 0.0f && !worldLod) {
+        Vec3 ax = norm3(initDir), rt, up;
+        make_up_basis(ax, rt, up);
+        for (int k = 0; k < 4; ++k) {
+            float a = float(k) * 1.570796f + 0.35f;
+            Vec3 sDir = norm3(ax + (rt * std::cos(a) + up * std::sin(a)) * 0.28f);
+            Vec3 p0 = origin + ax * (L * 0.14f);
+            Vec3 p1 = origin + sDir * (L * 1.05f);
+            Vec3 p2 = p1 + sDir * (L * 0.14f);
+            float rw = std::max(0.008f, R1 * 0.07f);
+            Vec3 sRt = norm3(cross3(sDir, (std::fabs(sDir.y) < 0.9f) ? Vec3{0,1,0} : Vec3{1,0,0}));
+            uint32_t v0 = mesh.add_vert(false, p0 - sRt * (rw * 0.5f), sRt, 0.50f, 0.50f, float(st.matSlot), 2.0f, emiss + 0.25f, 0.9f);
+            uint32_t v1 = mesh.add_vert(false, p0 + sRt * (rw * 0.5f), sRt, 0.50f, 0.50f, float(st.matSlot), 2.0f, emiss + 0.25f, 0.9f);
+            uint32_t v2 = mesh.add_vert(false, p1 + sRt * rw,          ax,  0.50f, 0.50f, float(st.matSlot), 2.0f, emiss + 0.45f, 1.0f);
+            uint32_t v3 = mesh.add_vert(false, p1 - sRt * rw,          ax,  0.50f, 0.50f, float(st.matSlot), 2.0f, emiss + 0.45f, 1.0f);
+            uint32_t v4 = mesh.add_vert(false, p2,                     ax,  0.50f, 0.50f, float(st.matSlot), 2.0f, emiss + 0.55f, 1.0f);
+            mesh.add_quad(false, v0, v1, v2, v3);
+            mesh.add_tri(false, v3, v2, v4);
         }
     }
 }

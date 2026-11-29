@@ -248,21 +248,42 @@ vec3 evalSkyColor(vec3 rd, bool includeClouds) {
         }
     }
 
-    // Layered procedural sunlit cloud deck on atmospheric worlds!
-    if (includeClouds && atmo > 0.35 && rd.y > 0.025) {
-        vec2 cUV = rd.xz / (rd.y + 0.14) * 0.52;
+    // Shimmering aurora ribbons on twilight xeno & cryogenic worlds!
+    if (includeClouds && W.skyZenith.w > 0.35 && atmo > 0.30 && rd.y > 0.06) {
+        vec2 aUV = rd.xz / (rd.y + 0.16) * 1.15;
+        float ribbon1 = sin(aUV.x * 2.4 + fbm_sky(aUV * 0.85) * 4.5);
+        float ribbon2 = sin(aUV.x * 3.8 - aUV.y * 1.2 + fbm_sky(aUV * 1.2) * 3.6);
+        float band = (exp(-ribbon1 * ribbon1 * 8.0) + 0.65 * exp(-ribbon2 * ribbon2 * 10.0))
+                   * smoothstep(0.06, 0.32, rd.y) * smoothstep(0.90, 0.28, rd.y);
+        vec3 aurCol = mix(vec3(0.06, 0.95, 0.68), vec3(0.66, 0.24, 1.00), fbm_sky(aUV * 1.4));
+        sky += aurCol * band * 0.68 * W.skyZenith.w;
+    }
+
+    // Multi-layer procedural volumetric sunlit cumulus + high wispy cirrus clouds!
+    if (includeClouds && atmo > 0.30 && rd.y > 0.015) {
+        vec2 cUV = rd.xz / (rd.y + 0.12) * 0.62;
         float n1 = fbm_sky(cUV + vec2(2.4, -1.7));
-        float n2 = fbm_sky(cUV * 2.1 + vec2(n1 * 0.9, -n1 * 0.6));
-        float density = smoothstep(0.46, 0.78, n1 * 0.65 + n2 * 0.35);
-        // Directional self-shadowing sample toward sun for 3D puffy cloud lighting!
-        vec2 sunStep = sunD.xz / max(rd.y + 0.25, 0.25) * 0.09;
-        float nSun = fbm_sky(cUV + sunStep + vec2(2.4, -1.7));
-        float lit = clamp(0.45 + 1.35 * (n1 - nSun) + 0.35 * pow(sDot, 4.0), 0.15, 1.35);
-        vec3 cloudDark = mix(W.skyZenith.rgb * 0.55, W.skyHorizon.rgb * 0.68, 0.55);
-        vec3 cloudLit  = mix(W.skyHorizon.rgb, W.sunColor.rgb * 1.35, 0.55);
+        float n2 = fbm_sky(cUV * 2.3 + vec2(n1 * 1.05, -n1 * 0.72));
+        float n3 = vnoise_sky(cUV * 5.6 + vec2(n2 * 0.8, n1 * 0.9));
+        float shape = n1 * 0.56 + n2 * 0.30 + n3 * 0.14;
+        float density = smoothstep(0.47, 0.74, shape);
+        // Directional 2-step self-shadowing toward sun for sculpted 3D puffy silver-lined cumulus!
+        vec2 sunStep = sunD.xz / max(rd.y + 0.22, 0.22) * 0.105;
+        float nSun = fbm_sky(cUV + sunStep + vec2(2.4, -1.7)) * 0.68
+                   + fbm_sky((cUV + sunStep) * 2.3 + vec2(n1 * 1.05, -n1 * 0.72)) * 0.32;
+        float powder = 1.0 - exp(-density * 2.4);
+        float lit = clamp(0.40 + 1.85 * (shape - nSun) + 0.65 * pow(sDot, 5.0) * powder, 0.08, 1.55);
+        vec3 cloudDark = mix(W.skyZenith.rgb * 0.48, W.skyHorizon.rgb * 0.62, 0.48);
+        vec3 cloudLit  = mix(vec3(0.95, 0.97, 1.00), W.sunColor.rgb * 1.65, 0.55);
         vec3 cloudCol  = mix(cloudDark, cloudLit, clamp(lit, 0.0, 1.0));
-        float horizonFade = smoothstep(0.025, 0.24, rd.y);
-        sky = mix(sky, cloudCol, density * horizonFade * 0.72 * atmo);
+        cloudCol += W.sunColor.rgb * pow(sDot, 10.0) * (1.0 - density * 0.60) * 0.50;
+        float horizonFade = smoothstep(0.015, 0.18, rd.y);
+        sky = mix(sky, cloudCol, density * horizonFade * 0.86 * atmo);
+
+        // High-altitude wispy cirrus streaks
+        vec2 ciUV = rd.xz / (rd.y + 0.08) * vec2(1.45, 0.42);
+        float ci = smoothstep(0.56, 0.82, fbm_sky(ciUV + vec2(-4.1, 3.3))) * (1.0 - density * 0.7);
+        sky = mix(sky, mix(W.skyHorizon.rgb, W.sunColor.rgb * 1.45, 0.58), ci * horizonFade * 0.36 * atmo);
     }
     return sky;
 }
@@ -507,31 +528,41 @@ void main() {
         met    = mix(met, m1, oreMask * 0.72);
         if ((mats[1].flags & 4u) != 0u) emiss = h1 * oreMask * 0.75;
 
-        // Subtle macro weathering tint + geological cliff strata banding!
-        float strata = 0.88 + 0.24 * sin(vWorldPos.y * 1.65 + nPatch * 4.2 + nMacro * 3.0);
-        albedo *= (0.84 + 0.32 * nMacro) * mix(1.0, strata, wRock * 0.75);
+        // Multi-scale macro weathering + geological cliff strata banding + crevice cavity AO!
+        float strata1 = 0.84 + 0.30 * sin(vWorldPos.y * 1.65 + nPatch * 4.2 + nMacro * 3.0);
+        float strata2 = 0.92 + 0.16 * sin(vWorldPos.y * 5.40 + nPatch * 7.5);
+        float cliffCrev = mix(1.0, 0.72 + 0.28 * h0, wRock);
+        albedo *= (0.82 + 0.36 * nMacro) * mix(1.0, strata1 * strata2, wRock * 0.82) * cliffCrev;
+
+        // Lush emerald moss & clinging jungle foliage blanketing humid karst/mountain ridges!
+        if (W.fogColor.w > 40.0 && W.liquidColor.w < 0.05 && W.liquidColor.g > 0.22) {
+            float ridgeCover = smoothstep(0.15, 0.54, Ngeom.y) * smoothstep(0.16, 0.62, nPatch) * wRock;
+            vec3 jungleMoss = mix(vec3(0.055, 0.20, 0.055), a2 * vec3(0.82, 1.18, 0.72), nMacro);
+            albedo = mix(albedo, jungleMoss, ridgeCover * 0.90);
+            rough  = mix(rough, 0.88, ridgeCover * 0.78);
+        }
 
         // Physics-driven alpine snowline dusting (only when planet has a cold snowline!)
         if (W.fogColor.w < 25.0 && W.liquidColor.w < 0.05) {
             float snowLine = smoothstep(W.fogColor.w, W.fogColor.w + 6.5, vWorldPos.y + (nPatch - 0.5) * 4.5) * smoothstep(0.45, 0.78, Ngeom.y);
-            albedo = mix(albedo, vec3(0.86, 0.90, 0.96), snowLine * 0.92);
-            rough  = mix(rough, 0.48, snowLine * 0.85);
+            albedo = mix(albedo, vec3(0.88, 0.92, 0.98), snowLine * 0.94);
+            rough  = mix(rough, 0.42, snowLine * 0.85);
         }
 
         // Wet darkened shoreline band right above water level (smooth specular wet shore!)
         if (W.liquidColor.w < 0.25) {
             float aboveWater = vWorldPos.y - W.compColor.w;
-            float wet = (1.0 - smoothstep(-0.15, 0.75, aboveWater)) * step(-2.5, aboveWater);
-            albedo *= (1.0 - 0.42 * wet);
-            rough = mix(rough, 0.16, wet * 0.80);
+            float wet = (1.0 - smoothstep(-0.15, 0.85, aboveWater)) * step(-2.5, aboveWater);
+            albedo *= (1.0 - 0.44 * wet);
+            rough = mix(rough, 0.14, wet * 0.82);
         }
 
         vec3 T = normalize(cross(vec3(0, 0, 1), Ngeom));
         vec3 B = cross(Ngeom, T);
         N = normalize(T * nTS.x + B * nTS.y + Ngeom * nTS.z);
         float sparkle = blueNoise3DMicro(vWorldPos, 30.0);
-        albedo = clamp(albedo + sparkle * 0.04, 0.0, 1.0);
-        rough  = clamp(rough - sparkle * 0.14, 0.08, 0.99);
+        albedo = clamp(albedo + sparkle * 0.035, 0.0, 1.0);
+        rough  = clamp(rough - sparkle * 0.16, 0.08, 0.99);
         shadow = sampleShadowPCF(vWorldPos, Ngeom, L);
     } else if (mode == 1) {
         // 3D Biplanar Fractured Rock / Metallic Ore / Luminous Vein Boulder
@@ -545,16 +576,21 @@ void main() {
     } else if (mode == 4) {
         // Depth-Aware Beer-Lambert Translucent Water OR Crusted Pahoehoe Molten Lava!
         float depth = max(0.0, vExtra.w);
-        float w1 = fbm_sky(vWorldPos.xz * 0.38);
+        float w1 = fbm_sky(vWorldPos.xz * 0.34);
         float w2 = fbm_sky(vWorldPos.xz * 1.45 + vec2(3.1, -1.7));
         float w3 = vnoise_sky(vWorldPos.xz * 5.2 + vec2(-2.3, 4.1));
         if (W.liquidColor.w > 0.25) {
-            // Molten volcanic lava: black ropy cooled pahoehoe crust + blinding orange-white magma cracks!
-            float crust = smoothstep(0.30, 0.66, w1 * 0.62 + w2 * 0.38);
-            float hotCore = pow(clamp(1.0 - crust, 0.0, 1.0), 1.6);
-            vec3 darkCrust = vec3(0.04, 0.03, 0.03);
-            vec3 magma = mix(vec3(1.0, 0.20, 0.01), vec3(1.0, 0.88, 0.42), hotCore) * (1.2 + 2.4 * hotCore);
-            vec3 col = mix(magma * W.liquidColor.w, darkCrust, crust * 0.92);
+            // Dramatic Icelandic pahoehoe lava: ~78% dark craggy basalt plates cracked by fiery crimson-orange magma veins!
+            float ridgeA = abs(fbm_sky(vWorldPos.xz * 0.22 + vec2(w1 * 1.6, -w2 * 1.1)) - 0.50);
+            float ridgeB = abs(fbm_sky(vWorldPos.xz * 0.58 + vec2(-w2 * 1.2, w1 * 1.4)) - 0.50);
+            float crackA = 1.0 - smoothstep(0.010, 0.068, ridgeA);
+            float crackB = (1.0 - smoothstep(0.008, 0.042, ridgeB)) * 0.62;
+            float molten = clamp(max(crackA, crackB), 0.0, 1.0);
+            vec3 darkBasalt = vec3(0.022, 0.019, 0.022) * (0.65 + 0.70 * w2);
+            vec3 magma = mix(vec3(0.88, 0.06, 0.004), vec3(2.25, 0.42, 0.015), smoothstep(0.05, 0.65, molten));
+            magma = mix(magma, vec3(3.30, 1.45, 0.16), smoothstep(0.68, 0.98, molten));
+            vec3 col = mix(darkBasalt, magma, smoothstep(0.06, 0.82, molten));
+            col += vec3(0.95, 0.16, 0.01) * smoothstep(0.28, 0.0, depth) * 0.25;
             float dist = length(W.camPos.xyz - vWorldPos);
             float fogF = 1.0 - exp(-dist * W.skyHorizon.w);
             col = mix(col, W.fogColor.rgb, clamp(fogF, 0.0, 0.88));
@@ -562,26 +598,25 @@ void main() {
             return;
         }
         // Crisp multi-scale wind-rippled water normals & realistic mountain+sky+cloud reflection!
-        vec3 nw = normalize(vec3((w2 - 0.5) * 0.17 + (w3 - 0.5) * 0.07, 1.0, (w1 - 0.5) * 0.17 - (w3 - 0.5) * 0.07));
+        vec3 nw = normalize(vec3((w2 - 0.5) * 0.16 + (w3 - 0.5) * 0.07, 1.0, (w1 - 0.5) * 0.16 - (w3 - 0.5) * 0.07));
         N = nw;
         float NdotV = max(dot(N, V), 0.001);
         float fres = 0.02 + 0.98 * pow(1.0 - NdotV, 5.0);
         vec3 Rw = reflect(-V, N);
         vec3 reflSky = evalSkyColor(Rw, true);
-        // Dark mountain/treeline shoreline reflection near low grazing angles (prevents flat cyan water!)
-        vec3 bankRefl = mix(W.liquidColor.rgb * 0.65, W.skyHorizon.rgb * 0.24, 0.45);
-        reflSky = mix(bankRefl, reflSky, smoothstep(0.01, 0.24, Rw.y));
-        // Beer-Lambert shallow-to-deep absorption + sandy/pebble bed scatter in shallows!
-        vec3 shallowBed = vec3(0.14, 0.21, 0.18);
-        vec3 deepWater  = W.liquidColor.rgb * 0.75;
-        float absorb = 1.0 - exp(-depth * 1.10);
+        vec3 bankRefl = mix(W.liquidColor.rgb * 0.62, W.skyHorizon.rgb * 0.24, 0.42);
+        reflSky = mix(bankRefl, reflSky, smoothstep(0.01, 0.22, Rw.y));
+        // Beer-Lambert shallow-to-deep absorption + luminous turquoise/golden shallow sand scatter!
+        vec3 shallowBed = mix(vec3(0.28, 0.34, 0.26), W.liquidColor.rgb * 1.9 + vec3(0.06, 0.14, 0.10), 0.55);
+        vec3 deepWater  = W.liquidColor.rgb * 0.68;
+        float absorb = 1.0 - exp(-depth * 0.92);
         vec3 bodyCol = mix(shallowBed, deepWater, absorb);
-        // Delicate shoreline foam crest
-        float foam = (1.0 - smoothstep(0.02, 0.22, depth)) * smoothstep(0.42, 0.72, w2);
+        // Delicate animated shoreline foam lace
+        float foam = (1.0 - smoothstep(0.02, 0.28, depth)) * smoothstep(0.36, 0.70, w2 * 0.7 + w3 * 0.3);
         vec3 Hw = normalize(L + V);
-        float sunGlint = pow(max(dot(N, Hw), 0.0), 520.0) * 7.5 * sampleShadowPCF(vWorldPos, vec3(0,1,0), L);
-        vec3 col = mix(bodyCol, reflSky, clamp(fres * 1.05, 0.05, 0.95)) + W.sunColor.rgb * sunGlint;
-        col = mix(col, vec3(0.84, 0.89, 0.92), foam * 0.55);
+        float sunGlint = pow(max(dot(N, Hw), 0.0), 580.0) * 8.5 * sampleShadowPCF(vWorldPos, vec3(0,1,0), L);
+        vec3 col = mix(bodyCol, reflSky, clamp(fres * 1.04, 0.06, 0.95)) + W.sunColor.rgb * sunGlint;
+        col = mix(col, vec3(0.88, 0.93, 0.96), foam * 0.64);
         col += W.liquidColor.rgb * W.liquidColor.w * 0.75;
         float dist = length(W.camPos.xyz - vWorldPos);
         float fogF = 1.0 - exp(-dist * W.skyHorizon.w);
@@ -629,22 +664,31 @@ void main() {
         vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
         float invM = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-8);
         N = normalize(T * (nTS.x * invM) + B * (nTS.y * invM) + Ngeom * nTS.z);
+        // Solid botanical organs (matSlot >= 6: 3D leaflets, ferns, bamboo, cacti, lotus, petals, caps)
+        // receive organic chlorophyll/petal variegation, waxy cuticle sheen & backlit translucency SSS!
+        if (matSlot >= 6u) {
+            float bioVar = vnoise_sky(vWorldPos.xz * 0.72 + vWorldPos.y * 0.48);
+            albedo *= mix(vec3(0.84, 0.88, 0.82), vec3(1.18, 1.15, 0.98), bioVar);
+            rough = clamp(rough * mix(0.68, 0.96, bioVar), 0.18, 0.78);
+            if (emissBoost <= 0.05) {
+                trans = max(0.32, ch7 * 0.88);
+            }
+        }
         // Natural mossy/frosty/lichen weathering on upward-facing bark limbs & root buttresses!
         if (matSlot == 4u) {
             float upW = smoothstep(0.42, 0.88, N.y) * smoothstep(0.32, 0.78, vnoise_sky(vWorldPos.xz * 1.4 + vWorldPos.y * 0.9));
-            if (W.skyZenith.b > 0.50 && W.fogColor.b > 0.70) {
-                // Lush moss on temperate worlds vs frost rime on cold glacial worlds!
-                vec3 weatherCol = (W.fogColor.r > 0.56) ? vec3(0.84, 0.90, 0.96) : vec3(0.14, 0.25, 0.08);
-                albedo = mix(albedo, weatherCol, upW * 0.42);
-                rough  = mix(rough, (W.fogColor.r > 0.56) ? 0.48 : 0.86, upW * 0.42);
+            if (W.skyZenith.b > 0.45 && W.fogColor.b > 0.55) {
+                vec3 weatherCol = (W.fogColor.w < 25.0) ? vec3(0.84, 0.90, 0.96) : vec3(0.14, 0.27, 0.09);
+                albedo = mix(albedo, weatherCol, upW * 0.45);
+                rough  = mix(rough, (W.fogColor.w < 25.0) ? 0.46 : 0.86, upW * 0.45);
             } else if (W.skyZenith.w > 0.65 && W.sunColor.w > 0.5) {
-                // Subtle bioluminescent cyan-violet lichen clinging to twilight xeno bark!
-                albedo = mix(albedo, vec3(0.14, 0.58, 0.66), upW * 0.45);
-                emiss = max(emiss, upW * 0.28);
+                albedo = mix(albedo, vec3(0.14, 0.62, 0.72), upW * 0.48);
+                emiss = max(emiss, upW * 0.34);
             }
         }
-        if (emissBoost > 0.05) emiss = ch7 * emissBoost;
-        shadow = sampleShadowPCF(vWorldPos, Ngeom, L);
+        if (emissBoost > 0.05) emiss = max(emiss, max(0.38, ch7) * emissBoost);
+        shadow = (matSlot >= 6u) ? mix(0.24, 1.0, sampleShadowPCF(vWorldPos, Ngeom, L))
+                                 : sampleShadowPCF(vWorldPos, Ngeom, L);
     }
 #endif
 
