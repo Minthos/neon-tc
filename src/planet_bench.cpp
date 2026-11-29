@@ -930,8 +930,23 @@ struct PlanetApp {
         feat2.pNext = &feat12;
         feat2.features.samplerAnisotropy = VK_TRUE;
 
+        std::vector<const char*> devExts;
+        {
+            uint32_t ec = 0; vkEnumerateDeviceExtensionProperties(pd, nullptr, &ec, nullptr);
+            std::vector<VkExtensionProperties> eps(ec);
+            vkEnumerateDeviceExtensionProperties(pd, nullptr, &ec, eps.data());
+            for (const auto& ep : eps) {
+                if (std::strcmp(ep.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) {
+                    devExts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+                    break;
+                }
+            }
+        }
+
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         dci.pNext = &feat2; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = uint32_t(devExts.size());
+        dci.ppEnabledExtensionNames = devExts.empty() ? nullptr : devExts.data();
         VK_CHECK(vkCreateDevice(pd, &dci, nullptr, &dev));
         vkGetDeviceQueue(dev, qFam, 0, &queue);
 
@@ -1806,11 +1821,13 @@ int main() {
             if (pacing[f].syncTotalMs > TARGET_FRAME_MS) ++syncOverBudget;
         }
 
-        // --- Pass B: Uncompressed Scratch Pool + Opportunistic Idle-Budget BC7 Compaction ---
+        // --- Pass B: Dynamic VRAM-Driven Uncompressed Pool + Opportunistic Idle-Budget BC7 Compaction ---
         app.quadtree.clear_dynamic_edits_and_mark_all_clean_bc7();
         app.quadtree.bake_dirty_tiles(app.encoder, rdLambda, true, nullptr);
         app.sync_rebaked_tiles_to_bank0();
+        app.quadtree.reclaim_free_raw_slots(0);
 
+        auto vbStart = app.quadtree.query_vram_budget();
         int totalOptEncodes = 0, totalCoalesced = 0, optOverBudget = 0, peakRawSlots = 0;
         double optMaxMs = 0.0, peakOptVramMB = 0.0;
         std::vector<uint8_t> pxOptEnd;
@@ -1819,7 +1836,7 @@ int main() {
             planet::DynamicEditGPU de{};
             if (frame_edit(f, de)) app.quadtree.add_dynamic_edit(de);
 
-            // Fast sub-ms uncompressed bake into bounded scratch pool (coalesces hot re-edits!)
+            // Fast sub-ms uncompressed bake into dynamic VRAM-driven pool (NO arbitrary slot cap!)
             auto us = app.quadtree.bake_dirty_tiles_uncompressed(app.encoder, rdLambda, uint64_t(f), true);
             if (us.tilesBaked > 0 || us.forcedEvictions > 0) app.sync_rebaked_tiles_to_bank0();
 
@@ -1829,15 +1846,19 @@ int main() {
                                           (f == N_FRAMES - 1) ? &pxOptEnd : nullptr);
 
             // Spend ONLY genuine spare frame-time headroom on background BC7 compaction
-            // (skip compaction on active burst/edit frames unless pool > 75% full!)
+            // (skip compaction on active burst/edit frames unless actual GPU VRAM is pressured!)
             planet::CompactStats cs{};
             double spareMs = std::max(0.0, TARGET_FRAME_MS - (rMs + us.totalMs) - 1.5);
-            bool poolPressured = (app.quadtree.active_raw_slots() * 4 >= app.quadtree.raw_pool_capacity() * 3);
-            if (us.tilesBaked == 0 || poolPressured) {
+            bool vramPressured = app.quadtree.is_vram_pressured();
+            if (us.tilesBaked == 0 || vramPressured) {
                 cs = app.quadtree.compact_opportunistic(app.encoder, rdLambda, spareMs,
                                                         uint64_t(f), /*cooldownFrames=*/4, true,
                                                         /*maxTiles=*/(spareMs > 8.5 ? 2 : 1));
-                if (cs.tilesCompacted > 0) app.sync_rebaked_tiles_to_bank0();
+                if (cs.tilesCompacted > 0) {
+                    app.sync_rebaked_tiles_to_bank0();
+                    // Reclaim raw VRAM back to GPU driver once descriptors point to BC7
+                    app.quadtree.reclaim_free_raw_slots(app.quadtree.active_raw_slots() == 0 ? 0 : 2);
+                }
             }
 
             double totMs = rMs + us.totalMs + cs.compactMs;
@@ -1863,11 +1884,17 @@ int main() {
 
         double endPsnr = compute_psnr_rgba(pxSyncEnd, pxOptEnd);
         double endVramMB = pacing.back().optVramMB;
+        std::printf("  -> Live GPU VRAM Budget (%s): %.0f MB free / %.0f MB total (safety reserve %.0f MB — no arbitrary slot cap!)\n",
+                    vbStart.hasMemoryBudgetExt ? "VK_EXT_memory_budget" : "device-local heap",
+                    double(vbStart.freeBytes) / (1024.0 * 1024.0),
+                    double(vbStart.budgetBytes) / (1024.0 * 1024.0),
+                    double(vbStart.reserveBytes) / (1024.0 * 1024.0));
         std::printf("  -> Sync BC7 Baking:          max=%5.2f ms | >16.67ms frames=%2d/%d | BC7 encodes=%2d | steady VRAM=%.2f MB\n",
                     syncMaxMs, syncOverBudget, N_FRAMES, totalSyncEncodes, pacing.back().syncVramMB);
-        std::printf("  -> Opportunistic Deferred:   max=%5.2f ms | >16.67ms frames=%2d/%d | BC7 encodes=%2d (saved %d coalesced!) | peak VRAM=%.2f MB -> final=%.2f MB (%d raw left)\n",
+        std::printf("  -> Opportunistic Deferred:   max=%5.2f ms | >16.67ms frames=%2d/%d | BC7 encodes=%2d (saved %d coalesced!) | peak=%d raw (%.2f MB) -> final=%.2f MB (%d raw, %d alloc)\n",
                     optMaxMs, optOverBudget, N_FRAMES, totalOptEncodes, totalCoalesced,
-                    peakOptVramMB, endVramMB, pacing.back().rawSlotsUsed);
+                    peakRawSlots, peakOptVramMB, endVramMB, pacing.back().rawSlotsUsed,
+                    app.quadtree.allocated_raw_slots());
         std::printf("  -> End-of-sequence visual parity (Opportunistic vs Sync): %.2f dB PSNR\n", endPsnr);
 
         {

@@ -645,7 +645,7 @@ public:
         //   Level 4: 4 inner tiles ( 256 m x  256 m around center [-256, +256])
         //   Level 5: 4 inner tiles ( 128 m x  128 m around center [-128, +128] -> 0.51 m/texel macro+meso!)
         build_cascaded_hierarchy();
-        init_raw_tile_pool(16);
+        detect_memory_budget_ext();
 
         initialized = true;
     }
@@ -873,14 +873,68 @@ public:
     }
 
     // -------------------------------------------------------------------------
-    // Opportunistic Deferred Compression Path:
-    //   1. Fast path: bake_dirty_tiles_uncompressed() writes directly into the
-    //      bounded uncompressed RGBA8 scratch pool + GPU mipmaps (~0.5 ms/tile),
-    //      coalescing repeated edits on hot tiles with ZERO wasted BC7 encodes!
+    // Opportunistic Deferred Compression Path (Dynamic VRAM-Driven Scratch Pool):
+    //   1. Fast path: bake_dirty_tiles_uncompressed() allocates raw RGBA8 tiles
+    //      lazily on demand up to live available GPU VRAM (via VK_EXT_memory_budget,
+    //      with NO arbitrary slot cap), coalescing repeated edits on hot tiles
+    //      in-place with ZERO wasted BC7 encodes!
     //   2. Idle-budget path: compact_opportunistic() compresses cooled hot tiles
-    //      into JTC-Direct-BC7 when the GPU has spare frame time, freeing raw slots.
+    //      into JTC-Direct-BC7 when the GPU has spare frame time, and
+    //      reclaim_free_raw_slots() frees raw VRAM back to the driver once synced.
     // -------------------------------------------------------------------------
     static constexpr uint32_t RAW_TILE_MIPS = 7; // 256 -> 4
+
+    struct VramBudget {
+        uint64_t budgetBytes = 0;
+        uint64_t usageBytes = 0;
+        uint64_t freeBytes = 0;
+        uint64_t reserveBytes = 0;
+        bool hasMemoryBudgetExt = false;
+    };
+
+    static constexpr uint64_t raw_slot_bytes_exact() {
+        uint64_t perPlane = 0;
+        for (uint32_t m = 0; m < RAW_TILE_MIPS; ++m)
+            perPlane += uint64_t(TILE_TEX_RES >> m) * uint64_t(TILE_TEX_RES >> m) * 4ull;
+        return perPlane * 2ull; // 2x RGBA8 mip chains = 699,008 B (~0.67 MB)
+    }
+
+    VramBudget query_vram_budget() const {
+        VramBudget vb{};
+        vb.hasMemoryBudgetExt = hasMemBudgetExt;
+        if (hasMemBudgetExt) {
+            VkPhysicalDeviceMemoryBudgetPropertiesEXT bud{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+            VkPhysicalDeviceMemoryProperties2 mp2{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+            mp2.pNext = &bud;
+            vkGetPhysicalDeviceMemoryProperties2(pd, &mp2);
+            const auto& mp = mp2.memoryProperties;
+            for (uint32_t h = 0; h < mp.memoryHeapCount; ++h) {
+                if (mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                    vb.budgetBytes += bud.heapBudget[h];
+                    vb.usageBytes  += bud.heapUsage[h];
+                }
+            }
+        } else {
+            VkPhysicalDeviceMemoryProperties mp{};
+            vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+            for (uint32_t h = 0; h < mp.memoryHeapCount; ++h) {
+                if (mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                    vb.budgetBytes += mp.memoryHeaps[h].size;
+            }
+            vb.usageBytes = allocated_raw_vram_bytes();
+        }
+        vb.freeBytes = (vb.budgetBytes > vb.usageBytes) ? (vb.budgetBytes - vb.usageBytes) : 0ull;
+        // Keep a small OS/driver safety margin (~6% of budget, clamped to [64 MB, 256 MB])
+        vb.reserveBytes = std::clamp<uint64_t>(vb.budgetBytes / 16ull, 64ull << 20, 256ull << 20);
+        return vb;
+    }
+
+    bool is_vram_pressured() const {
+        VramBudget vb = query_vram_budget();
+        return vb.freeBytes <= vb.reserveBytes + raw_slot_bytes_exact() * 4ull;
+    }
 
     VkImageView tile_active_view_p0(int tid) const {
         const auto& t = tiles[tid];
@@ -895,8 +949,17 @@ public:
         for (const auto& s : rawPool) if (s.inUse) ++cnt;
         return cnt;
     }
-    int raw_pool_capacity() const { return int(rawPool.size()); }
-    uint64_t raw_slot_bytes() const { return rawPool.empty() ? 0ull : rawPool[0].bytes; }
+    int allocated_raw_slots() const {
+        int cnt = 0;
+        for (const auto& s : rawPool) if (s.y0Img != VK_NULL_HANDLE) ++cnt;
+        return cnt;
+    }
+    uint64_t raw_slot_bytes() const { return raw_slot_bytes_exact(); }
+    uint64_t allocated_raw_vram_bytes() const {
+        uint64_t sum = 0;
+        for (const auto& s : rawPool) if (s.y0Img != VK_NULL_HANDLE) sum += s.bytes;
+        return sum;
+    }
     uint64_t active_terrain_vram_bytes() const {
         uint64_t sum = 0;
         for (const auto& t : tiles) {
@@ -905,6 +968,20 @@ public:
             else sum += t.bc7Bytes;
         }
         return sum;
+    }
+
+    // Release unused raw scratch slots back to Vulkan (call AFTER syncing descriptors to BC7 views)
+    void reclaim_free_raw_slots(int keepWarm = 0) {
+        int freeKept = 0;
+        for (auto& s : rawPool) {
+            if (!s.inUse && s.y0Img != VK_NULL_HANDLE) {
+                if (freeKept < keepWarm) {
+                    ++freeKept;
+                } else {
+                    destroy_raw_slot(s);
+                }
+            }
+        }
     }
 
     // Reset all dynamic edits back to a clean state (for A/B sync vs opportunistic pacing benchmarks)
@@ -925,7 +1002,7 @@ public:
         if (tid >= 0 && tid < int(tiles.size())) tiles[tid].dirty = true;
     }
 
-    // Fast Sub-Millisecond Uncompressed Bake (Height + PBR Synth + GPU Blit Mips into bounded RawTilePool!)
+    // Fast Sub-Millisecond Uncompressed Bake (Height + PBR Synth + GPU Blit Mips into dynamic VRAM pool!)
     RebakeStats bake_dirty_tiles_uncompressed(jtc::JtcDirectBC7GpuEncoder& enc, double rdLambda,
                                               uint64_t curFrame, bool toksvigNormals = true) {
         RebakeStats st{};
@@ -944,21 +1021,21 @@ public:
 
             if (!t.isLeaf) { t.dirty = false; continue; }
 
-            // Acquire or reuse uncompressed raw slot in bounded pool!
+            // Acquire, reuse, or dynamically grow raw slot up to available GPU VRAM!
             if (t.isUncompressed && t.rawSlot >= 0) {
                 // Already hot! Overwriting in-place avoids a completely wasted BC7 encode!
                 ++st.coalescedHot;
             } else {
-                int slot = find_free_raw_slot();
+                int slot = acquire_or_grow_raw_slot();
                 if (slot < 0) {
-                    // Bounded VRAM enforcement: compact the single oldest hot tile to free its slot!
+                    // Only triggered if real GPU VRAM headroom is exhausted: compact oldest hot tile!
                     int victim = find_oldest_hot_tile();
                     if (victim >= 0) {
                         double cMs = compact_single_tile(victim, enc, rdLambda, toksvigNormals);
                         st.encMs += cMs;
                         ++st.forcedEvictions;
                     }
-                    slot = find_free_raw_slot();
+                    slot = find_free_allocated_raw_slot();
                 }
                 t.rawSlot = slot;
                 t.isUncompressed = true;
@@ -1018,28 +1095,27 @@ public:
     }
 
     // Opportunistic Idle-Budget Background Compactor:
-    //   Compresses cooled hot tiles (or oldest under high watermark) into JTC-Direct-BC7
-    //   strictly while spare frame-time budget remains!
+    //   Compresses cooled hot tiles (or oldest under actual GPU VRAM pressure)
+    //   into JTC-Direct-BC7 strictly while spare frame-time budget remains!
     CompactStats compact_opportunistic(jtc::JtcDirectBC7GpuEncoder& enc, double rdLambda,
                                        double spareBudgetMs, uint64_t curFrame,
                                        uint64_t cooldownFrames = 4, bool toksvigNormals = true,
                                        int maxTiles = 2) {
         CompactStats cs{};
         double usedMs = 0.0;
-        // Require spare headroom before starting a BC7 tile compaction (unless pool > 75% full)
         while (cs.tilesCompacted < maxTiles) {
-            bool highPressure = (active_raw_slots() * 4 >= int(rawPool.size()) * 3);
-            double minNeeded = highPressure ? 1.5 : 3.2;
+            bool vramPressured = is_vram_pressured();
+            double minNeeded = vramPressured ? 1.5 : 3.2;
             if (spareBudgetMs - usedMs < minNeeded) break;
 
-            int cand = find_compaction_candidate(curFrame, highPressure ? 0ull : cooldownFrames);
+            int cand = find_compaction_candidate(curFrame, vramPressured ? 0ull : cooldownFrames);
             if (cand < 0) break;
 
             double cMs = compact_single_tile(cand, enc, rdLambda, toksvigNormals);
             usedMs += cMs;
             cs.compactMs += cMs;
             cs.bc7BytesProduced += tiles[cand].bc7Bytes;
-            cs.rawBytesFreed += raw_slot_bytes();
+            cs.rawBytesFreed += raw_slot_bytes_exact();
             ++cs.tilesCompacted;
         }
         return cs;
@@ -1121,7 +1197,8 @@ private:
     VkPipeline pipeHeight = VK_NULL_HANDLE, pipeSynth = VK_NULL_HANDLE;
     VkDescriptorSet dsHeight = VK_NULL_HANDLE, dsSynth = VK_NULL_HANDLE;
 
-    // Bounded uncompressed scratch pool for instant synthesis + deferred opportunistic BC7 compaction
+    // Dynamic VRAM-driven uncompressed scratch pool (grows lazily up to live available GPU VRAM)
+    bool hasMemBudgetExt = false;
     struct RawTileSlot {
         VkImage y0Img = VK_NULL_HANDLE, y1Img = VK_NULL_HANDLE;
         VkDeviceMemory y0Mem = VK_NULL_HANDLE, y1Mem = VK_NULL_HANDLE;
@@ -1133,61 +1210,108 @@ private:
     };
     std::vector<RawTileSlot> rawPool;
 
-    void init_raw_tile_pool(int capacity) {
-        rawPool.resize(capacity);
-        for (auto& s : rawPool) {
-            auto makePlane = [&](VkImage& img, VkDeviceMemory& mem, VkImageView& mip0V, VkImageView& fullV) -> uint64_t {
-                VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-                ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_R8G8B8A8_UNORM;
-                ci.extent = {TILE_TEX_RES, TILE_TEX_RES, 1};
-                ci.mipLevels = RAW_TILE_MIPS; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
-                ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-                ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-                ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                VK_CHECK(vkCreateImage(device, &ci, nullptr, &img));
-                VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(device, img, &mr);
-                VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-                ai.allocationSize = mr.size;
-                ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-                VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &mem));
-                VK_CHECK(vkBindImageMemory(device, img, mem, 0));
-
-                VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-                vi.image = img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R8G8B8A8_UNORM;
-                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                VK_CHECK(vkCreateImageView(device, &vi, nullptr, &mip0V));
-                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, RAW_TILE_MIPS, 0, 1};
-                VK_CHECK(vkCreateImageView(device, &vi, nullptr, &fullV));
-                // Exact uncompressed mip-chain byte size (256x256x4 * 4/3 = 349,504 B per plane)
-                uint64_t sz = 0;
-                for (uint32_t m = 0; m < RAW_TILE_MIPS; ++m)
-                    sz += uint64_t(TILE_TEX_RES >> m) * uint64_t(TILE_TEX_RES >> m) * 4ull;
-                return sz;
-            };
-            s.bytes = makePlane(s.y0Img, s.y0Mem, s.y0Mip0View, s.y0FullView)
-                    + makePlane(s.y1Img, s.y1Mem, s.y1Mip0View, s.y1FullView);
+    void detect_memory_budget_ext() {
+        uint32_t cnt = 0;
+        vkEnumerateDeviceExtensionProperties(pd, nullptr, &cnt, nullptr);
+        std::vector<VkExtensionProperties> exts(cnt);
+        vkEnumerateDeviceExtensionProperties(pd, nullptr, &cnt, exts.data());
+        hasMemBudgetExt = false;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) {
+                hasMemBudgetExt = true;
+                break;
+            }
         }
+    }
+
+    bool init_raw_slot(RawTileSlot& s) {
+        auto makePlane = [&](VkImage& img, VkDeviceMemory& mem, VkImageView& mip0V, VkImageView& fullV) -> bool {
+            VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ci.extent = {TILE_TEX_RES, TILE_TEX_RES, 1};
+            ci.mipLevels = RAW_TILE_MIPS; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(device, &ci, nullptr, &img) != VK_SUCCESS) return false;
+            VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(device, img, &mr);
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = mr.size;
+            ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (vkAllocateMemory(device, &ai, nullptr, &mem) != VK_SUCCESS) {
+                vkDestroyImage(device, img, nullptr); img = VK_NULL_HANDLE;
+                return false;
+            }
+            if (vkBindImageMemory(device, img, mem, 0) != VK_SUCCESS) return false;
+
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(device, &vi, nullptr, &mip0V) != VK_SUCCESS) return false;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, RAW_TILE_MIPS, 0, 1};
+            if (vkCreateImageView(device, &vi, nullptr, &fullV) != VK_SUCCESS) return false;
+            return true;
+        };
+        if (!makePlane(s.y0Img, s.y0Mem, s.y0Mip0View, s.y0FullView) ||
+            !makePlane(s.y1Img, s.y1Mem, s.y1Mip0View, s.y1FullView)) {
+            destroy_raw_slot(s);
+            return false;
+        }
+        s.bytes = raw_slot_bytes_exact();
+        s.inUse = false;
+        s.ownerTile = -1;
+        return true;
+    }
+
+    void destroy_raw_slot(RawTileSlot& s) {
+        if (s.y0Mip0View) { vkDestroyImageView(device, s.y0Mip0View, nullptr); s.y0Mip0View = VK_NULL_HANDLE; }
+        if (s.y0FullView) { vkDestroyImageView(device, s.y0FullView, nullptr); s.y0FullView = VK_NULL_HANDLE; }
+        if (s.y0Img)      { vkDestroyImage(device, s.y0Img, nullptr); s.y0Img = VK_NULL_HANDLE; }
+        if (s.y0Mem)      { vkFreeMemory(device, s.y0Mem, nullptr); s.y0Mem = VK_NULL_HANDLE; }
+        if (s.y1Mip0View) { vkDestroyImageView(device, s.y1Mip0View, nullptr); s.y1Mip0View = VK_NULL_HANDLE; }
+        if (s.y1FullView) { vkDestroyImageView(device, s.y1FullView, nullptr); s.y1FullView = VK_NULL_HANDLE; }
+        if (s.y1Img)      { vkDestroyImage(device, s.y1Img, nullptr); s.y1Img = VK_NULL_HANDLE; }
+        if (s.y1Mem)      { vkFreeMemory(device, s.y1Mem, nullptr); s.y1Mem = VK_NULL_HANDLE; }
+        s.bytes = 0;
+        s.inUse = false;
+        s.ownerTile = -1;
     }
 
     void destroy_raw_tile_pool() {
-        for (auto& s : rawPool) {
-            if (s.y0Mip0View) vkDestroyImageView(device, s.y0Mip0View, nullptr);
-            if (s.y0FullView) vkDestroyImageView(device, s.y0FullView, nullptr);
-            if (s.y0Img) vkDestroyImage(device, s.y0Img, nullptr);
-            if (s.y0Mem) vkFreeMemory(device, s.y0Mem, nullptr);
-            if (s.y1Mip0View) vkDestroyImageView(device, s.y1Mip0View, nullptr);
-            if (s.y1FullView) vkDestroyImageView(device, s.y1FullView, nullptr);
-            if (s.y1Img) vkDestroyImage(device, s.y1Img, nullptr);
-            if (s.y1Mem) vkFreeMemory(device, s.y1Mem, nullptr);
-        }
+        for (auto& s : rawPool) destroy_raw_slot(s);
         rawPool.clear();
     }
 
-    int find_free_raw_slot() const {
+    int find_free_allocated_raw_slot() const {
         for (size_t i = 0; i < rawPool.size(); ++i)
-            if (!rawPool[i].inUse) return int(i);
+            if (!rawPool[i].inUse && rawPool[i].y0Img != VK_NULL_HANDLE) return int(i);
         return -1;
+    }
+
+    int acquire_or_grow_raw_slot() {
+        // 1. Reuse any already-allocated free slot (zero Vulkan allocation cost)
+        int slot = find_free_allocated_raw_slot();
+        if (slot >= 0) return slot;
+
+        // 2. Check live GPU VRAM headroom (no arbitrary slot cap!)
+        VramBudget vb = query_vram_budget();
+        if (vb.freeBytes <= vb.reserveBytes + raw_slot_bytes_exact()) return -1;
+
+        // 3. Reuse an empty vector entry or append a new one lazily
+        int emptyIdx = -1;
+        for (size_t i = 0; i < rawPool.size(); ++i) {
+            if (!rawPool[i].inUse && rawPool[i].y0Img == VK_NULL_HANDLE) {
+                emptyIdx = int(i);
+                break;
+            }
+        }
+        if (emptyIdx < 0) {
+            rawPool.emplace_back();
+            emptyIdx = int(rawPool.size()) - 1;
+        }
+        if (!init_raw_slot(rawPool[emptyIdx])) return -1;
+        return emptyIdx;
     }
 
     int find_oldest_hot_tile() const {

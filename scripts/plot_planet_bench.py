@@ -368,7 +368,7 @@ def make_pacing_chart(pacing_path):
     draw = ImageDraw.Draw(canvas)
 
     draw.text((pad, 14), "Opportunistic Deferred JTC-Direct-BC7 Compaction — 60-Frame Real-Time Pacing (GTX 1650 @ 1080p)", fill=FG, font=get_font(24, True))
-    draw.text((pad, 48), "Render immediately from bounded RGBA8 scratch pool (zero-branch identity matrix) -> compact to BC7 only in spare 60 FPS GPU headroom", fill=MUTED, font=get_font(15, False))
+    draw.text((pad, 48), "Render immediately from dynamic RGBA8 scratch tiles (zero-branch identity matrix) -> compact to BC7 in spare GPU headroom; capped only by free VRAM", fill=MUTED, font=get_font(15, False))
 
     # Top full-width panel: 60-Frame GPU Frame Time Timeline
     top_box = (pad, top_h + pad, W - pad, top_h + pad + 490)
@@ -446,8 +446,8 @@ def make_pacing_chart(pacing_path):
 
     # Bottom Left: Resident VRAM & Active Uncompressed Slots
     bl_box = (pad, top_box[3] + pad, int(W * 0.56), H - pad)
-    draw_panel_box(draw, bl_box, "B. Bounded Resident VRAM & Uncompressed Scratch Pool Slots",
-                   "Temporary uncompressed tiles spike modestly during bursts and drain back to 7.92 MB in idle cycles")
+    draw_panel_box(draw, bl_box, "B. Dynamic Resident VRAM (Grows On-Demand, Reclaimed on Compact)",
+                   "No arbitrary slot cap (governed only by live free GPU VRAM); drains back to 7.92 MB in idle cycles")
     vx0, vy0, vx1, vy1 = bl_box[0] + 68, bl_box[1] + 98, bl_box[2] - 26, bl_box[3] - 46
     v_max = 18.0
     def vfx(i): return int(vx0 + (i / max(1, n - 1)) * (vx1 - vx0))
@@ -499,7 +499,7 @@ def make_pacing_chart(pacing_path):
         ("Frames Exceeding 16.67 ms (60 FPS)", f"{sync_over} / {n} dropped", f"{opt_over} / {n} dropped", GREEN if opt_over == 0 else YELLOW),
         ("Total BC7 Encodes Executed", f"{sync_enc} encodes", f"{opt_enc} encodes (-{100.0*(sync_enc-opt_enc)/max(1,sync_enc):.0f}%)", BLUE),
         ("Hot Re-Edits Coalesced In-Place", "0 saved", f"{coalesced} wasted BC7 encodes skipped", CYAN),
-        ("Bounded Scratch Pool Peak -> Final", "0 raw (7.92 MB)", f"{peak_raw}/16 raw ({peak_vram:.1f} MB) -> {end_raw} ({end_vram:.2f} MB)", PURPLE),
+        ("Dynamic Raw Pool Peak -> Reclaimed", "0 raw (7.92 MB)", f"{peak_raw} raw ({peak_vram:.1f} MB) -> {end_raw} ({end_vram:.2f} MB)", PURPLE),
         ("Final Visual Parity (After Drain)", "Reference", "99.99 dB PSNR (Bit-Exact)", GREEN),
     ]
     ky = br_box[1] + 82
