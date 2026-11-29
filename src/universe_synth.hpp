@@ -408,54 +408,92 @@ void main() {
     float nStr = F.surface.w;
 
     if (F.family == 0u) {
-        // FFAM_BROADLEAF_SPRAY: Ultra-detailed 15-leaf forked botanical twig with sunlit micro-variation!
+        // FFAM_BROADLEAF_SPRAY: Procedurally evolved 4-mode morphogenetic twig architecture!
+        //   Mode 0: 15-leaf forked alternate broadleaf (oak/maple/birch)
+        //   Mode 1: 18-leaflet compound pinnate acacia/locust/ash feather-twig
+        //   Mode 2: 9-blade radiating palmate fan-spray (chestnut/exotic fan)
+        //   Mode 3: 13-blade slender willow/olive/bamboo lance cascade
+        int twigMode = int(mod(floor(F.layoutP.x + 0.5), 4.0));
         float twigX = (uv.x - 0.5) + 0.025 * sin(uv.y * 9.0 + float(F.seed));
         float dTwig = max(abs(twigX) - 0.011 * (1.2 - 0.75 * uv.y), max(0.02 - uv.y, uv.y - 0.88));
-        // Secondary forked side twigs
         vec2 pL = vec2((uv.x - 0.48) * 0.82 + (uv.y - 0.24) * 0.57, -(uv.x - 0.48) * 0.57 + (uv.y - 0.24) * 0.82);
         vec2 pR = vec2((uv.x - 0.52) * 0.82 - (uv.y - 0.28) * 0.57,  (uv.x - 0.52) * 0.57 + (uv.y - 0.28) * 0.82);
         float dSubL = max(abs(pL.x) - 0.008 * (1.0 - pL.y), max(-pL.y, pL.y - 0.34));
         float dSubR = max(abs(pR.x) - 0.008 * (1.0 - pR.y), max(-pR.y, pR.y - 0.34));
-        float bestA = 1.0 - smoothstep(-0.007, 0.007, min(dTwig, min(dSubL, dSubR)));
+        float dWood = (twigMode == 2) ? max(abs(twigX) - 0.012, max(0.02 - uv.y, uv.y - 0.44))
+                                      : min(dTwig, min(dSubL, dSubR));
+        float bestA = 1.0 - smoothstep(-0.007, 0.007, dWood);
         float bestH = bestA * 0.40;
         float bestT = 0.06;
         vec3  bestC = mix(vec3(0.22, 0.15, 0.10), cBase * 0.42, 0.28);
         float bestR = 0.78;
 
-        const vec4 kPos[15] = vec4[15](
-            vec4(0.50, 0.76,  0.02, 0.24),
-            vec4(0.46, 0.66, -0.58, 0.25),
-            vec4(0.54, 0.67,  0.56, 0.25),
-            vec4(0.46, 0.50, -0.84, 0.26),
-            vec4(0.54, 0.51,  0.82, 0.26),
-            vec4(0.47, 0.34, -1.04, 0.25),
-            vec4(0.53, 0.35,  1.02, 0.25),
-            vec4(0.30, 0.56, -0.32, 0.24),
-            vec4(0.70, 0.57,  0.30, 0.24),
-            vec4(0.24, 0.42, -0.78, 0.24),
-            vec4(0.76, 0.43,  0.76, 0.24),
-            vec4(0.32, 0.24, -1.22, 0.23),
-            vec4(0.68, 0.25,  1.20, 0.23),
-            vec4(0.38, 0.74, -0.34, 0.22),
-            vec4(0.62, 0.75,  0.32, 0.22)
+        int nLeaves = (twigMode == 0) ? 15 : ((twigMode == 1) ? 18 : ((twigMode == 2) ? 9 : 13));
+        const vec4 kPos0[15] = vec4[15](
+            vec4(0.50, 0.76,  0.02, 0.24), vec4(0.46, 0.66, -0.58, 0.25), vec4(0.54, 0.67,  0.56, 0.25),
+            vec4(0.46, 0.50, -0.84, 0.26), vec4(0.54, 0.51,  0.82, 0.26), vec4(0.47, 0.34, -1.04, 0.25),
+            vec4(0.53, 0.35,  1.02, 0.25), vec4(0.30, 0.56, -0.32, 0.24), vec4(0.70, 0.57,  0.30, 0.24),
+            vec4(0.24, 0.42, -0.78, 0.24), vec4(0.76, 0.43,  0.76, 0.24), vec4(0.32, 0.24, -1.22, 0.23),
+            vec4(0.68, 0.25,  1.20, 0.23), vec4(0.38, 0.74, -0.34, 0.22), vec4(0.62, 0.75,  0.32, 0.22)
         );
-        for (int i = 0; i < 15; ++i) {
-            vec2 org = kPos[i].xy;
-            float jitterA = (hash12(vec2(float(i), 1.0), F.seed) - 0.5) * 0.24;
-            float ang = kPos[i].z * clamp(F.layoutP.y, 0.76, 1.15) + jitterA;
-            float scl = kPos[i].w * (0.90 + 0.20 * hash12(vec2(float(i), 2.0), F.seed));
+        for (int i = 0; i < 18; ++i) {
+            if (i >= nLeaves) break;
+            vec2 org;
+            float ang, scl, asp = F.shape.x, lobes = F.shape.w;
+            if (twigMode == 0) {
+                org = kPos0[i].xy;
+                ang = kPos0[i].z * clamp(F.layoutP.y, 0.76, 1.15);
+                scl = kPos0[i].w;
+            } else if (twigMode == 1) {
+                // Compound pinnate acacia/locust leaflets along central + 2 diverging side petioles!
+                int shoot = i / 6;
+                int k = i % 6;
+                float t = (float(k / 2) + 0.35) / 3.2;
+                float side = (k % 2 == 0) ? -1.0 : 1.0;
+                if (shoot == 0) {
+                    org = vec2(0.50 + side * 0.02, 0.34 + t * 0.52);
+                    ang = side * (0.95 - 0.35 * t);
+                } else {
+                    float sgn = (shoot == 1) ? -1.0 : 1.0;
+                    org = vec2(0.50 + sgn * (0.08 + t * 0.28), 0.22 + t * 0.38);
+                    ang = sgn * 0.55 + side * 0.85;
+                }
+                scl = 0.20 * (1.0 - 0.22 * t);
+                asp = clamp(F.shape.x * 0.62, 0.18, 0.36);
+                lobes = 1.0;
+            } else if (twigMode == 2) {
+                // Palmate radiating fan of 9 deeply veined blades!
+                float fr = (float(i) / 8.0) - 0.5;
+                org = vec2(0.50 + fr * 0.08, 0.40 - abs(fr) * 0.06);
+                ang = fr * 2.55;
+                scl = 0.44 * (1.0 - 0.38 * abs(fr));
+                asp = clamp(F.shape.x * 0.52, 0.16, 0.32);
+                lobes = 1.0;
+            } else {
+                // Graceful weeping narrow willow / bamboo lance cascade!
+                float fr = float(i) / 12.0;
+                float side = (i % 2 == 0) ? -1.0 : 1.0;
+                org = vec2(0.50 + side * (0.04 + 0.14 * sin(fr * 3.14159)), 0.14 + 0.72 * fr);
+                ang = side * (0.48 + 0.55 * (1.0 - fr));
+                scl = 0.36 * (0.85 + 0.25 * sin(fr * 3.14159));
+                asp = clamp(F.shape.x * 0.38, 0.12, 0.24);
+                lobes = 1.0;
+            }
+            float jitterA = (hash12(vec2(float(i), 1.0), F.seed) - 0.5) * 0.22;
+            ang += jitterA;
+            scl *= (0.90 + 0.20 * hash12(vec2(float(i), 2.0), F.seed));
             vec2 d = (uv - org) / scl;
             float ca = cos(ang), sa = sin(ang);
             vec2 lp = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
-            vec4 lf = evalParamLeaf(lp, float(i) * 0.19 + 0.11, F.shape.x, F.shape.y, F.shape.z, F.shape.w);
+            vec4 lf = evalParamLeaf(lp, float(i) * 0.19 + 0.11, asp, F.shape.y, F.shape.z, lobes);
             if (lf.x > 0.02 && (lf.x >= bestA * 0.72 || i == 0)) {
                 float bl = clamp(lf.x, 0.0, 1.0);
                 float leafVar = hash12(vec2(float(i), 3.0), F.seed);
                 vec3 lc = mix(cBase, cTip, clamp(lf.w * 0.58 + bioN * 0.24 + leafVar * 0.26, 0.0, 1.0));
-                lc *= (0.80 + 0.34 * leafVar);
-                lc = mix(lc, cVein, smoothstep(0.45, 0.85, lf.y) * 0.45);
+                lc *= (0.78 + 0.38 * leafVar);
+                lc = mix(lc, cVein, smoothstep(0.45, 0.85, lf.y) * 0.48);
                 bestC = mix(bestC, lc, bl);
-                bestH = mix(bestH, lf.y * (0.82 + 0.18 * float(i) / 15.0), bl);
+                bestH = mix(bestH, lf.y * (0.82 + 0.18 * float(i) / float(nLeaves)), bl);
                 bestT = mix(bestT, lf.z, bl);
                 bestR = mix(bestR, F.surface.x + 0.16 * (1.0 - lf.y), bl);
                 bestA = max(bestA, lf.x);

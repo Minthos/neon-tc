@@ -461,6 +461,10 @@ void main() {
     vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
     float invM = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-8);
     N = normalize(T * (nTS.x * invM) + B * (nTS.y * invM) + Ngeom * nTS.z);
+    // Subtle organic spatial hue/luma variegation across canopy so no two leaf clusters ever look identical!
+    float bioVar = vnoise_sky(vWorldPos.xz * 0.55 + vWorldPos.y * 0.35);
+    albedo *= mix(vec3(0.86, 0.90, 0.84), vec3(1.14, 1.12, 0.98), bioVar);
+    rough = clamp(rough * (0.88 + 0.24 * bioVar), 0.20, 0.88);
     if (emissBoost > 0.05) emiss = ch7 * emissBoost;
     else trans = ch7;
     // Softened foliage shadow prevents harsh black self-shadowing while keeping deep canopy shade
@@ -624,6 +628,20 @@ void main() {
         vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
         float invM = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-8);
         N = normalize(T * (nTS.x * invM) + B * (nTS.y * invM) + Ngeom * nTS.z);
+        // Natural mossy/frosty/lichen weathering on upward-facing bark limbs & root buttresses!
+        if (matSlot == 4u) {
+            float upW = smoothstep(0.42, 0.88, N.y) * smoothstep(0.32, 0.78, vnoise_sky(vWorldPos.xz * 1.4 + vWorldPos.y * 0.9));
+            if (W.skyZenith.b > 0.50 && W.fogColor.b > 0.70) {
+                // Lush moss on temperate worlds vs frost rime on cold glacial worlds!
+                vec3 weatherCol = (W.fogColor.r > 0.56) ? vec3(0.84, 0.90, 0.96) : vec3(0.14, 0.25, 0.08);
+                albedo = mix(albedo, weatherCol, upW * 0.42);
+                rough  = mix(rough, (W.fogColor.r > 0.56) ? 0.48 : 0.86, upW * 0.42);
+            } else if (W.skyZenith.w > 0.65 && W.sunColor.w > 0.5) {
+                // Subtle bioluminescent cyan-violet lichen clinging to twilight xeno bark!
+                albedo = mix(albedo, vec3(0.14, 0.58, 0.66), upW * 0.45);
+                emiss = max(emiss, upW * 0.28);
+            }
+        }
         if (emissBoost > 0.05) emiss = ch7 * emissBoost;
         shadow = sampleShadowPCF(vWorldPos, Ngeom, L);
     }

@@ -161,8 +161,8 @@ def make_flora_showcase():
         for r in csv.DictReader(f):
             specs.append(r)
 
-    cols, nrows = 4, 2
-    pw, ph = 520, 310
+    cols, nrows = 4, 3
+    pw, ph = 520, 305
     pad = 22
     gap = 16
     cap_h = 62
@@ -174,12 +174,16 @@ def make_flora_showcase():
     canvas = Image.new("RGB", (W, H), BG)
     draw = ImageDraw.Draw(canvas)
 
-    draw.text((pad, 14), "Continuous Morphogenetic Botany — 8 Evolved 3D Species (No Fixed Archetypes)", fill=FG, font=get_font(26, True))
-    draw.text((pad, 48), "Recursive L-system branching (Depth 1-3), 3D root buttresses, V-folded keeled fronds, woody shrubs, morpho-xerophytes & individual 3D petals", fill=MUTED, font=get_font(15, False))
+    draw.text((pad, 14), "Compositional Morphogenetic Botany — 12 Evolved 3D Species (Procedurally Generated Archetypes)", fill=FG, font=get_font(26, True))
+    draw.text((pad, 48), "Braided stems, banyan prop-roots, wind-flagging, weeping curtains, pagoda shelves, 3D pinnate fronds, coral-antlers, lanterns, lotus succulents & 3D corollas", fill=MUTED, font=get_font(14, False))
 
-    accents = [GREEN, CYAN, ORANGE, PURPLE, GREEN, YELLOW, CYAN, (248, 81, 73)]
+    accents = [
+        (248, 128, 172), GREEN, CYAN, (126, 231, 135),
+        YELLOW, ORANGE, PURPLE, (188, 140, 255),
+        GREEN, ORANGE, CYAN, (248, 81, 73),
+    ]
 
-    for i, sp in enumerate(specs[:8]):
+    for i, sp in enumerate(specs[:12]):
         r_i = i // cols
         c_i = i % cols
         x0 = pad + c_i * (pw + gap)

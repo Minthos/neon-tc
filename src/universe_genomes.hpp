@@ -147,19 +147,32 @@ enum TreeOrganKind : uint32_t {
     ORGAN_NEEDLE_BOUGH  = 1, // Shingled drooping/upturned conifer & larch feather-boughs
     ORGAN_ARCHING_FROND = 2, // Multi-segment V-keeled pinnate/feather fronds (palms, cycads, dragon-trees)
     ORGAN_PLEATED_CAP   = 3, // Sculpted ruffled/tiered domed or cupped bio-canopies + tendrils
+    ORGAN_PINNATE_3D    = 4, // True 3D sculpted compound rachis + individual 3D angled V-folded leaflets!
+    ORGAN_CORAL_ANTLER  = 5, // Dichotomous ribbed 3D antler/coral branches + terminal glowing buds/cups!
+};
+
+enum BranchStrategy : uint32_t {
+    BRANCH_MONOPODIAL      = 0, // Continuous central leader + spiral/whorled lateral boughs
+    BRANCH_SYMPODIAL_FORK  = 1, // Dichotomous/trichotomous Y-candelabra bifurcation (oaks, dragon-trees, coral!)
+    BRANCH_TIERED_PAGODA   = 2, // Spaced horizontal radiating shelf-plateaus with bare trunk intervals
+    BRANCH_WEEPING_CURTAIN = 3, // High arched crown limbs draping cascading leafy/beaded veil curtains!
 };
 
 struct TreeGenome {
     uint64_t seed = 0;
     TreeOrganKind organKind = ORGAN_TWIG_SPRAY;
+    BranchStrategy branchStrategy = BRANCH_MONOPODIAL;
     std::string label;
 
-    // Trunk, multi-stem & root buttress morphogenesis
-    int   stemCount = 1;            // 1 = single bole, 2..4 = multi-stem coppice/mallee/banyan
+    // Trunk, multi-stem, braiding, prop-roots & root buttress morphogenesis
+    int   stemCount = 1;            // 1 = single bole, 2..4 = multi-stem coppice/mallee/braided
     float stemSpread = 0.16f;       // Outward divergence angle of multi-stems (rad)
+    float braidTwist = 0.0f;        // > 0: multi-stems helically braid around each other before splaying!
     int   rootButtresses = 4;       // 3..7 sculpted 3D root buttresses gripping terrain
     float rootFlare = 1.55f;        // Base flare multiplier
     float rootSpread = 1.25f;       // Root reach (m)
+    float surfaceRootCrawl = 0.0f;  // > 0: long sinuous terrain-hugging surface roots crawling outward!
+    float propRootDensity = 0.0f;   // > 0: banyan/mangrove aerial stilt roots dropping from branches to ground!
     float height = 10.5f;           // Total height (m)
     float trunkRadius = 0.42f;      // Base trunk radius (m)
     float trunkTaper = 0.22f;       // Top/base radius ratio
@@ -170,6 +183,10 @@ struct TreeGenome {
     float trunkTwist = 0.6f;        // Helical bark/limb twist
     int   fluteRibs = 0;            // 0 = cylindrical, 6..12 = fluted strangler/ribbed bole
     float fluteAmp = 0.0f;
+
+    // Environmental wind-flagging (krummholz / coastal / alpine wind-sculpted lean!)
+    float windFlagAngle = 0.0f;     // Prevailing wind azimuth (rad)
+    float windFlagStrength = 0.0f;  // 0 = calm, 0.3..0.85 = dramatic wind-sculpted flagging!
 
     // Recursive L-system / Weber-Penn branching grammar (Levels 0 -> 1 -> 2 -> 3)
     int   maxDepth = 3;             // 1 = crown rosette/stalk, 2 = candelabra, 3 = full twigs
@@ -189,7 +206,7 @@ struct TreeGenome {
     float radiusDecay     = 0.58f;  // Pipe-model radius ratio
     float gnarlLevel[3]   = {0.18f, 0.26f, 0.32f};
 
-    // Terminal organ & epiphyte morphology
+    // Terminal organ, weeping veil curtains & combinable secondary botanical organs!
     float organScale = 1.45f;       // Size of leaf sprigs / needle fans / fronds / caps (m)
     float organAspect = 0.72f;      // Width/length aspect
     float organFold = 0.24f;        // V-fold 3D crease depth
@@ -200,9 +217,20 @@ struct TreeGenome {
     float capRuffleFreq = 7.0f;     // Pleats/lobes around cap margin
     float capRuffleAmp = 0.12f;
     float epiphyteDensity = 0.0f;   // Hanging moss / vine / bioluminescent tendril curtains
+    float curtainDensity = 0.0f;    // Dense cascading weeping foliage/vine curtains!
+    float curtainLength = 2.4f;     // Length of weeping curtains (m)
+
+    // Combinable Secondary Organs (ANY species can simultaneously blossom, fruit, or host brackets!)
+    float canopyBlossomDensity = 0.0f; // 3D miniature multi-petal blossoms blooming in canopy!
+    float podDensity = 0.0f;           // 3D hanging seed pods / fruit / glowing lanterns / cones!
+    int   podStyle = 0;                // 0 = hanging fluted tear-drop fruit/pod, 1 = glowing ribbed lantern, 2 = conifer cone
+    float trunkBracketDensity = 0.0f;  // 3D tiered shelf/bracket fungi clinging to trunk & lower limbs!
 
     int   barkMatSlot = 4;
     int   leafMatSlot = 6;
+    int   blossomMatSlot = 8;
+    int   podMatSlot = 8;
+    int   bracketMatSlot = 5;
     float biolumStrength = 0.0f;
 };
 
@@ -213,9 +241,16 @@ enum InflorescenceStyle : uint32_t {
     INFL_PENDULOUS  = 3, // Arching garland with nodding bell/lantern blossoms
 };
 
+enum CorollaShape : uint32_t {
+    COROLLA_PETAL_WHORL = 0, // Individual 3D cupped/reflexed/ruffled petals + calyx + stamen dome
+    COROLLA_TRUMPET_BELL = 1,// Sculpted 3D flared tubular trumpet/bell with pleated rim + anthers!
+    COROLLA_GLOBE_SPIKE = 2, // 3D spherical allium/protea starburst head of radiating florets + bracts!
+};
+
 struct FlowerGenome {
     uint64_t seed = 0;
     InflorescenceStyle style = INFL_SOLITARY;
+    CorollaShape corolla = COROLLA_PETAL_WHORL;
     std::string label;
     float stemHeight = 0.55f;       // Natural wildflower stem height (m)
     float stemArch = 0.24f;         // Graceful stem curve
@@ -234,11 +269,13 @@ struct FlowerGenome {
 };
 
 enum FloraHabit : uint32_t {
-    HABIT_WOOD_SHRUB     = 0, // 2-level forked woody underbrush shrub / juniper / sage / coral-bush
-    HABIT_KEELED_ROSETTE = 1, // 3D V-folded multi-segment arching fern / sedge / agave / bromeliad
-    HABIT_XEROPHYTE      = 2, // Continuous ribbed/twisted/branched desert succulent / barrel / candelabra
-    HABIT_CORAL_FUNGAL   = 3, // Ruffled/pleated multi-tiered fungi, shelf brackets, goblet/coral flora
-    HABIT_CRYSTAL_GEODE  = 4, // Fractured host ore boulder + asymmetric faceted mineral crystal cluster
+    HABIT_WOOD_SHRUB      = 0, // 2-level forked woody underbrush shrub + optional blossoms/berries!
+    HABIT_KEELED_ROSETTE  = 1, // 3D V-folded multi-segment arching fern / sedge / agave / bromeliad
+    HABIT_XEROPHYTE       = 2, // Continuous ribbed/twisted/branched desert succulent OR prickly cladode pads!
+    HABIT_CORAL_FUNGAL    = 3, // Ruffled/pleated multi-tiered fungi, shelf brackets, goblet/coral flora
+    HABIT_CRYSTAL_GEODE   = 4, // Fractured host ore boulder + asymmetric faceted mineral crystal cluster
+    HABIT_LOTUS_SUCCULENT = 5, // True 3D sculpted thick fleshy golden-angle lotus succulent + optional bloom spire!
+    HABIT_COMPOUND_FERN   = 6, // True 3D compound pinnate fern with arched rachises, 3D leaflets & fiddleheads!
 };
 
 struct PlantGenome {
@@ -259,8 +296,11 @@ struct PlantGenome {
     float segmentPinch = 0.0f;      // > 0 creates segmented prickly-pear/cholla/bamboo-like nodes!
     float capCup = 0.45f;           // Positive = domed cap, negative = trumpet/goblet pitcher!
     float ruffleFreq = 6.0f;
+    float cladodeMode = 0.0f;       // > 0.5: flat articulated prickly-pear succulent cladode paddles!
+    float accentDensity = 0.0f;     // > 0: 3D shrub blossoms, berries, rosette flower spire, or glowing spores!
     int   barkMatSlot = 4;          // Woody stem slot for shrubs
     int   matSlot = 7;              // Primary foliage/body slot
+    int   accentMatSlot = 8;        // Secondary blossom / berry / glowing spore slot
     float biolumStrength = 0.0f;
 };
 
@@ -675,7 +715,7 @@ inline FoliageGenomeGPU generate_foliage_genome(uint64_t seed, int forceFamily =
         g.shape[2] = rng.range(18.0f, 44.0f);
         g.shape[3] = (fam == FFAM_BROADLEAF_SPRAY && rng.chance(0.35f)) ? float(rng.range_int(3, 5)) : 1.0f; // lobed maple/oak!
         g.layout[0] = (fam == FFAM_CONIFER_NEEDLES) ? float(rng.range_int(14, 22))
-                    : (fam == FFAM_PALM_FERN_FROND ? float(rng.range_int(10, 16)) : float(rng.range_int(5, 7)));
+                    : (fam == FFAM_PALM_FERN_FROND ? float(rng.range_int(10, 16)) : float(rng.range_int(0, 3)));
         g.layout[1] = rng.range(0.65f, 1.25f);
         g.layout[2] = rng.range(-0.18f, 0.25f);
         g.layout[3] = rng.range(0.18f, 0.34f);
@@ -747,141 +787,193 @@ inline FoliageGenomeGPU generate_foliage_genome(uint64_t seed, int forceFamily =
 }
 
 // -----------------------------------------------------------------------------
-// Continuous Morphogenetic Evolution Generators (NO Hard-Coded Archetypes!)
-// Every 64-bit seed + EcoNiche invents a distinct botanical species grammar!
+// Continuous Compositional Morphogenetic Evolution Generators (NO Archetypes!)
+// Every 64-bit seed + EcoNiche composes branching architecture, trunk/root DNA,
+// primary 3D organs, AND secondary blossoms/pods/lanterns/brackets on the fly!
 // -----------------------------------------------------------------------------
 inline TreeGenome evolve_tree_species(uint64_t seed, EcoNiche niche,
                                       int forceOrgan = -1,
                                       int barkSlot = 4, int leafSlot = 6,
-                                      float biolum = 0.0f) {
+                                      float biolum = 0.0f,
+                                      int forceStrategy = -1,
+                                      int blossomSlot = 8) {
     SeedRng rng(seed);
     TreeGenome t{};
     t.seed = seed;
     t.barkMatSlot = barkSlot;
     t.leafMatSlot = leafSlot;
+    t.blossomMatSlot = blossomSlot;
+    t.podMatSlot = blossomSlot;
+    t.bracketMatSlot = 5;
     t.biolumStrength = biolum;
 
-    // Procedurally choose terminal organ type (or respect planetary texture-slot compatibility)
-    if (forceOrgan >= 0 && forceOrgan <= 3) {
+    // 1. Evolve primary terminal organ kind (including true-3D pinnate & coral-antler organs!)
+    if (forceOrgan >= 0 && forceOrgan <= 5) {
         t.organKind = TreeOrganKind(forceOrgan);
     } else {
         float r = rng.next_f();
-        if (niche.exotic > 0.55f && r < 0.42f)           t.organKind = ORGAN_PLEATED_CAP;
-        else if (niche.temperature < 0.35f && r < 0.72f) t.organKind = ORGAN_NEEDLE_BOUGH;
-        else if (niche.temperature > 0.65f && r < 0.32f) t.organKind = ORGAN_ARCHING_FROND;
+        if (niche.exotic > 0.55f && r < 0.34f)           t.organKind = ORGAN_PLEATED_CAP;
+        else if (niche.exotic > 0.55f && r < 0.58f)      t.organKind = ORGAN_CORAL_ANTLER;
+        else if (niche.temperature < 0.35f && r < 0.68f) t.organKind = ORGAN_NEEDLE_BOUGH;
+        else if (niche.temperature > 0.65f && r < 0.38f) t.organKind = rng.chance(0.55f) ? ORGAN_PINNATE_3D : ORGAN_ARCHING_FROND;
         else                                             t.organKind = ORGAN_TWIG_SPRAY;
+    }
+
+    // 2. Evolve macro branching architecture independently of organ kind!
+    if (forceStrategy >= 0 && forceStrategy <= 3) {
+        t.branchStrategy = BranchStrategy(forceStrategy);
+    } else {
+        float sr = rng.next_f();
+        if (t.organKind == ORGAN_CORAL_ANTLER) {
+            t.branchStrategy = BRANCH_SYMPODIAL_FORK;
+        } else if (t.organKind == ORGAN_NEEDLE_BOUGH) {
+            t.branchStrategy = (sr < 0.62f) ? BRANCH_MONOPODIAL
+                             : ((sr < 0.88f) ? BRANCH_TIERED_PAGODA : BRANCH_WEEPING_CURTAIN);
+        } else if (t.organKind == ORGAN_ARCHING_FROND || t.organKind == ORGAN_PINNATE_3D) {
+            t.branchStrategy = (sr < 0.55f) ? BRANCH_SYMPODIAL_FORK : BRANCH_MONOPODIAL;
+        } else {
+            if (sr < 0.34f)      t.branchStrategy = BRANCH_MONOPODIAL;
+            else if (sr < 0.64f) t.branchStrategy = BRANCH_SYMPODIAL_FORK;
+            else if (sr < 0.84f) t.branchStrategy = BRANCH_TIERED_PAGODA;
+            else                 t.branchStrategy = BRANCH_WEEPING_CURTAIN;
+        }
     }
 
     // Continuous morphological latent axes (inventing the "archetype" on the fly!)
     float spireAxis   = rng.next_f(); // 0 = broad spreading/umbrella, 1 = tall narrow spire
-    float gnarlAxis   = std::clamp(rng.next_f() * 0.75f + niche.wind * 0.45f, 0.0f, 1.0f);
-    float weepAxis    = rng.next_f(); // 0 = stiff upright candelabra, 1 = weeping/drooping cascade
+    float gnarlAxis   = std::clamp(rng.next_f() * 0.72f + niche.wind * 0.45f, 0.0f, 1.0f);
+    float weepAxis    = (t.branchStrategy == BRANCH_WEEPING_CURTAIN) ? rng.range(0.75f, 1.0f) : rng.next_f();
     float succAxis    = std::clamp(rng.next_f() * (1.15f - niche.moisture), 0.0f, 1.0f);
-    float multiAxis   = rng.next_f(); // multi-stem coppice / banyan tendency
+    float multiAxis   = rng.next_f(); // multi-stem coppice / braided / banyan tendency
 
-    // Bias slightly for physical plausibility with the chosen organ, while keeping huge continuous freedom!
     if (t.organKind == ORGAN_NEEDLE_BOUGH) {
         spireAxis = std::clamp(spireAxis * 0.65f + 0.35f, 0.15f, 1.0f);
-    } else if (t.organKind == ORGAN_ARCHING_FROND) {
-        // Ranges continuously from single curved palm -> twin-stem palm -> multi-branched dragon-tree!
-        spireAxis = std::clamp(spireAxis * 0.60f + 0.25f, 0.10f, 0.95f);
+    } else if (t.organKind == ORGAN_ARCHING_FROND || t.organKind == ORGAN_PINNATE_3D) {
+        spireAxis = std::clamp(spireAxis * 0.55f + 0.20f, 0.10f, 0.92f);
     }
 
-    // 1. Trunk, multi-stem & sculpted root buttress DNA
-    t.stemCount = (multiAxis > 0.78f) ? rng.range_int(2, 4) : (multiAxis > 0.62f ? 2 : 1);
-    if (t.organKind == ORGAN_NEEDLE_BOUGH && spireAxis > 0.65f) t.stemCount = (multiAxis > 0.88f) ? 2 : 1;
+    // 3. Trunk, braided multi-stems, creeping surface roots & banyan prop-root DNA
+    t.stemCount = (multiAxis > 0.72f) ? rng.range_int(2, 4) : (multiAxis > 0.54f ? 2 : 1);
+    if (t.organKind == ORGAN_NEEDLE_BOUGH && spireAxis > 0.68f) t.stemCount = (multiAxis > 0.88f) ? 2 : 1;
     t.stemSpread = rng.range(0.10f, 0.34f);
+    t.braidTwist = (t.stemCount >= 2 && rng.chance(0.55f)) ? rng.range(1.6f, 4.2f) : 0.0f;
     t.rootButtresses = rng.range_int(3, 7);
-    t.rootFlare = rng.range(1.25f, 2.05f);
-    t.rootSpread = rng.range(0.75f, 1.85f);
+    t.rootFlare = rng.range(1.28f, 2.10f);
+    t.rootSpread = rng.range(0.85f, 2.15f);
+    t.surfaceRootCrawl = (niche.moisture > 0.45f || rng.chance(0.45f)) ? rng.range(0.35f, 0.95f) : 0.0f;
+    t.propRootDensity = ((niche.moisture > 0.62f || niche.exotic > 0.50f) &&
+                         t.organKind != ORGAN_NEEDLE_BOUGH && rng.chance(0.38f))
+                      ? rng.range(0.42f, 0.90f) : 0.0f;
 
-    float sizeScale = rng.range(0.74f, 1.28f) * (0.78f + 0.35f * niche.moisture);
-    t.height = std::clamp((6.5f + 8.5f * spireAxis) * sizeScale, 5.2f, 16.5f);
-    t.trunkRadius = std::clamp(t.height * rng.range(0.026f, 0.056f) * (1.0f + 0.75f * succAxis), 0.18f, 1.05f);
-    if (t.stemCount > 1) t.trunkRadius *= 0.72f;
-    t.trunkTaper = std::clamp(0.45f - 0.34f * spireAxis + rng.range(-0.08f, 0.12f), 0.08f, 0.65f);
+    // Wind-flagging (krummholz alpine / volcanic / coastal silhouettes!)
+    t.windFlagAngle = rng.range(0.0f, 6.283f);
+    t.windFlagStrength = (niche.wind > 0.45f)
+                       ? std::clamp((niche.wind - 0.35f) * rng.range(0.65f, 1.25f), 0.0f, 0.80f) : 0.0f;
+
+    float sizeScale = rng.range(0.76f, 1.26f) * (0.78f + 0.35f * niche.moisture);
+    t.height = std::clamp((6.5f + 8.0f * spireAxis) * sizeScale, 5.2f, 15.8f);
+    t.trunkRadius = std::clamp(t.height * rng.range(0.032f, 0.058f) * (1.0f + 0.72f * succAxis), 0.22f, 1.05f);
+    if (t.stemCount > 1) t.trunkRadius *= (t.braidTwist > 0.1f ? 0.68f : 0.78f);
+    t.trunkTaper = (t.branchStrategy == BRANCH_SYMPODIAL_FORK)
+                 ? rng.range(0.56f, 0.78f)
+                 : std::clamp(0.46f - 0.34f * spireAxis + rng.range(-0.08f, 0.12f), 0.12f, 0.65f);
     t.bulgePos = rng.range(0.22f, 0.62f);
     t.bulgeAmp = (succAxis > 0.52f) ? rng.range(0.22f, 0.58f) : rng.range(0.0f, 0.12f);
-    t.trunkCurve = rng.range(0.03f, 0.28f) + niche.wind * rng.range(0.06f, 0.24f);
-    t.trunkGnarl = 0.04f + gnarlAxis * 0.34f;
-    t.trunkTwist = rng.range(0.2f, 2.8f) * (0.4f + gnarlAxis);
-    t.fluteRibs  = (succAxis > 0.60f || niche.exotic > 0.5f || rng.chance(0.22f)) ? rng.range_int(6, 10) : 0;
-    t.fluteAmp   = (t.fluteRibs > 0) ? rng.range(0.06f, 0.14f) : 0.0f;
+    t.trunkCurve = rng.range(0.04f, 0.28f) + niche.wind * rng.range(0.08f, 0.26f);
+    t.trunkGnarl = 0.05f + gnarlAxis * 0.34f;
+    t.trunkTwist = rng.range(0.3f, 3.0f) * (0.4f + gnarlAxis);
+    t.fluteRibs  = (succAxis > 0.58f || niche.exotic > 0.45f || t.organKind == ORGAN_CORAL_ANTLER || rng.chance(0.25f))
+                 ? rng.range_int(6, 10) : 0;
+    t.fluteAmp   = (t.fluteRibs > 0) ? rng.range(0.06f, 0.15f) : 0.0f;
 
-    // 2. Recursive Branching Grammar (Levels 0 -> 1 -> 2 -> 3)
-    if (t.organKind == ORGAN_ARCHING_FROND) {
-        // Continuously evolves single palms (depth 1) OR branching dragon-trees / pandanus (depth 2)!
-        t.maxDepth = rng.chance(0.55f) ? 2 : 1;
-        t.apicalDominance = (t.maxDepth == 1) ? 0.95f : rng.range(0.20f, 0.55f);
-        t.crownStartFrac = (t.maxDepth == 1) ? 0.88f : rng.range(0.46f, 0.72f);
+    // 4. Recursive Branching Grammar (Levels 0 -> 1 -> 2 -> 3)
+    if (t.organKind == ORGAN_ARCHING_FROND || t.organKind == ORGAN_PINNATE_3D) {
+        t.maxDepth = (t.branchStrategy == BRANCH_SYMPODIAL_FORK) ? 2 : (rng.chance(0.55f) ? 2 : 1);
+        t.apicalDominance = (t.maxDepth == 1) ? 0.95f : rng.range(0.18f, 0.48f);
+        t.crownStartFrac = (t.maxDepth == 1) ? 0.88f : rng.range(0.44f, 0.68f);
         t.crownPeakT = rng.range(0.75f, 0.98f);
-        t.crownRadius = rng.range(2.6f, 4.6f) * sizeScale;
-        t.branchWhorls = (t.maxDepth == 1) ? 1 : rng.range_int(2, 4);
-        t.branchesPerNode = (t.maxDepth == 1) ? 1 : rng.range_int(3, 5);
-        t.forkProb = (t.maxDepth == 2) ? rng.range(0.45f, 0.85f) : 0.0f;
+        t.crownRadius = rng.range(2.8f, 4.8f) * sizeScale;
+        t.branchWhorls = (t.maxDepth == 1) ? 1 : rng.range_int(2, 3);
+        t.branchesPerNode = (t.maxDepth == 1) ? 1 : rng.range_int(3, 4);
+        t.forkProb = (t.maxDepth == 2) ? rng.range(0.55f, 0.90f) : 0.0f;
     } else if (t.organKind == ORGAN_PLEATED_CAP) {
-        t.maxDepth = rng.chance(0.65f) ? 2 : 1;
-        t.apicalDominance = rng.range(0.30f, 0.85f);
-        t.crownStartFrac = rng.range(0.36f, 0.74f);
+        t.maxDepth = (t.branchStrategy == BRANCH_SYMPODIAL_FORK) ? 2 : (rng.chance(0.68f) ? 2 : 1);
+        t.apicalDominance = rng.range(0.25f, 0.82f);
+        t.crownStartFrac = rng.range(0.36f, 0.72f);
         t.crownPeakT = rng.range(0.65f, 1.0f);
-        t.crownRadius = rng.range(2.8f, 5.0f) * sizeScale;
+        t.crownRadius = rng.range(2.8f, 5.2f) * sizeScale;
         t.branchWhorls = rng.range_int(2, 5);
         t.branchesPerNode = rng.range_int(2, 4);
-        t.forkProb = rng.range(0.25f, 0.65f);
+        t.forkProb = rng.range(0.35f, 0.75f);
+    } else if (t.organKind == ORGAN_CORAL_ANTLER) {
+        t.maxDepth = 3;
+        t.apicalDominance = rng.range(0.12f, 0.35f);
+        t.crownStartFrac = rng.range(0.32f, 0.56f);
+        t.crownPeakT = rng.range(0.72f, 0.96f);
+        t.crownRadius = rng.range(2.6f, 4.8f) * sizeScale;
+        t.branchWhorls = rng.range_int(2, 4);
+        t.branchesPerNode = rng.range_int(2, 3);
+        t.forkProb = rng.range(0.75f, 0.98f);
     } else if (t.organKind == ORGAN_NEEDLE_BOUGH) {
-        t.maxDepth = 2; // Trunk -> curved woody boughs -> lush layered needle plumes!
+        t.maxDepth = 2;
         t.apicalDominance = std::clamp(0.58f + 0.40f * spireAxis, 0.52f, 0.98f);
         t.crownStartFrac = rng.range(0.14f, 0.32f);
-        t.crownPeakT = rng.range(0.08f, 0.35f); // classic low-wide conifer to mid-wide cedar/larch!
+        t.crownPeakT = rng.range(0.08f, 0.35f);
         t.crownRadius = rng.range(2.4f, 4.4f) * (1.15f - 0.32f * spireAxis) * sizeScale;
-        t.branchWhorls = rng.range_int(6, 9);
-        t.branchesPerNode = rng.range_int(3, 5);
+        t.branchWhorls = (t.branchStrategy == BRANCH_TIERED_PAGODA) ? rng.range_int(4, 6) : rng.range_int(6, 9);
+        t.branchesPerNode = (t.branchStrategy == BRANCH_TIERED_PAGODA) ? rng.range_int(4, 6) : rng.range_int(3, 5);
         t.forkProb = (1.0f - spireAxis) * 0.35f;
     } else {
-        // ORGAN_TWIG_SPRAY: Full 3-level recursive tree (oak, birch, willow, pagoda-cedar, umbrella-acacia, etc.!)
         t.maxDepth = 3;
-        t.apicalDominance = rng.range(0.12f, 0.82f);
-        t.crownStartFrac = rng.range(0.26f, 0.60f);
-        t.crownPeakT = rng.range(0.28f, 0.92f); // 0.3 = pyramidal, 0.55 = dome, 0.9 = flat-top umbrella!
-        t.crownRadius = rng.range(3.0f, 6.2f) * (1.15f - 0.32f * spireAxis) * sizeScale;
-        t.branchWhorls = rng.range_int(4, 7);
-        t.branchesPerNode = rng.range_int(2, 4);
-        t.forkProb = rng.range(0.25f, 0.78f);
+        t.apicalDominance = (t.branchStrategy == BRANCH_SYMPODIAL_FORK) ? rng.range(0.08f, 0.30f) : rng.range(0.25f, 0.85f);
+        t.crownStartFrac = (t.branchStrategy == BRANCH_WEEPING_CURTAIN) ? rng.range(0.46f, 0.66f) : rng.range(0.26f, 0.56f);
+        t.crownPeakT = (t.branchStrategy == BRANCH_TIERED_PAGODA) ? rng.range(0.45f, 0.78f) : rng.range(0.28f, 0.92f);
+        t.crownRadius = rng.range(3.2f, 6.2f) * (1.15f - 0.30f * spireAxis) * sizeScale;
+        t.branchWhorls = (t.branchStrategy == BRANCH_TIERED_PAGODA) ? rng.range_int(3, 5) : rng.range_int(4, 7);
+        t.branchesPerNode = (t.branchStrategy == BRANCH_TIERED_PAGODA) ? rng.range_int(4, 5) : rng.range_int(2, 4);
+        t.forkProb = (t.branchStrategy == BRANCH_SYMPODIAL_FORK) ? rng.range(0.65f, 0.95f) : rng.range(0.25f, 0.68f);
     }
 
     t.crownSharpness = rng.range(0.65f, 1.75f);
-    t.useSpiralPhyllo = rng.chance(0.68f);
+    t.useSpiralPhyllo = (t.branchStrategy != BRANCH_TIERED_PAGODA) && rng.chance(0.68f);
 
-    // Continuous divergence & gravitropism across recursion depths!
-    float baseSplit = rng.range(0.42f, 1.28f);
+    float baseSplit = rng.range(0.42f, 1.24f);
     if (t.organKind == ORGAN_NEEDLE_BOUGH) baseSplit = rng.range(0.95f, 1.48f);
+    if (t.branchStrategy == BRANCH_TIERED_PAGODA) baseSplit = rng.range(1.22f, 1.48f); // flat horizontal shelves!
+    if (t.branchStrategy == BRANCH_SYMPODIAL_FORK) baseSplit = rng.range(0.68f, 1.08f); // wide bold Y-candelabra dome!
     t.splitAngle[0] = baseSplit;
-    t.splitAngle[1] = rng.range(0.45f, 0.98f);
-    t.splitAngle[2] = rng.range(0.42f, 0.88f);
+    t.splitAngle[1] = rng.range(0.52f, 0.96f);
+    t.splitAngle[2] = rng.range(0.46f, 0.88f);
 
     float grav0 = (0.35f - 0.85f * weepAxis) + rng.range(-0.12f, 0.12f);
-    if (t.organKind == ORGAN_NEEDLE_BOUGH) grav0 = rng.range(-0.42f, 0.08f);
+    if (t.organKind == ORGAN_NEEDLE_BOUGH) grav0 = rng.range(-0.40f, 0.08f);
+    if (t.branchStrategy == BRANCH_TIERED_PAGODA) grav0 = rng.range(-0.08f, 0.12f);
+    if (t.branchStrategy == BRANCH_SYMPODIAL_FORK) grav0 = rng.range(0.02f, 0.24f); // arches outward into wide sculptural crown!
+    if (t.branchStrategy == BRANCH_WEEPING_CURTAIN) grav0 = rng.range(0.18f, 0.45f);
     t.gravitropism[0] = grav0;
-    t.gravitropism[1] = grav0 * 0.75f + rng.range(-0.28f, 0.25f);
-    t.gravitropism[2] = (weepAxis > 0.68f) ? rng.range(-0.65f, -0.25f) : rng.range(-0.22f, 0.32f);
-    t.tipUpturn = (t.organKind == ORGAN_NEEDLE_BOUGH || rng.chance(0.55f)) ? rng.range(0.18f, 0.58f) : 0.0f;
+    t.gravitropism[1] = (t.branchStrategy == BRANCH_WEEPING_CURTAIN) ? rng.range(-0.62f, -0.25f)
+                                                                      : (grav0 * 0.75f + rng.range(-0.25f, 0.25f));
+    t.gravitropism[2] = (weepAxis > 0.68f || t.branchStrategy == BRANCH_WEEPING_CURTAIN)
+                      ? rng.range(-0.82f, -0.38f) : rng.range(-0.20f, 0.34f);
+    t.tipUpturn = (t.organKind == ORGAN_NEEDLE_BOUGH || t.branchStrategy == BRANCH_TIERED_PAGODA || rng.chance(0.50f))
+                ? rng.range(0.18f, 0.56f) : 0.0f;
 
     t.lengthDecay[0] = rng.range(0.56f, 0.74f);
     t.lengthDecay[1] = rng.range(0.48f, 0.68f);
     t.lengthDecay[2] = rng.range(0.44f, 0.62f);
-    t.radiusDecay    = rng.range(0.52f, 0.68f);
+    t.radiusDecay    = (t.branchStrategy == BRANCH_SYMPODIAL_FORK) ? rng.range(0.64f, 0.74f) : rng.range(0.52f, 0.66f);
     t.gnarlLevel[0]  = 0.08f + gnarlAxis * 0.34f;
     t.gnarlLevel[1]  = 0.14f + gnarlAxis * 0.38f;
     t.gnarlLevel[2]  = 0.18f + gnarlAxis * 0.42f;
 
-    // 3. Terminal Organ Morphology
+    // 5. Terminal Organ Morphology
     if (t.organKind == ORGAN_TWIG_SPRAY) {
-        t.organScale = rng.range(0.95f, 1.65f) * (0.85f + 0.25f * sizeScale);
-        t.organAspect = rng.range(0.65f, 1.05f);
+        t.organScale = rng.range(1.00f, 1.68f) * (0.85f + 0.25f * sizeScale);
+        t.organAspect = rng.range(0.68f, 1.05f);
         t.organFold = rng.range(0.18f, 0.36f);
-        t.organDroop = rng.range(0.10f, 0.42f) + (weepAxis > 0.68f ? 0.35f : 0.0f);
-        t.organPerTwig = rng.range_int(4, 6);
-        t.organAlongLimb = rng.range(0.25f, 0.75f);
+        t.organDroop = rng.range(0.12f, 0.42f) + (weepAxis > 0.68f ? 0.35f : 0.0f);
+        t.organPerTwig = rng.range_int(3, 5);
+        t.organAlongLimb = rng.range(0.28f, 0.75f);
     } else if (t.organKind == ORGAN_NEEDLE_BOUGH) {
         t.organScale = rng.range(1.25f, 1.80f) * sizeScale;
         t.organAspect = rng.range(0.75f, 1.05f);
@@ -889,33 +981,72 @@ inline TreeGenome evolve_tree_species(uint64_t seed, EcoNiche niche,
         t.organDroop = rng.range(0.18f, 0.42f);
         t.organPerTwig = rng.range_int(3, 5);
         t.organAlongLimb = rng.range(0.55f, 0.90f);
-    } else if (t.organKind == ORGAN_ARCHING_FROND) {
-        t.organScale = rng.range(2.4f, 3.8f) * (t.maxDepth == 2 ? 0.65f : 1.0f);
+    } else if (t.organKind == ORGAN_ARCHING_FROND || t.organKind == ORGAN_PINNATE_3D) {
+        t.organScale = rng.range(2.3f, 3.6f) * (t.maxDepth == 2 ? 0.65f : 1.0f);
         t.organAspect = rng.range(0.32f, 0.48f);
         t.organFold = rng.range(0.24f, 0.40f);
         t.organDroop = rng.range(0.52f, 0.85f);
-        t.organPerTwig = rng.range_int(9, 14);
+        t.organPerTwig = (t.organKind == ORGAN_PINNATE_3D) ? rng.range_int(7, 10) : rng.range_int(9, 13);
+        t.organAlongLimb = 0.0f;
+    } else if (t.organKind == ORGAN_CORAL_ANTLER) {
+        t.organScale = rng.range(0.85f, 1.45f) * sizeScale;
+        t.organAspect = rng.range(0.45f, 0.85f);
+        t.organFold = 0.25f;
+        t.organDroop = 0.0f;
+        t.organPerTwig = rng.range_int(3, 5);
         t.organAlongLimb = 0.0f;
     } else {
         t.organScale = rng.range(1.6f, 3.2f) * sizeScale;
         t.organAspect = rng.range(0.75f, 1.15f);
-        t.capDome = rng.chance(0.28f) ? rng.range(-0.42f, -0.18f) : rng.range(0.24f, 0.58f); // goblet OR dome!
+        t.capDome = rng.chance(0.34f) ? rng.range(-0.44f, -0.18f) : rng.range(0.24f, 0.58f);
         t.capRuffleFreq = float(rng.range_int(5, 13));
-        t.capRuffleAmp = rng.range(0.06f, 0.22f);
+        t.capRuffleAmp = rng.range(0.07f, 0.24f);
         t.organPerTwig = rng.range_int(1, 2);
         t.organAlongLimb = 0.0f;
     }
-    t.epiphyteDensity = (niche.moisture > 0.60f || niche.exotic > 0.50f)
-                      ? (rng.chance(0.55f) ? rng.range(0.35f, 0.85f) : 0.0f) : 0.0f;
 
-    // Procedurally synthesize a descriptive botanical species name from its evolved traits!
-    const char* pfx = (t.stemCount > 1) ? "Multi-Stem " : ((gnarlAxis > 0.68f) ? "Gnarled " :
-                      ((weepAxis > 0.70f) ? "Weeping " : ((t.bulgeAmp > 0.25f) ? "Bottle " :
-                      ((spireAxis > 0.72f) ? "Spire " : "Spreading "))));
+    // 6. Combinable Secondary Organs & Weeping Veil Curtains!
+    t.epiphyteDensity = (niche.moisture > 0.55f || niche.exotic > 0.45f)
+                      ? (rng.chance(0.55f) ? rng.range(0.35f, 0.85f) : 0.0f) : 0.0f;
+    t.curtainDensity = (t.branchStrategy == BRANCH_WEEPING_CURTAIN) ? rng.range(0.65f, 1.0f)
+                     : ((niche.moisture > 0.72f && rng.chance(0.25f)) ? rng.range(0.30f, 0.60f) : 0.0f);
+    t.curtainLength  = rng.range(1.8f, 3.6f) * sizeScale;
+
+    // Flowering canopy blossoms (cherry/jacaranda/xeno-blossom trees!)
+    if ((t.organKind == ORGAN_TWIG_SPRAY || t.organKind == ORGAN_CORAL_ANTLER) && rng.chance(0.42f)) {
+        t.canopyBlossomDensity = rng.range(0.40f, 0.88f);
+    }
+    // Hanging 3D seed pods, glowing bio-lanterns, or conifer cones!
+    if (t.organKind == ORGAN_PLEATED_CAP && rng.chance(0.72f)) {
+        t.podDensity = rng.range(0.45f, 0.90f);
+        t.podStyle = 1; // glowing ribbed bio-lantern!
+    } else if (t.organKind == ORGAN_NEEDLE_BOUGH && rng.chance(0.60f)) {
+        t.podDensity = rng.range(0.35f, 0.75f);
+        t.podStyle = 2; // sculpted conifer cones!
+    } else if (rng.chance(0.35f)) {
+        t.podDensity = rng.range(0.30f, 0.70f);
+        t.podStyle = (niche.exotic > 0.45f) ? 1 : 0; // hanging fluted seed-pod / fruit!
+    }
+    // Trunk shelf/bracket fungi on moist/old/exotic boles!
+    if ((niche.moisture > 0.48f || niche.exotic > 0.45f) && rng.chance(0.48f)) {
+        t.trunkBracketDensity = rng.range(0.35f, 0.88f);
+    }
+
+    // Procedurally synthesize a descriptive botanical name from the evolved trait combination!
+    const char* pfx = (t.braidTwist > 0.5f) ? "Braided "
+                    : (t.propRootDensity > 0.35f ? "Banyan "
+                    : (t.windFlagStrength > 0.35f ? "Krummholz "
+                    : (t.branchStrategy == BRANCH_TIERED_PAGODA ? "Pagoda "
+                    : (t.branchStrategy == BRANCH_WEEPING_CURTAIN ? "Weeping "
+                    : (t.branchStrategy == BRANCH_SYMPODIAL_FORK ? "Forked "
+                    : (t.stemCount > 1 ? "Multi-Stem "
+                    : (gnarlAxis > 0.65f ? "Gnarled " : "Spreading ")))))));
     const char* sfx = (t.organKind == ORGAN_NEEDLE_BOUGH) ? "Evergreen"
+                    : (t.organKind == ORGAN_PINNATE_3D ? "Pinnate-Crown"
                     : (t.organKind == ORGAN_ARCHING_FROND ? (t.maxDepth > 1 ? "Dragon-Frond" : "Crown-Palm")
+                    : (t.organKind == ORGAN_CORAL_ANTLER ? "Antler-Coral"
                     : (t.organKind == ORGAN_PLEATED_CAP ? (t.capDome < 0 ? "Goblet-Canopy" : "Pleated-Umbrella")
-                                                        : "Broadleaf"));
+                                                        : (t.canopyBlossomDensity > 0.35f ? "Blossom-Tree" : "Broadleaf")))));
     t.label = std::string(pfx) + sfx;
     return t;
 }
@@ -923,13 +1054,23 @@ inline TreeGenome evolve_tree_species(uint64_t seed, EcoNiche niche,
 inline FlowerGenome evolve_flower_species(uint64_t seed, EcoNiche niche,
                                           int forceStyle = -1,
                                           int blossomSlot = 8, int leafSlot = 6,
-                                          float biolum = 0.0f) {
+                                          float biolum = 0.0f,
+                                          int forceCorolla = -1) {
     SeedRng rng(seed);
     FlowerGenome f{};
     f.seed = seed;
     f.style = (forceStyle >= 0 && forceStyle <= 3)
             ? InflorescenceStyle(forceStyle)
             : InflorescenceStyle(rng.range_int(0, 3));
+    if (forceCorolla >= 0 && forceCorolla <= 2) {
+        f.corolla = CorollaShape(forceCorolla);
+    } else {
+        float cr = rng.next_f();
+        if (f.style == INFL_PENDULOUS) f.corolla = (cr < 0.72f) ? COROLLA_TRUMPET_BELL : COROLLA_PETAL_WHORL;
+        else if (cr < 0.56f)           f.corolla = COROLLA_PETAL_WHORL;
+        else if (cr < 0.80f)           f.corolla = COROLLA_TRUMPET_BELL;
+        else                           f.corolla = COROLLA_GLOBE_SPIKE;
+    }
     f.blossomMatSlot = blossomSlot;
     f.leafMatSlot = leafSlot;
     f.biolumStrength = biolum;
@@ -945,63 +1086,64 @@ inline FlowerGenome evolve_flower_species(uint64_t seed, EcoNiche niche,
 
     switch (f.style) {
         case INFL_SOLITARY:
-            f.label = "Sculpted Cup Blossom";
             f.stemHeight = rng.range(0.38f, 0.72f);
-            f.blossomRadius = rng.range(0.08f, 0.15f);
+            f.blossomRadius = rng.range(0.085f, 0.155f);
             f.petalCupAngle = rng.range(-0.18f, 0.62f);
             f.blossomCount = 1;
             break;
         case INFL_UMBEL:
-            f.label = "Forked Corymb Umbel";
             f.stemHeight = rng.range(0.45f, 0.82f);
-            f.blossomRadius = rng.range(0.06f, 0.11f);
+            f.blossomRadius = rng.range(0.065f, 0.115f);
             f.petalCupAngle = rng.range(0.10f, 0.52f);
             f.blossomCount = rng.range_int(3, 6);
             break;
         case INFL_RACEME:
-            f.label = "Spiral Raceme Spire";
-            f.stemHeight = rng.range(0.62f, 1.10f);
-            f.blossomRadius = rng.range(0.055f, 0.095f);
+            f.stemHeight = rng.range(0.62f, 1.08f);
+            f.blossomRadius = rng.range(0.058f, 0.098f);
             f.petalCupAngle = rng.range(0.28f, 0.72f);
-            f.blossomCount = rng.range_int(6, 10);
+            f.blossomCount = rng.range_int(6, 9);
             break;
         case INFL_PENDULOUS:
-            f.label = "Nodding Bell Garland";
-            f.stemHeight = rng.range(0.48f, 0.88f);
-            f.blossomRadius = rng.range(0.07f, 0.12f);
+            f.stemHeight = rng.range(0.52f, 0.90f);
+            f.blossomRadius = rng.range(0.075f, 0.125f);
             f.petalCupAngle = rng.range(0.58f, 0.92f);
             f.blossomCount = rng.range_int(2, 4);
             break;
     }
+    f.label = (f.corolla == COROLLA_TRUMPET_BELL) ? "3D Trumpet-Bell Bloom"
+            : (f.corolla == COROLLA_GLOBE_SPIKE   ? "3D Starburst Globe" : "3D Sculpted Corolla");
     return f;
 }
 
 inline PlantGenome evolve_plant_species(uint64_t seed, EcoNiche niche,
                                         int forceHabit = -1,
                                         int matSlot = 7, int barkSlot = 4,
-                                        float biolum = 0.0f) {
+                                        float biolum = 0.0f,
+                                        int accentSlot = 8) {
     SeedRng rng(seed);
     PlantGenome p{};
     p.seed = seed;
-    p.habit = (forceHabit >= 0 && forceHabit <= 4)
+    p.habit = (forceHabit >= 0 && forceHabit <= 6)
             ? FloraHabit(forceHabit)
-            : FloraHabit(rng.range_int(0, 4));
+            : FloraHabit(rng.range_int(0, 6));
     p.matSlot = matSlot;
     p.barkMatSlot = barkSlot;
+    p.accentMatSlot = accentSlot;
     p.biolumStrength = biolum;
 
     switch (p.habit) {
         case HABIT_WOOD_SHRUB:
-            p.label = "Branching Woody Shrub";
             p.scale = rng.range(0.95f, 2.05f) * (0.75f + 0.35f * niche.moisture);
-            p.elementCount = rng.range_int(5, 9);   // Primary woody stems
-            p.tiers = 2;                             // 2-level forked woody sub-twigs!
+            p.elementCount = rng.range_int(5, 9);
+            p.tiers = 2;
             p.spreadAngle = rng.range(0.45f, 1.05f);
             p.heightRatio = rng.range(0.55f, 1.15f);
             p.widthRatio = rng.range(0.55f, 0.95f);
             p.vFold = rng.range(0.18f, 0.34f);
             p.archCurve = rng.range(0.15f, 0.45f);
             p.twistRate = rng.range(0.12f, 0.42f) + niche.wind * 0.25f;
+            p.accentDensity = rng.chance(0.58f) ? rng.range(0.40f, 0.90f) : 0.0f; // flowering / fruiting shrub!
+            p.label = (p.accentDensity > 0.35f) ? "Flowering Woody Shrub" : "Branching Woody Shrub";
             break;
         case HABIT_KEELED_ROSETTE:
             p.label = "Keeled Arching Rosette";
@@ -1014,20 +1156,22 @@ inline PlantGenome evolve_plant_species(uint64_t seed, EcoNiche niche,
             p.vFold = rng.range(0.20f, 0.42f);
             p.archCurve = rng.range(0.28f, 0.82f);
             p.twistRate = rng.range(-0.35f, 0.35f);
+            p.accentDensity = rng.chance(0.45f) ? rng.range(0.45f, 0.95f) : 0.0f; // central bromeliad/yucca bloom spire!
             break;
         case HABIT_XEROPHYTE:
-            // Continuously evolves barrel clusters, spiral organ-pipes, segmented prickly-pears, or candelabras!
-            p.label = "Morpho Xerophyte";
-            p.scale = rng.range(1.05f, 2.55f);
-            p.elementCount = rng.range_int(1, 5);    // 1 single candelabra OR 2..5 clustered columns/barrels!
-            p.tiers = rng.range_int(0, 2);           // 0 = clustered barrels/pipes, 1..2 = branched arms!
+            p.scale = rng.range(1.05f, 2.45f);
+            p.elementCount = rng.range_int(2, 5);
+            p.tiers = rng.range_int(0, 2);
             p.spreadAngle = rng.range(0.25f, 0.85f);
-            p.heightRatio = rng.range(0.55f, 2.40f); // 0.55 = globose barrel, 2.4 = tall organ-pipe/candelabra!
-            p.widthRatio = rng.range(0.14f, 0.34f);
+            p.heightRatio = rng.range(0.65f, 2.30f);
+            p.widthRatio = rng.range(0.14f, 0.32f);
             p.ribCount = rng.range_int(6, 13);
             p.ribDepth = rng.range(0.10f, 0.20f);
-            p.twistRate = rng.chance(0.45f) ? rng.range(0.6f, 2.4f) : rng.range(0.0f, 0.3f); // spiral cactus ribs!
-            p.segmentPinch = rng.chance(0.38f) ? rng.range(0.22f, 0.48f) : 0.0f; // segmented lobes!
+            p.twistRate = rng.chance(0.48f) ? rng.range(0.6f, 2.4f) : rng.range(0.0f, 0.3f);
+            p.segmentPinch = rng.chance(0.38f) ? rng.range(0.22f, 0.48f) : 0.0f;
+            p.cladodeMode = rng.chance(0.38f) ? rng.range(0.60f, 1.0f) : 0.0f; // prickly-pear articulated paddles!
+            p.accentDensity = rng.chance(0.48f) ? rng.range(0.40f, 0.85f) : 0.0f; // crown desert blooms/fruits!
+            p.label = (p.cladodeMode > 0.5f) ? "Prickly-Cladode Succulent" : "Morpho Xerophyte";
             break;
         case HABIT_CORAL_FUNGAL:
             p.label = "Sculpted Fungal Coral";
@@ -1037,9 +1181,10 @@ inline PlantGenome evolve_plant_species(uint64_t seed, EcoNiche niche,
             p.spreadAngle = rng.range(0.30f, 0.72f);
             p.heightRatio = rng.range(0.65f, 1.45f);
             p.widthRatio = rng.range(0.32f, 0.62f);
-            p.capCup = rng.chance(0.42f) ? rng.range(-0.55f, -0.22f) : rng.range(0.25f, 0.65f);
+            p.capCup = rng.chance(0.46f) ? rng.range(-0.55f, -0.22f) : rng.range(0.25f, 0.65f);
             p.ruffleFreq = float(rng.range_int(5, 12));
             p.twistRate = rng.range(0.15f, 0.55f);
+            p.accentDensity = rng.chance(0.50f) ? rng.range(0.40f, 0.90f) : 0.0f;
             break;
         case HABIT_CRYSTAL_GEODE:
             p.label = "Host-Rock Mineral Geode";
@@ -1049,7 +1194,33 @@ inline PlantGenome evolve_plant_species(uint64_t seed, EcoNiche niche,
             p.spreadAngle = rng.range(0.22f, 0.72f);
             p.heightRatio = rng.range(1.25f, 2.25f);
             p.widthRatio = rng.range(0.10f, 0.18f);
-            p.ribCount = rng.range_int(5, 7); // 5..7-sided crystal habits!
+            p.ribCount = rng.range_int(5, 7);
+            break;
+        case HABIT_LOTUS_SUCCULENT:
+            // Thick fleshy 3D overlapping lotus-rosette petals + optional blooming desert spire!
+            p.label = "3D Lotus Succulent";
+            p.scale = rng.range(0.75f, 1.55f);
+            p.elementCount = rng.range_int(18, 28); // golden-angle fleshy petals!
+            p.tiers = rng.range_int(2, 4);
+            p.spreadAngle = rng.range(0.55f, 1.15f);
+            p.heightRatio = rng.range(0.42f, 0.78f);
+            p.widthRatio = rng.range(0.32f, 0.56f);
+            p.vFold = rng.range(0.18f, 0.36f);
+            p.archCurve = rng.range(0.10f, 0.34f);
+            p.accentDensity = rng.chance(0.62f) ? rng.range(0.50f, 1.0f) : 0.0f;
+            break;
+        case HABIT_COMPOUND_FERN:
+            // True 3D compound pinnate fern: arched 3D rachis + angled 3D leaflets + spiral fiddleheads!
+            p.label = "3D Compound Pinnate Fern";
+            p.scale = rng.range(1.05f, 1.95f);
+            p.elementCount = rng.range_int(7, 11); // arched 3D rachises
+            p.tiers = rng.range_int(7, 11);        // leaflet pairs per rachis!
+            p.spreadAngle = rng.range(0.50f, 0.95f);
+            p.heightRatio = rng.range(0.65f, 1.15f);
+            p.widthRatio = rng.range(0.24f, 0.42f);
+            p.vFold = rng.range(0.22f, 0.38f);
+            p.archCurve = rng.range(0.45f, 0.85f);
+            p.accentDensity = rng.chance(0.65f) ? rng.range(0.50f, 1.0f) : 0.0f; // coiled spiral fiddleheads!
             break;
     }
     return p;
@@ -1134,18 +1305,19 @@ inline PlanetGenome generate_planet_genome(uint64_t worldSeed, int forceArchetyp
         p.foliageMats[3].colBase[0]=0.05f; p.foliageMats[3].colBase[1]=0.15f; p.foliageMats[3].colBase[2]=0.06f;
         p.foliageMats[3].colTip[0] =0.12f; p.foliageMats[3].colTip[1] =0.25f; p.foliageMats[3].colTip[2] =0.09f;
 
-        // Evolve 4 distinct continuous tree species, 3 flower species & 3 ground-flora species (incl. woody shrubs!)
+        // Evolve 4 distinct compositional tree species, 3 flower corolla types & 4 ground-flora species!
         EcoNiche niche{0.48f, 0.78f, 0.28f, 0.0f};
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), niche, ORGAN_NEEDLE_BOUGH, 4, 9, 0.0f));
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), niche, ORGAN_TWIG_SPRAY,   4, 6, 0.0f));
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.42f, 0.85f, 0.45f, 0.0f}, ORGAN_TWIG_SPRAY, 4, 6, 0.0f));
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.35f, 0.65f, 0.50f, 0.0f}, ORGAN_NEEDLE_BOUGH, 4, 9, 0.0f));
-        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_UMBEL,    8, 6, 0.0f));
-        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_RACEME,   8, 6, 0.0f));
-        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_SOLITARY, 8, 6, 0.0f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_WOOD_SHRUB,     6, 4, 0.0f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_KEELED_ROSETTE, 7, 4, 0.0f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_WOOD_SHRUB,     9, 4, 0.0f));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), niche, ORGAN_NEEDLE_BOUGH, 4, 9, 0.0f, BRANCH_MONOPODIAL, 8));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), niche, ORGAN_TWIG_SPRAY,   4, 6, 0.0f, BRANCH_SYMPODIAL_FORK, 8));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.44f, 0.88f, 0.35f, 0.0f}, ORGAN_TWIG_SPRAY, 4, 6, 0.0f, BRANCH_WEEPING_CURTAIN, 8));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.35f, 0.68f, 0.42f, 0.0f}, ORGAN_NEEDLE_BOUGH, 4, 9, 0.0f, BRANCH_TIERED_PAGODA, 8));
+        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_UMBEL,    8, 6, 0.0f, COROLLA_PETAL_WHORL));
+        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_RACEME,   8, 6, 0.0f, COROLLA_TRUMPET_BELL));
+        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_SOLITARY, 8, 6, 0.0f, COROLLA_GLOBE_SPIKE));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_WOOD_SHRUB,     6, 4, 0.0f, 8));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_COMPOUND_FERN,  7, 4, 0.0f, 8));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_WOOD_SHRUB,     9, 4, 0.0f, 8));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_KEELED_ROSETTE, 7, 4, 0.0f, 8));
         p.floraDensity = 1.05f; p.boulderDensity = 0.88f;
 
     } else if (p.archetype == WORLD_ARID_MESA) {
@@ -1192,17 +1364,17 @@ inline PlanetGenome generate_planet_genome(uint64_t worldSeed, int forceArchetyp
         p.foliageMats[2].colTip[0] =0.98f; p.foliageMats[2].colTip[1] =0.74f; p.foliageMats[2].colTip[2] =0.16f;
         p.foliageMats[3] = generate_foliage_genome(rng.next_u64(), FFAM_PALM_FERN_FROND, false, &p.matLabels[9]);
 
-        // Evolve 3 varied arid tree species (gnarled canopy, bottle-trunk, branching dragon-frond!) + woody sagebrush + varied xerophytes!
+        // Evolve 3 varied arid tree species (tiered umbrella acacia, dichotomous 3D pinnate dragon-tree, wind-swept scrub!) + lotus succulents & xerophytes!
         EcoNiche niche{0.90f, 0.16f, 0.42f, 0.0f};
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), niche, ORGAN_TWIG_SPRAY,    4, 6, 0.0f));
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.95f, 0.10f, 0.25f, 0.0f}, ORGAN_ARCHING_FROND, 4, 9, 0.0f));
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.88f, 0.20f, 0.60f, 0.0f}, ORGAN_TWIG_SPRAY,    4, 6, 0.0f));
-        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_SOLITARY, 8, 6, 0.0f));
-        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_UMBEL,    8, 6, 0.0f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_XEROPHYTE,      7, 4, 0.0f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_WOOD_SHRUB,     6, 4, 0.0f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_XEROPHYTE,      7, 4, 0.0f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_KEELED_ROSETTE, 9, 4, 0.0f));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), niche, ORGAN_TWIG_SPRAY,  4, 6, 0.0f, BRANCH_TIERED_PAGODA, 8));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.95f, 0.10f, 0.25f, 0.0f}, ORGAN_PINNATE_3D, 4, 9, 0.0f, BRANCH_SYMPODIAL_FORK, 8));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.88f, 0.20f, 0.65f, 0.0f}, ORGAN_TWIG_SPRAY,  4, 6, 0.0f, BRANCH_SYMPODIAL_FORK, 8));
+        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_SOLITARY, 8, 6, 0.0f, COROLLA_PETAL_WHORL));
+        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_UMBEL,    8, 6, 0.0f, COROLLA_GLOBE_SPIKE));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_XEROPHYTE,       7, 4, 0.0f, 8));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_LOTUS_SUCCULENT, 7, 4, 0.0f, 8));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_WOOD_SHRUB,      6, 4, 0.0f, 8));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_XEROPHYTE,       7, 4, 0.0f, 8));
         p.floraDensity = 0.80f; p.boulderDensity = 1.15f;
 
     } else if (p.archetype == WORLD_XENO_BIOLUM) {
@@ -1259,16 +1431,16 @@ inline PlanetGenome generate_planet_genome(uint64_t worldSeed, int forceArchetyp
         p.foliageMats[3].colTip[0] =0.58f; p.foliageMats[3].colTip[1] =0.42f; p.foliageMats[3].colTip[2] =0.96f;
         p.foliageMats[3].flags = 3u;
 
-        // Evolve 4 alien twilight xeno-tree forms (goblet/pleated canopies, branching feather-fronds, weeping xeno-sprays!)
+        // Evolve 4 alien twilight xeno-tree forms (goblet canopies + hanging lanterns, dichotomous coral-antlers, 3D pinnate xeno-fronds!)
         EcoNiche niche{0.45f, 0.82f, 0.25f, 1.0f};
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), niche, ORGAN_PLEATED_CAP,   4, 6, 0.85f));
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), niche, ORGAN_ARCHING_FROND, 4, 7, 0.45f));
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.50f, 0.90f, 0.40f, 1.0f}, ORGAN_PLEATED_CAP, 4, 6, 0.80f));
-        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_PENDULOUS, 8, 7, 0.90f));
-        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_RACEME,    8, 7, 0.75f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_CORAL_FUNGAL,   6, 4, 0.88f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_WOOD_SHRUB,     7, 4, 0.45f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_CRYSTAL_GEODE,  9, 4, 0.65f));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), niche, ORGAN_PLEATED_CAP,   4, 6, 0.85f, BRANCH_SYMPODIAL_FORK, 8));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), niche, ORGAN_CORAL_ANTLER,  4, 6, 0.82f, BRANCH_SYMPODIAL_FORK, 8));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.50f, 0.90f, 0.35f, 1.0f}, ORGAN_PINNATE_3D, 4, 7, 0.50f, BRANCH_MONOPODIAL, 8));
+        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_PENDULOUS, 8, 7, 0.92f, COROLLA_TRUMPET_BELL));
+        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_RACEME,    8, 7, 0.78f, COROLLA_GLOBE_SPIKE));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_CORAL_FUNGAL,    6, 4, 0.88f, 8));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_COMPOUND_FERN,   7, 4, 0.55f, 8));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_CRYSTAL_GEODE,   9, 4, 0.65f, 8));
         p.floraDensity = 1.0f; p.boulderDensity = 1.0f;
 
     } else if (p.archetype == WORLD_CRYO_FROST) {
@@ -1311,14 +1483,14 @@ inline PlanetGenome generate_planet_genome(uint64_t worldSeed, int forceArchetyp
         p.foliageMats[2].colVein[0]=0.95f; p.foliageMats[2].colVein[1]=0.84f; p.foliageMats[2].colVein[2]=0.28f;
         p.foliageMats[3] = generate_foliage_genome(rng.next_u64(), FFAM_BROADLEAF_SPRAY, false, &p.matLabels[9]);
 
-        // Evolve 3 distinct frost-taiga trees (tall spire spruce, wind-twisted krummholz pine, multi-stem boreal fir) + arctic shrubs!
+        // Evolve 3 distinct frost-taiga trees (pagoda frost-cedar, wind-flagged krummholz spruce, weeping snow-birch) + arctic shrubs!
         EcoNiche niche{0.08f, 0.45f, 0.65f, 0.0f};
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.06f, 0.45f, 0.30f, 0.0f}, ORGAN_NEEDLE_BOUGH, 4, 6, 0.0f));
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.10f, 0.35f, 0.85f, 0.0f}, ORGAN_NEEDLE_BOUGH, 4, 6, 0.0f));
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.12f, 0.50f, 0.55f, 0.0f}, ORGAN_TWIG_SPRAY,   4, 9, 0.0f));
-        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_PENDULOUS, 8, 6, 0.08f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_WOOD_SHRUB,    6, 4, 0.0f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_CRYSTAL_GEODE, 7, 4, 0.14f));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.06f, 0.45f, 0.30f, 0.0f}, ORGAN_NEEDLE_BOUGH, 4, 6, 0.0f, BRANCH_TIERED_PAGODA, 8));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.10f, 0.35f, 0.90f, 0.0f}, ORGAN_NEEDLE_BOUGH, 4, 6, 0.0f, BRANCH_MONOPODIAL, 8));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.12f, 0.50f, 0.55f, 0.0f}, ORGAN_TWIG_SPRAY,   4, 9, 0.0f, BRANCH_WEEPING_CURTAIN, 8));
+        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_PENDULOUS, 8, 6, 0.08f, COROLLA_TRUMPET_BELL));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_WOOD_SHRUB,    6, 4, 0.0f, 8));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_CRYSTAL_GEODE, 7, 4, 0.14f, 8));
         p.floraDensity = 0.72f; p.boulderDensity = 1.05f;
 
     } else if (p.archetype == WORLD_VOLCANIC_SULFUR) {
@@ -1366,14 +1538,14 @@ inline PlanetGenome generate_planet_genome(uint64_t worldSeed, int forceArchetyp
         p.foliageMats[3].colBase[0]=0.22f; p.foliageMats[3].colBase[1]=0.12f; p.foliageMats[3].colBase[2]=0.10f;
         p.foliageMats[3].colTip[0] =0.46f; p.foliageMats[3].colTip[1] =0.20f; p.foliageMats[3].colTip[2] =0.10f;
 
-        // Evolve wind-blasted gnarled volcanic trees, scorched woody heather scrub, sulfur geodes & vent-corals!
+        // Evolve wind-blasted gnarled volcanic trees, dichotomous ember-coral flora, scorched scrub & sulfur geodes!
         EcoNiche niche{0.96f, 0.12f, 0.72f, 0.45f};
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), niche, ORGAN_TWIG_SPRAY, 4, 7, 0.15f));
-        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.98f, 0.08f, 0.88f, 0.55f}, ORGAN_TWIG_SPRAY, 4, 7, 0.20f));
-        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_SOLITARY, 8, 7, 0.55f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_WOOD_SHRUB,    7, 4, 0.15f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_CRYSTAL_GEODE, 6, 4, 0.55f));
-        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_CORAL_FUNGAL,  9, 4, 0.65f));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), niche, ORGAN_TWIG_SPRAY,   4, 7, 0.15f, BRANCH_SYMPODIAL_FORK, 8));
+        p.trees.push_back(evolve_tree_species(rng.next_u64(), {0.98f, 0.08f, 0.88f, 0.65f}, ORGAN_CORAL_ANTLER, 4, 9, 0.55f, BRANCH_SYMPODIAL_FORK, 8));
+        p.flowers.push_back(evolve_flower_species(rng.next_u64(), niche, INFL_SOLITARY, 8, 7, 0.55f, COROLLA_TRUMPET_BELL));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_WOOD_SHRUB,    7, 4, 0.15f, 8));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_CRYSTAL_GEODE, 6, 4, 0.55f, 8));
+        p.plants.push_back(evolve_plant_species(rng.next_u64(), niche, HABIT_CORAL_FUNGAL,  9, 4, 0.65f, 8));
         p.floraDensity = 0.44f; p.boulderDensity = 1.40f;
 
     } else {
