@@ -101,11 +101,11 @@ def make_worlds_gallery():
         for r in csv.DictReader(f):
             worlds.append(r)
 
-    cols, nrows = 3, 2
-    pw, ph = 640, 360
+    cols, nrows = 3, 3
+    pw, ph = 600, 338
     pad = 22
-    gap = 18
-    cap_h = 74
+    gap = 16
+    cap_h = 72
     top_h = 84
 
     W = pad * 2 + cols * pw + (cols - 1) * gap
@@ -114,12 +114,12 @@ def make_worlds_gallery():
     canvas = Image.new("RGB", (W, H), BG)
     draw = ImageDraw.Draw(canvas)
 
-    draw.text((pad, 14), "Procedural Universe Showcase — 6 Distinct Planets & Moons Generated Purely From 64-Bit Seeds", fill=FG, font=get_font(26, True))
-    draw.text((pad, 48), "NVIDIA GTX 1650 @ 1920x1080 | 10 GPU-Synthesized JTC-Direct-BC7 PBR Materials/World (~3.4 MB vs 26.7 MB raw) | Trees, Flowers, Plants & Ores", fill=MUTED, font=get_font(15, False))
+    draw.text((pad, 14), "First-Principles Planetary Engine — 6 Earth Biomes + 3 Exoplanet Extrapolations (ONE Unified Terrain & Botany Engine)", fill=FG, font=get_font(23, True))
+    draw.text((pad, 48), "NVIDIA GTX 1650 @ 1920x1080 | ONE ~85-line Geological Heightfield + ONE ~240-line Morphogenetic Botany Engine | Zero-Copy JTC-Direct-BC7 (~3.4 MB/world)", fill=MUTED, font=get_font(14, False))
 
-    accents = [GREEN, ORANGE, PURPLE, CYAN, (248, 81, 73), BLUE]
+    accents = [GREEN, (64, 210, 160), ORANGE, YELLOW, CYAN, (248, 81, 73), (120, 196, 255), PURPLE, BLUE]
 
-    for i, w in enumerate(worlds[:6]):
+    for i, w in enumerate(worlds[:9]):
         r_i = i // cols
         c_i = i % cols
         x0 = pad + c_i * (pw + gap)
@@ -130,22 +130,22 @@ def make_worlds_gallery():
         img = Image.open(os.path.join(RESULTS_DIR, f"univ_world_{i}.ppm")).resize((pw, ph), Image.Resampling.LANCZOS)
         canvas.paste(img, (x0, y0))
 
-        # Top-left seed pill over image
-        pill = f"SEED {w['seed']}"
-        tw = draw.textbbox((0, 0), pill, font=get_font(12, True))[2]
-        draw.rounded_rectangle([x0 + 10, y0 + 10, x0 + 24 + tw, y0 + 32], radius=4, fill=(13, 17, 23), outline=acc, width=1)
-        draw.text((x0 + 17, y0 + 14), pill, fill=acc, font=get_font(12, True))
+        # Top-left pill over image
+        pill = f"DNA {w['total_dna_bytes']} B | {w['seed']}"
+        tw = draw.textbbox((0, 0), pill, font=get_font(11, True))[2]
+        draw.rounded_rectangle([x0 + 10, y0 + 10, x0 + 22 + tw, y0 + 30], radius=4, fill=(13, 17, 23), outline=acc, width=1)
+        draw.text((x0 + 16, y0 + 13), pill, fill=acc, font=get_font(11, True))
 
         # Caption bar below image
         draw.rectangle([x0 + 10, y0 + ph + 10, x0 + 15, y0 + ph + cap_h - 10], fill=acc)
-        draw.text((x0 + 24, y0 + ph + 9), f"{w['name']}  —  {w['subtitle']}", fill=FG, font=get_font(16, True))
+        draw.text((x0 + 24, y0 + ph + 8), f"{w['name']}  —  {w['subtitle']}", fill=FG, font=get_font(15, True))
         tris_k = (int(w["opaque_tris"]) + int(w["cutout_tris"])) / 1000.0
         line2 = (f"Bake (10x 512² PBR -> BC7): {float(w['total_bake_ms']):.1f} ms  |  "
                  f"VRAM: {float(w['vram_bc7_mb']):.2f} MB (vs {float(w['vram_uncomp_mb']):.1f} MB raw)")
         line3 = (f"1080p Render: {float(w['render_1080p_ms']):.2f} ms ({1000.0/max(0.01, float(w['render_1080p_ms'])):.0f} FPS)  |  "
-                 f"{tris_k:.0f}k tris  |  Species: {w['tree_species']} tree, {w['flower_species']} flower, {w['plant_species']} plant")
-        draw.text((x0 + 24, y0 + ph + 32), line2, fill=CYAN, font=get_font(12, False))
-        draw.text((x0 + 24, y0 + ph + 50), line3, fill=MUTED, font=get_font(12, False))
+                 f"{tris_k:.0f}k tris  |  {w['species_count']} BotanyDNA species ({w['total_dna_bytes']} B total)")
+        draw.text((x0 + 24, y0 + ph + 30), line2, fill=CYAN, font=get_font(11, False))
+        draw.text((x0 + 24, y0 + ph + 48), line3, fill=MUTED, font=get_font(11, False))
 
     out = os.path.join(RESULTS_DIR, "universe_worlds_gallery.png")
     canvas.save(out)
@@ -174,13 +174,13 @@ def make_flora_showcase():
     canvas = Image.new("RGB", (W, H), BG)
     draw = ImageDraw.Draw(canvas)
 
-    draw.text((pad, 14), "Compositional Morphogenetic Botany — 12 Evolved 3D Species (Procedurally Generated Archetypes)", fill=FG, font=get_font(26, True))
-    draw.text((pad, 48), "Braided stems, banyan prop-roots, wind-flagging, weeping curtains, pagoda shelves, 3D pinnate fronds, coral-antlers, lanterns, lotus succulents & 3D corollas", fill=MUTED, font=get_font(14, False))
+    draw.text((pad, 14), "Unified Single-Grammar Morphogenetic Botany — 12 Earth & Extrapolated Flora From ONE ~240-Line Engine", fill=FG, font=get_font(24, True))
+    draw.text((pad, 48), "ALL 12 species (conifers, braided oaks, banyans, willows, bamboo, palms, cacti, lotus, ferns, cattails, wildflowers & xeno-flora) built by ONE build_morpho_organism()!", fill=MUTED, font=get_font(14, False))
 
     accents = [
-        (248, 128, 172), GREEN, CYAN, (126, 231, 135),
-        YELLOW, ORANGE, PURPLE, (188, 140, 255),
-        GREEN, ORANGE, CYAN, (248, 81, 73),
+        GREEN, (248, 128, 172), CYAN, (126, 231, 135),
+        (96, 224, 140), YELLOW, ORANGE, (240, 176, 80),
+        GREEN, (170, 210, 90), (248, 110, 160), PURPLE,
     ]
 
     for i, sp in enumerate(specs[:12]):

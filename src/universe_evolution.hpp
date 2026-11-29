@@ -1,0 +1,756 @@
+#pragma once
+// =============================================================================
+// universe_evolution.hpp — Compact First-Principles Botany DNA Compiler &
+//                          Continuous Planetary Physics World Synthesizer
+//
+// ZERO hardcoded world archetypes and ZERO per-species mesh builders:
+//   - evolve_botany_dna() compiles ANY terrestrial or extrapolated alien flora
+//     into 2..6 composable MorphoStage rules (~250-900 bytes/species).
+//   - generate_planet_from_physics() derives atmosphere, lighting, liquid
+//     chemistry, 10 GPU PBR materials, TerrainDNA, and a full BotanyDNA
+//     ecosystem purely from 7 continuous PlanetPhysics parameters + uint64 seed.
+// =============================================================================
+
+namespace univ {
+
+// Continuous evolutionary flora forms (all compiled into the SAME MorphoStage grammar!)
+enum BotanyForm : int {
+    FORM_CONIFER_SPIRE  = 0, // Giant redwood / alpine spruce + hanging cones
+    FORM_BRAIDED_OAK    = 1, // Braided flowering oak/cherry + creeping roots + shelf brackets
+    FORM_BANYAN_MANGROVE= 2, // Banyan / mangrove with descending aerial prop-roots
+    FORM_WEEPING_WILLOW = 3, // High arched crown + long cascading vertical willow veils
+    FORM_BAMBOO_GROVE   = 4, // Segmented hollow culms (nodePinch) + nodal lance-leaf tufts
+    FORM_PINNATE_PALM   = 5, // Curved ringed trunk + true 3D compound pinnate fronds & leaflets
+    FORM_CACTUS_CLADODE = 6, // Ribbed saguaro J-arms + flat prickly-pear cladodes + crown blooms
+    FORM_LOTUS_SHRUB    = 7, // 3D fleshy lotus/agave rosette + flowering woody bush
+    FORM_FERN_FIDDLEHEAD= 8, // 3D woodland pinnate fern + coiled spiral fiddlehead croziers
+    FORM_CATTAIL_GRASS  = 9, // Arching V-folded meadow grass + erect cattail reeds
+    FORM_WILDFLOWER_TRIO= 10,// 3D flared trumpet bells + layered cupped petals + basal leaves
+    FORM_XENO_BIOLUM    = 11,// Extrapolated goblet/umbrella bio-cap + coral-antlers + glowing lanterns
+    FORM_CRYSTAL_GEODE  = 12,// Flat-faceted prismatic mineral / ice crystal cluster
+    FORM_COUNT          = 13
+};
+
+inline BotanyDNA evolve_botany_dna(uint64_t seed, const PlanetPhysics& phys,
+                                   int formId,
+                                   uint8_t barkSlot = 4, uint8_t leafSlot = 6,
+                                   uint8_t accentSlot = 8, uint8_t exoticSlot = 9,
+                                   float biolum = 0.0f) {
+    SeedRng rng(seed);
+    BotanyDNA dna{};
+    dna.seed   = seed;
+    dna.biolum = biolum;
+    // Lower gravity produces taller, slimmer flora; higher gravity produces stout forms
+    float gravHeight = std::clamp(1.38f - 0.72f * phys.gravity, 0.68f, 1.35f);
+    float windBend   = phys.wind * 0.45f;
+    dna.scale        = rng.range(0.88f, 1.15f) * gravHeight;
+    dna.windSway     = std::clamp(0.25f + 0.35f * phys.wind, 0.15f, 0.75f);
+
+    auto add = [&]() -> MorphoStage& {
+        MorphoStage& s = dna.stages[dna.stageCount++];
+        s = MorphoStage{};
+        return s;
+    };
+
+    int f = ((formId % FORM_COUNT) + FORM_COUNT) % FORM_COUNT;
+
+    if (f == FORM_CONIFER_SPIRE) {
+        dna.label = (phys.insolation < 0.28f) ? "Alpine Frost-Spruce" : "Giant Redwood Spire";
+        dna.tier = 0;
+        auto& roots = add();
+        roots.parentStage = -1; roots.matSlot = barkSlot; roots.count = 5; roots.sides = 6; roots.segs = 5;
+        roots.length = 2.0f; roots.baseRadius = 0.24f; roots.tipRadius = 0.04f;
+        roots.pitchBase = 1.18f; roots.gravitropism = -0.35f; roots.dropToGround = 1.0f; roots.divAngle = 0.0f;
+
+        auto& trunk = add();
+        trunk.parentStage = -1; trunk.matSlot = barkSlot; trunk.count = 1; trunk.sides = 9; trunk.segs = 10;
+        trunk.length = rng.range(10.8f, 13.2f); trunk.baseRadius = 0.44f; trunk.tipRadius = 0.05f;
+        trunk.pitchBase = 0.04f; trunk.gravitropism = 0.96f; trunk.gnarl = 0.05f + windBend * 0.16f; trunk.baseFlare = 0.55f;
+        trunk.ribCount = 6.0f; trunk.ribAmp = 0.07f;
+
+        auto& boughs = add();
+        boughs.parentStage = 1; boughs.kind = ORG_KEELED_CARD; boughs.matSlot = leafSlot;
+        boughs.count = 6; boughs.whorls = 13; boughs.startT = 0.16f; boughs.endT = 0.98f;
+        boughs.divAngle = 0.0f; boughs.pitchBase = 1.62f; boughs.pitchEnd = 0.85f;
+        boughs.envPeakT = 0.12f; boughs.envSharp = 1.05f;
+        boughs.length = rng.range(3.6f, 4.4f); boughs.baseRadius = 1.25f; boughs.tipRadius = 0.34f;
+        boughs.vCrease = 0.26f; boughs.gravitropism = -0.35f; boughs.tipUpturn = 0.32f; boughs.segs = 5;
+
+        auto& cones = add();
+        cones.parentStage = 1; cones.matSlot = 5; cones.count = 3; cones.whorls = 5;
+        cones.startT = 0.35f; cones.endT = 0.86f; cones.pitchBase = 1.35f; cones.pitchEnd = 1.05f;
+        cones.length = 0.46f; cones.baseRadius = 0.07f; cones.tipRadius = 0.02f;
+        cones.bulgePos = 0.48f; cones.bulgeAmp = 0.65f; cones.nodePinch = 0.18f; cones.nodeFreq = 6.0f;
+        cones.gravitropism = -0.95f; cones.sides = 7; cones.segs = 5; cones.spawnProb = 0.72f;
+
+    } else if (f == FORM_BRAIDED_OAK) {
+        dna.label = (phys.insolation > 0.62f) ? "Braided Pagoda Acacia" : "Braided Flowering Oak";
+        dna.tier = 0;
+        auto& roots = add();
+        roots.parentStage = -1; roots.matSlot = barkSlot; roots.count = 5; roots.sides = 6; roots.segs = 6;
+        roots.length = 2.8f; roots.baseRadius = 0.22f; roots.tipRadius = 0.04f;
+        roots.pitchBase = 1.35f; roots.dropToGround = 1.0f; roots.gnarl = 0.35f; roots.divAngle = 0.0f;
+
+        auto& stems = add();
+        stems.parentStage = -1; stems.matSlot = barkSlot; stems.count = 3; stems.sides = 8; stems.segs = 9;
+        stems.length = rng.range(5.6f, 6.8f); stems.baseRadius = 0.25f; stems.tipRadius = 0.12f;
+        stems.pitchBase = 0.16f; stems.braidTwist = 3.2f; stems.gravitropism = 0.68f; stems.gnarl = 0.20f;
+        stems.baseFlare = 0.45f; stems.divAngle = 0.0f;
+
+        auto& limbs = add();
+        limbs.parentStage = 1; limbs.matSlot = barkSlot; limbs.count = 2; limbs.whorls = 2;
+        limbs.recurseMax = 2; limbs.recurseDecay = 0.64f;
+        limbs.startT = 0.62f; limbs.endT = 0.98f; limbs.pitchBase = 0.92f; limbs.pitchEnd = 0.55f;
+        limbs.length = 3.5f; limbs.baseRadius = 0.14f; limbs.tipRadius = 0.025f;
+        limbs.gravitropism = 0.18f; limbs.gnarl = 0.32f; limbs.sides = 6; limbs.segs = 5;
+
+        auto& canopy = add();
+        canopy.parentStage = 2; canopy.kind = ORG_SPRAY_CLUMP; canopy.matSlot = leafSlot;
+        canopy.count = 2; canopy.whorls = 2; canopy.startT = 0.55f; canopy.endT = 1.0f;
+        canopy.length = 1.95f; canopy.baseRadius = 1.05f; canopy.vCrease = 0.22f;
+
+        auto& blooms = add();
+        blooms.parentStage = 2; blooms.kind = ORG_SPRAY_CLUMP; blooms.matSlot = accentSlot;
+        blooms.count = 1; blooms.whorls = 2; blooms.startT = 0.68f; blooms.endT = 1.0f;
+        blooms.length = 1.05f; blooms.baseRadius = 0.58f; blooms.spawnProb = 0.55f; blooms.emissive = biolum * 0.5f;
+
+        auto& brackets = add();
+        brackets.parentStage = 1; brackets.matSlot = 5; brackets.uvMode = 1;
+        brackets.count = 2; brackets.whorls = 3; brackets.startT = 0.24f; brackets.endT = 0.60f;
+        brackets.pitchBase = 1.50f; brackets.pitchEnd = 1.50f;
+        brackets.length = 0.16f; brackets.baseRadius = 0.06f; brackets.tipRadius = 0.36f;
+        brackets.flatness = 0.32f; brackets.bellFlare = 0.65f; brackets.ribCount = 10.0f; brackets.ribAmp = 0.10f;
+        brackets.sides = 10; brackets.segs = 4; brackets.spawnProb = 0.72f;
+
+    } else if (f == FORM_BANYAN_MANGROVE) {
+        dna.label = "Banyan Prop-Root Mangrove";
+        dna.tier = 0;
+        auto& bole = add();
+        bole.parentStage = -1; bole.matSlot = barkSlot; bole.count = 2; bole.sides = 8; bole.segs = 8;
+        bole.length = 5.4f; bole.baseRadius = 0.36f; bole.tipRadius = 0.16f;
+        bole.pitchBase = 0.22f; bole.braidTwist = 1.4f; bole.baseFlare = 0.65f;
+        bole.ribCount = 7.0f; bole.ribAmp = 0.12f; bole.gravitropism = 0.74f; bole.divAngle = 0.0f;
+
+        auto& boughs = add();
+        boughs.parentStage = 0; boughs.matSlot = barkSlot; boughs.count = 3; boughs.whorls = 2;
+        boughs.recurseMax = 1; boughs.recurseDecay = 0.68f;
+        boughs.startT = 0.68f; boughs.endT = 0.98f; boughs.pitchBase = 1.18f; boughs.pitchEnd = 0.82f;
+        boughs.length = 4.6f; boughs.baseRadius = 0.16f; boughs.tipRadius = 0.03f;
+        boughs.gravitropism = 0.04f; boughs.gnarl = 0.32f; boughs.sides = 6; boughs.segs = 5;
+
+        auto& propRoots = add();
+        propRoots.parentStage = 1; propRoots.matSlot = barkSlot; propRoots.count = 1; propRoots.whorls = 3;
+        propRoots.startT = 0.30f; propRoots.endT = 0.85f; propRoots.pitchBase = 1.57f; propRoots.pitchEnd = 1.57f;
+        propRoots.length = 7.2f; propRoots.baseRadius = 0.065f; propRoots.tipRadius = 0.095f;
+        propRoots.gravitropism = -1.0f; propRoots.dropToGround = 1.0f; propRoots.gnarl = 0.12f;
+        propRoots.sides = 6; propRoots.segs = 7; propRoots.spawnProb = 0.72f;
+
+        auto& leaves = add();
+        leaves.parentStage = 1; leaves.kind = ORG_SPRAY_CLUMP; leaves.matSlot = leafSlot;
+        leaves.count = 2; leaves.whorls = 3; leaves.startT = 0.35f; leaves.endT = 1.0f;
+        leaves.length = 2.05f; leaves.baseRadius = 1.10f; leaves.vCrease = 0.24f;
+
+    } else if (f == FORM_WEEPING_WILLOW) {
+        dna.label = "Weeping Veil-Willow";
+        dna.tier = 0;
+        auto& trunk = add();
+        trunk.parentStage = -1; trunk.matSlot = barkSlot; trunk.count = 1; trunk.sides = 9; trunk.segs = 9;
+        trunk.length = 6.2f; trunk.baseRadius = 0.42f; trunk.tipRadius = 0.18f;
+        trunk.baseFlare = 0.65f; trunk.gravitropism = 0.78f; trunk.gnarl = 0.32f;
+        trunk.ribCount = 6.0f; trunk.ribAmp = 0.08f;
+
+        auto& archLimbs = add();
+        archLimbs.parentStage = 0; archLimbs.matSlot = barkSlot; archLimbs.count = 5; archLimbs.whorls = 2;
+        archLimbs.startT = 0.62f; archLimbs.endT = 0.98f; archLimbs.pitchBase = 0.72f; archLimbs.pitchEnd = 0.42f;
+        archLimbs.length = 4.6f; archLimbs.baseRadius = 0.14f; archLimbs.tipRadius = 0.03f;
+        archLimbs.gravitropism = -0.25f; archLimbs.tipUpturn = -0.45f; archLimbs.gnarl = 0.25f;
+        archLimbs.sides = 7; archLimbs.segs = 7;
+
+        auto& whips = add();
+        whips.parentStage = 1; whips.kind = ORG_KEELED_CARD; whips.matSlot = leafSlot;
+        whips.count = 3; whips.whorls = 5; whips.startT = 0.28f; whips.endT = 1.0f;
+        whips.pitchBase = 2.15f; whips.pitchEnd = 2.35f;
+        whips.length = 4.8f; whips.baseRadius = 0.34f; whips.tipRadius = 0.14f;
+        whips.vCrease = 0.22f; whips.gravitropism = -0.98f; whips.gnarl = 0.12f; whips.segs = 7;
+
+        auto& crownCap = add();
+        crownCap.parentStage = 1; crownCap.kind = ORG_SPRAY_CLUMP; crownCap.matSlot = leafSlot;
+        crownCap.count = 2; crownCap.whorls = 2; crownCap.startT = 0.25f; crownCap.endT = 0.80f;
+        crownCap.length = 1.35f; crownCap.baseRadius = 0.65f;
+
+    } else if (f == FORM_BAMBOO_GROVE) {
+        dna.label = "Segmented Bamboo Grove";
+        dna.tier = 1;
+        auto& culms = add();
+        culms.parentStage = -1; culms.matSlot = 7; culms.uvMode = 2;
+        culms.count = 9; culms.groundSpread = 1.45f; culms.sides = 8; culms.segs = 14;
+        culms.length = rng.range(7.8f, 9.6f); culms.baseRadius = 0.095f; culms.tipRadius = 0.025f;
+        culms.nodePinch = 0.24f; culms.nodeFreq = 12.0f;
+        culms.pitchBase = 0.12f; culms.gravitropism = 0.72f; culms.tipUpturn = -0.32f; culms.gnarl = 0.14f;
+
+        auto& twigs = add();
+        twigs.parentStage = 0; twigs.matSlot = 7; twigs.uvMode = 2;
+        twigs.count = 2; twigs.whorls = 6; twigs.startT = 0.42f; twigs.endT = 0.96f;
+        twigs.divAngle = 3.14159f; twigs.pitchBase = 0.65f; twigs.pitchEnd = 0.45f;
+        twigs.length = 1.25f; twigs.baseRadius = 0.018f; twigs.tipRadius = 0.006f;
+        twigs.gravitropism = -0.15f; twigs.sides = 4; twigs.segs = 3;
+
+        auto& blades = add();
+        blades.parentStage = 1; blades.kind = ORG_KEELED_CARD; blades.matSlot = leafSlot;
+        blades.count = 3; blades.whorls = 2; blades.startT = 0.35f; blades.endT = 1.0f;
+        blades.length = 1.05f; blades.baseRadius = 0.24f; blades.tipRadius = 0.05f;
+        blades.vCrease = 0.26f; blades.gravitropism = -0.35f; blades.segs = 4;
+
+    } else if (f == FORM_PINNATE_PALM) {
+        dna.label = "3D Pinnate Date Palm";
+        dna.tier = 0;
+        auto& trunk = add();
+        trunk.parentStage = -1; trunk.matSlot = barkSlot; trunk.count = 1; trunk.sides = 8; trunk.segs = 11;
+        trunk.length = rng.range(8.0f, 9.8f); trunk.baseRadius = 0.34f; trunk.tipRadius = 0.16f;
+        trunk.nodePinch = 0.14f; trunk.nodeFreq = 18.0f; trunk.baseFlare = 0.45f;
+        trunk.pitchBase = 0.24f; trunk.gravitropism = 0.55f; trunk.tipUpturn = 0.45f; trunk.gnarl = 0.20f;
+
+        auto& rachis = add();
+        rachis.parentStage = 0; rachis.matSlot = leafSlot; rachis.uvMode = 2;
+        rachis.count = 8; rachis.whorls = 2; rachis.startT = 0.94f; rachis.endT = 1.0f;
+        rachis.divAngle = 0.0f; rachis.pitchBase = 1.32f; rachis.pitchEnd = 0.72f;
+        rachis.length = 4.2f; rachis.baseRadius = 0.055f; rachis.tipRadius = 0.012f;
+        rachis.gravitropism = -0.82f; rachis.tipUpturn = -0.65f; rachis.sides = 5; rachis.segs = 8;
+
+        auto& leaflets = add();
+        leaflets.parentStage = 1; leaflets.matSlot = leafSlot; leaflets.uvMode = 2;
+        leaflets.count = 2; leaflets.whorls = 12; leaflets.startT = 0.14f; leaflets.endT = 0.96f;
+        leaflets.divAngle = 3.14159f; leaflets.pitchBase = 1.05f; leaflets.pitchEnd = 0.45f;
+        leaflets.envPeakT = 0.42f; leaflets.envSharp = 1.1f;
+        leaflets.length = 1.12f; leaflets.baseRadius = 0.115f; leaflets.tipRadius = 0.008f;
+        leaflets.flatness = 0.12f; leaflets.vCrease = 0.36f; leaflets.gravitropism = -0.65f;
+        leaflets.sides = 5; leaflets.segs = 3;
+
+    } else if (f == FORM_CACTUS_CLADODE) {
+        dna.label = "Saguaro & Prickly-Pear";
+        dna.tier = 1;
+        auto& col = add();
+        col.parentStage = -1; col.matSlot = 7; col.uvMode = 2; col.count = 1; col.sides = 14; col.segs = 10;
+        col.length = 5.6f; col.baseRadius = 0.34f; col.tipRadius = 0.26f;
+        col.ribCount = 12.0f; col.ribAmp = 0.18f; col.bulgePos = 0.55f; col.bulgeAmp = 0.12f;
+        col.gravitropism = 0.98f; col.gnarl = 0.05f;
+
+        auto& arms = add();
+        arms.parentStage = 0; arms.matSlot = 7; arms.uvMode = 2;
+        arms.count = 2; arms.whorls = 2; arms.startT = 0.38f; arms.endT = 0.62f;
+        arms.pitchBase = 1.48f; arms.pitchEnd = 1.38f;
+        arms.length = 2.6f; arms.baseRadius = 0.21f; arms.tipRadius = 0.18f;
+        arms.ribCount = 10.0f; arms.ribAmp = 0.16f; arms.gravitropism = 0.55f; arms.tipUpturn = 2.65f;
+        arms.sides = 12; arms.segs = 8;
+
+        auto& pads = add();
+        pads.parentStage = -1; pads.matSlot = 7; pads.uvMode = 2;
+        pads.count = 4; pads.groundSpread = 0.95f; pads.recurseMax = 1; pads.recurseDecay = 0.78f;
+        pads.pitchBase = 0.42f; pads.length = 1.15f; pads.baseRadius = 0.30f; pads.tipRadius = 0.34f;
+        pads.flatness = 0.24f; pads.bulgePos = 0.58f; pads.bulgeAmp = 0.48f;
+        pads.gravitropism = 0.62f; pads.sides = 10; pads.segs = 6;
+
+        auto& blooms = add();
+        blooms.parentStage = 0; blooms.matSlot = accentSlot; blooms.uvMode = 1;
+        blooms.count = 5; blooms.whorls = 1; blooms.startT = 0.97f; blooms.endT = 1.0f;
+        blooms.divAngle = 0.0f; blooms.pitchBase = 0.48f;
+        blooms.length = 0.42f; blooms.baseRadius = 0.08f; blooms.tipRadius = 0.26f;
+        blooms.bellFlare = 0.72f; blooms.vCrease = -0.35f; blooms.ribCount = 7.0f; blooms.ribAmp = 0.12f;
+        blooms.sides = 12; blooms.segs = 5;
+
+    } else if (f == FORM_LOTUS_SHRUB) {
+        dna.label = "3D Lotus Agave & Bush";
+        dna.tier = 1;
+        auto& lotus = add();
+        lotus.parentStage = -1; lotus.matSlot = 7; lotus.uvMode = 2;
+        lotus.count = 9; lotus.whorls = 3; lotus.startT = 0.0f; lotus.endT = 0.5f;
+        lotus.pitchBase = 1.18f; lotus.pitchEnd = 0.36f;
+        lotus.length = 1.45f; lotus.baseRadius = 0.24f; lotus.tipRadius = 0.02f;
+        lotus.flatness = 0.26f; lotus.vCrease = -0.28f; lotus.bulgePos = 0.42f; lotus.bulgeAmp = 0.28f;
+        lotus.gravitropism = 0.35f; lotus.tipUpturn = 0.35f; lotus.sides = 8; lotus.segs = 6;
+
+        auto& wood = add();
+        wood.parentStage = -1; wood.matSlot = barkSlot;
+        wood.count = 5; wood.groundSpread = 0.55f; wood.recurseMax = 2; wood.recurseDecay = 0.65f;
+        wood.pitchBase = 0.55f; wood.length = 1.85f; wood.baseRadius = 0.06f; wood.tipRadius = 0.015f;
+        wood.gravitropism = 0.42f; wood.gnarl = 0.38f; wood.sides = 6; wood.segs = 5;
+
+        auto& bushLeaves = add();
+        bushLeaves.parentStage = 1; bushLeaves.kind = ORG_SPRAY_CLUMP; bushLeaves.matSlot = leafSlot;
+        bushLeaves.count = 2; bushLeaves.whorls = 2; bushLeaves.startT = 0.45f; bushLeaves.endT = 1.0f;
+        bushLeaves.length = 0.72f; bushLeaves.baseRadius = 0.38f;
+
+        auto& bushBlooms = add();
+        bushBlooms.parentStage = 1; bushBlooms.matSlot = accentSlot; bushBlooms.uvMode = 1;
+        bushBlooms.count = 2; bushBlooms.whorls = 2; bushBlooms.startT = 0.70f; bushBlooms.endT = 1.0f;
+        bushBlooms.length = 0.26f; bushBlooms.baseRadius = 0.04f; bushBlooms.tipRadius = 0.18f;
+        bushBlooms.bellFlare = 0.65f; bushBlooms.vCrease = -0.35f; bushBlooms.ribCount = 5.0f; bushBlooms.ribAmp = 0.14f;
+        bushBlooms.sides = 10; bushBlooms.segs = 4; bushBlooms.spawnProb = 0.72f;
+
+    } else if (f == FORM_FERN_FIDDLEHEAD) {
+        dna.label = "3D Pinnate Fern & Fiddleheads";
+        dna.tier = 2;
+        auto& rachis = add();
+        rachis.parentStage = -1; rachis.matSlot = 7; rachis.uvMode = 2;
+        rachis.count = 9; rachis.whorls = 2; rachis.pitchBase = 0.92f; rachis.pitchEnd = 0.52f;
+        rachis.length = 2.05f; rachis.baseRadius = 0.032f; rachis.tipRadius = 0.008f;
+        rachis.gravitropism = -0.38f; rachis.tipUpturn = -0.25f; rachis.sides = 5; rachis.segs = 8;
+
+        auto& pinnae = add();
+        pinnae.parentStage = 0; pinnae.matSlot = 7; pinnae.uvMode = 2;
+        pinnae.count = 2; pinnae.whorls = 12; pinnae.startT = 0.14f; pinnae.endT = 0.95f;
+        pinnae.divAngle = 3.14159f; pinnae.pitchBase = 1.15f; pinnae.pitchEnd = 0.48f;
+        pinnae.envPeakT = 0.38f; pinnae.envSharp = 1.2f;
+        pinnae.length = 0.42f; pinnae.baseRadius = 0.068f; pinnae.tipRadius = 0.008f;
+        pinnae.flatness = 0.10f; pinnae.vCrease = 0.28f; pinnae.gravitropism = -0.18f;
+        pinnae.sides = 6; pinnae.segs = 3;
+
+        auto& fiddle = add();
+        fiddle.parentStage = -1; fiddle.matSlot = 7; fiddle.uvMode = 2;
+        fiddle.count = 5; fiddle.groundSpread = 0.24f; fiddle.pitchBase = 0.20f;
+        fiddle.length = 1.65f; fiddle.baseRadius = 0.062f; fiddle.tipRadius = 0.018f;
+        fiddle.curlRate = 6.5f; fiddle.gravitropism = 0.55f; fiddle.sides = 7; fiddle.segs = 14;
+
+    } else if (f == FORM_CATTAIL_GRASS) {
+        dna.label = "Cattail Reeds & Meadow Grass";
+        dna.tier = 2;
+        auto& grass = add();
+        grass.parentStage = -1; grass.matSlot = 7; grass.uvMode = 2;
+        grass.count = 28; grass.groundSpread = 0.72f; grass.pitchBase = 0.35f;
+        grass.length = 1.45f; grass.baseRadius = 0.042f; grass.tipRadius = 0.004f;
+        grass.flatness = 0.08f; grass.vCrease = 0.32f; grass.gravitropism = -0.35f; grass.gnarl = 0.18f;
+        grass.sides = 6; grass.segs = 6;
+
+        auto& reeds = add();
+        reeds.parentStage = -1; reeds.matSlot = 7; reeds.uvMode = 2;
+        reeds.count = 9; reeds.groundSpread = 0.58f; reeds.pitchBase = 0.09f;
+        reeds.length = 2.55f; reeds.baseRadius = 0.026f; reeds.tipRadius = 0.012f;
+        reeds.gravitropism = 0.94f; reeds.gnarl = 0.08f; reeds.sides = 6; reeds.segs = 6;
+
+        auto& spike = add();
+        spike.parentStage = 1; spike.matSlot = barkSlot;
+        spike.count = 1; spike.whorls = 1; spike.startT = 0.72f; spike.endT = 0.72f;
+        spike.pitchBase = 0.02f; spike.length = 0.46f; spike.baseRadius = 0.052f; spike.tipRadius = 0.042f;
+        spike.bulgePos = 0.50f; spike.bulgeAmp = 0.45f; spike.gravitropism = 0.96f;
+        spike.sides = 8; spike.segs = 6;
+
+    } else if (f == FORM_WILDFLOWER_TRIO) {
+        dna.label = "3D Wildflower Meadow";
+        dna.tier = 2;
+        auto& basal = add();
+        basal.parentStage = -1; basal.matSlot = 7; basal.uvMode = 2;
+        basal.count = 10; basal.groundSpread = 0.55f; basal.pitchBase = 0.95f;
+        basal.length = 0.72f; basal.baseRadius = 0.095f; basal.tipRadius = 0.012f;
+        basal.flatness = 0.12f; basal.vCrease = -0.22f; basal.gravitropism = -0.22f;
+        basal.sides = 6; basal.segs = 4;
+
+        auto& stems = add();
+        stems.parentStage = -1; stems.matSlot = 7; stems.uvMode = 2;
+        stems.count = 7; stems.groundSpread = 0.62f; stems.pitchBase = 0.24f;
+        stems.length = 1.65f; stems.baseRadius = 0.024f; stems.tipRadius = 0.014f;
+        stems.gravitropism = 0.72f; stems.gnarl = 0.22f; stems.sides = 6; stems.segs = 6;
+
+        auto& trumpet = add();
+        trumpet.parentStage = 1; trumpet.matSlot = accentSlot; trumpet.uvMode = 1;
+        trumpet.count = 1; trumpet.whorls = 1; trumpet.startT = 0.98f; trumpet.endT = 1.0f;
+        trumpet.pitchBase = 0.35f; trumpet.length = 0.44f; trumpet.baseRadius = 0.05f; trumpet.tipRadius = 0.32f;
+        trumpet.bellFlare = 0.85f; trumpet.vCrease = -0.45f; trumpet.ribCount = 6.0f; trumpet.ribAmp = 0.16f;
+        trumpet.sides = 14; trumpet.segs = 6; trumpet.emissive = biolum * 0.7f;
+
+        auto& petals = add();
+        petals.parentStage = 1; petals.matSlot = accentSlot; petals.uvMode = 1;
+        petals.count = 7; petals.whorls = 2; petals.startT = 0.72f; petals.endT = 0.92f;
+        petals.divAngle = 0.0f; petals.pitchBase = 1.05f; petals.pitchEnd = 0.75f;
+        petals.length = 0.28f; petals.baseRadius = 0.065f; petals.tipRadius = 0.018f;
+        petals.flatness = 0.12f; petals.vCrease = -0.32f; petals.bulgePos = 0.55f; petals.bulgeAmp = 0.35f;
+        petals.sides = 6; petals.segs = 4; petals.spawnProb = 0.65f;
+
+    } else if (f == FORM_XENO_BIOLUM) {
+        dna.label = "Extrapolated Xeno-Lantern Flora";
+        dna.tier = 0;
+        float glow = std::max(biolum, 0.75f);
+        auto& stalk = add();
+        stalk.parentStage = -1; stalk.matSlot = barkSlot; stalk.count = 2; stalk.sides = 10; stalk.segs = 10;
+        stalk.length = 6.8f; stalk.baseRadius = 0.30f; stalk.tipRadius = 0.14f;
+        stalk.braidTwist = 2.0f; stalk.ribCount = 8.0f; stalk.ribAmp = 0.14f;
+        stalk.baseFlare = 0.55f; stalk.gravitropism = 0.72f; stalk.gnarl = 0.32f; stalk.divAngle = 0.0f;
+
+        auto& cap = add();
+        cap.parentStage = 0; cap.matSlot = exoticSlot; cap.uvMode = 1;
+        cap.count = 1; cap.whorls = 1; cap.startT = 0.98f; cap.endT = 1.0f;
+        cap.pitchBase = 0.08f; cap.length = 1.65f; cap.baseRadius = 0.22f; cap.tipRadius = 2.35f;
+        cap.bellFlare = rng.chance(0.5f) ? 0.95f : -0.82f; // Dome umbrella OR fluted goblet pitcher!
+        cap.ribCount = 18.0f; cap.ribAmp = 0.12f; cap.sides = 20; cap.segs = 7; cap.emissive = glow * 0.85f;
+
+        auto& coral = add();
+        coral.parentStage = 0; coral.matSlot = exoticSlot; coral.uvMode = 2;
+        coral.count = 3; coral.whorls = 2; coral.recurseMax = 1; coral.recurseDecay = 0.68f;
+        coral.startT = 0.48f; coral.endT = 0.86f; coral.pitchBase = 0.92f; coral.pitchEnd = 0.62f;
+        coral.length = 2.15f; coral.baseRadius = 0.11f; coral.tipRadius = 0.045f;
+        coral.ribCount = 6.0f; coral.ribAmp = 0.14f; coral.gravitropism = 0.45f; coral.gnarl = 0.35f;
+        coral.sides = 7; coral.segs = 5; coral.emissive = glow * 0.45f;
+
+        auto& tendrils = add();
+        tendrils.parentStage = 2; tendrils.matSlot = accentSlot; tendrils.uvMode = 2;
+        tendrils.count = 1; tendrils.whorls = 2; tendrils.startT = 0.55f; tendrils.endT = 1.0f;
+        tendrils.pitchBase = 1.57f; tendrils.length = 1.85f; tendrils.baseRadius = 0.018f; tendrils.tipRadius = 0.012f;
+        tendrils.gravitropism = -1.0f; tendrils.dropToGround = 0.0f; tendrils.sides = 5; tendrils.segs = 4;
+
+        auto& lanterns = add();
+        lanterns.parentStage = 3; lanterns.matSlot = accentSlot; lanterns.uvMode = 1;
+        lanterns.count = 1; lanterns.whorls = 1; lanterns.startT = 0.96f; lanterns.endT = 1.0f;
+        lanterns.pitchBase = 0.02f; lanterns.length = 0.48f; lanterns.baseRadius = 0.04f; lanterns.tipRadius = 0.04f;
+        lanterns.bulgePos = 0.52f; lanterns.bulgeAmp = 3.2f; lanterns.ribCount = 6.0f; lanterns.ribAmp = 0.16f;
+        lanterns.gravitropism = -1.0f; lanterns.sides = 8; lanterns.segs = 5; lanterns.emissive = glow;
+
+    } else {
+        // FORM_CRYSTAL_GEODE: Flat-faceted prismatic mineral / ice crystal cluster
+        dna.label = (phys.insolation < 0.25f) ? "Cryo Ice-Spire Cluster" : "Faceted Mineral Geode";
+        dna.tier = 3;
+        dna.windSway = 0.0f;
+        auto& prisms = add();
+        prisms.parentStage = -1; prisms.kind = ORG_CRYSTAL_PRISM; prisms.matSlot = leafSlot;
+        prisms.count = 7; prisms.groundSpread = 0.48f; prisms.pitchBase = 0.42f;
+        prisms.length = 2.85f; prisms.baseRadius = 0.34f; prisms.tipRadius = 0.22f;
+        prisms.sides = 6; prisms.segs = 2; prisms.emissive = biolum * 0.65f;
+
+        auto& shards = add();
+        shards.parentStage = -1; shards.kind = ORG_CRYSTAL_PRISM; shards.matSlot = accentSlot;
+        shards.count = 9; shards.groundSpread = 0.72f; shards.pitchBase = 0.85f;
+        shards.length = 1.35f; shards.baseRadius = 0.16f; shards.tipRadius = 0.10f;
+        shards.sides = 5; shards.segs = 2; shards.emissive = biolum * 0.85f;
+    }
+
+    return dna;
+}
+
+// -----------------------------------------------------------------------------
+// Unified First-Principles Planetary Synthesizer (NO Hardcoded Archetypes!)
+// Maps (seed, PlanetPhysics, optional TerrainDNA) smoothly across EVERY Earth
+// biome AND continuously extrapolates into cryogenic, twilight-xeno, volcanic,
+// and airless worlds.
+// -----------------------------------------------------------------------------
+inline PlanetGenome generate_planet_from_physics(uint64_t seed,
+                                                 const PlanetPhysics& phys,
+                                                 const TerrainDNA* overrideTerrain = nullptr,
+                                                 const std::string& customName = "",
+                                                 const std::string& customSubtitle = "") {
+    SeedRng rng(seed);
+    PlanetGenome p{};
+    p.seed    = seed;
+    p.physics = phys;
+
+    // 1. Procedural naming if not provided
+    static const char* kPre[10] = {"Aure", "Vael", "Kael", "Sol", "Nyx", "Thal", "Cinder", "Glaci", "Ophir", "Terra"};
+    static const char* kSuf[10] = {"ia", "os", "Prime", "Minor", "IV", "Reach", "Haven", "Gate", "Drift", "Spire"};
+    p.name     = customName.empty()
+               ? (std::string(kPre[rng.range_int(0, 9)]) + kSuf[rng.range_int(0, 9)])
+               : customName;
+    p.subtitle = customSubtitle;
+
+    auto norm3 = [](float v[3]) {
+        float l = std::sqrt(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+        if (l > 1e-6f) { v[0]/=l; v[1]/=l; v[2]/=l; }
+    };
+
+    // 2. TerrainDNA derived continuously from PlanetPhysics (unless caller overrides specific geological processes)
+    if (overrideTerrain) {
+        p.terrain = *overrideTerrain;
+        p.terrain.seed = seed;
+    } else {
+        TerrainDNA& t = p.terrain;
+        t.seed            = seed;
+        t.upliftAmp       = 10.0f + 26.0f * phys.tectonics;
+        t.baseFreq        = 0.0085f + 0.0065f * phys.tectonics;
+        t.warpAmp         = 0.25f + 0.75f * phys.tectonics;
+        t.ridgeWeight     = std::clamp(phys.tectonics * 0.85f, 0.08f, 0.92f);
+        t.riverDepth      = std::clamp(phys.hydrosphere * (0.25f + 0.55f * phys.tectonics), 0.0f, 0.95f);
+        t.riverFreq       = 0.0085f;
+        t.valleyPower     = (phys.insolation < 0.30f) ? 2.4f : (1.1f + 0.6f * phys.hydrosphere);
+        t.strataSteps     = (phys.hydrosphere < 0.30f && phys.tectonics > 0.40f && phys.atmosphere > 0.3f) ? 6.5f : 0.0f;
+        t.strataSharpness = 0.72f;
+        t.karstWeight     = (phys.hydrosphere > 0.65f && phys.tectonics > 0.55f && phys.insolation > 0.45f) ? 0.65f : 0.0f;
+        t.karstScale      = 0.022f;
+        t.duneAmp         = (phys.hydrosphere < 0.22f && phys.wind > 0.50f && phys.atmosphere > 0.3f) ? (4.5f + 4.0f * phys.wind) : 0.0f;
+        t.duneFreq        = 0.032f;
+        t.duneAngle       = rng.range(0.2f, 1.2f);
+        t.craterWeight    = std::clamp((1.0f - phys.atmosphere) * 0.95f + (1.0f - phys.hydrosphere) * 0.15f, 0.0f, 1.0f);
+        t.calderaRadius   = (phys.magmaHeat > 0.55f) ? 58.0f : 0.0f;
+    }
+
+    // 3. Atmosphere, sky, sun & celestial mechanics — continuous functions of atmosphere, insolation, magmaHeat, xenobiology
+    float atmo   = std::clamp(phys.atmosphere, 0.0f, 1.0f);
+    float heat   = std::clamp(phys.insolation, 0.0f, 1.0f);
+    float xeno   = std::clamp(phys.xenobiology, 0.0f, 1.0f);
+    float magma  = std::clamp(phys.magmaHeat, 0.0f, 1.0f);
+    bool  airless = (atmo < 0.12f);
+
+    float sunElev = airless ? 0.30f : (xeno > 0.55f ? 0.24f : (0.38f + 0.34f * heat));
+    float sunAz   = rng.range(0.45f, 1.05f);
+    p.sunDir[0] = std::cos(sunAz) * std::cos(sunElev);
+    p.sunDir[1] = std::sin(sunElev);
+    p.sunDir[2] = std::sin(sunAz) * std::cos(sunElev);
+    norm3(p.sunDir);
+
+    // Sun & sky Rayleigh/Mie color continuum
+    Color3 sunWarm = mix_col(Color3{0.82f, 0.92f, 1.00f}, Color3{1.00f, 0.90f, 0.72f}, heat);
+    if (magma > 0.45f) sunWarm = mix_col(sunWarm, Color3{1.00f, 0.72f, 0.42f}, magma * 0.7f);
+    if (xeno  > 0.45f) sunWarm = mix_col(sunWarm, Color3{0.80f, 0.74f, 1.00f}, xeno * 0.65f);
+    p.sunColor[0] = sunWarm.r; p.sunColor[1] = sunWarm.g; p.sunColor[2] = sunWarm.b;
+    p.sunIntensity = airless ? 4.2f : (xeno > 0.55f ? 1.85f : (2.75f + 0.85f * heat));
+
+    Color3 zenEarth = mix_col(Color3{0.10f, 0.22f, 0.48f}, Color3{0.16f, 0.40f, 0.76f}, heat);
+    Color3 horEarth = mix_col(Color3{0.68f, 0.80f, 0.94f}, Color3{0.88f, 0.78f, 0.66f}, std::max(0.0f, heat - 0.45f) * 1.6f);
+    if (phys.hydrosphere < 0.25f && heat > 0.65f) {
+        zenEarth = Color3{0.14f, 0.34f, 0.68f};
+        horEarth = Color3{0.92f, 0.74f, 0.52f};
+    }
+    if (magma > 0.45f) {
+        zenEarth = mix_col(zenEarth, Color3{0.16f, 0.14f, 0.18f}, magma * 0.85f);
+        horEarth = mix_col(horEarth, Color3{0.58f, 0.34f, 0.22f}, magma * 0.80f);
+    }
+    if (xeno > 0.40f) {
+        zenEarth = mix_col(zenEarth, Color3{0.04f, 0.03f, 0.14f}, xeno * 0.90f);
+        horEarth = mix_col(horEarth, Color3{0.20f, 0.14f, 0.34f}, xeno * 0.85f);
+    }
+    Color3 zen = scale_col(zenEarth, atmo);
+    Color3 hor = scale_col(horEarth, atmo);
+    p.skyZenith[0]  = std::max(0.002f, zen.r); p.skyZenith[1]  = std::max(0.003f, zen.g); p.skyZenith[2]  = std::max(0.006f, zen.b);
+    p.skyHorizon[0] = std::max(0.005f, hor.r); p.skyHorizon[1] = std::max(0.006f, hor.g); p.skyHorizon[2] = std::max(0.010f, hor.b);
+    p.fogColor[0]   = p.skyHorizon[0] * 0.92f; p.fogColor[1]   = p.skyHorizon[1] * 0.92f; p.fogColor[2]   = p.skyHorizon[2] * 0.92f;
+    p.atmoDensity   = atmo;
+    p.fogDensity    = airless ? 0.0f : (0.0012f + 0.0018f * atmo + 0.0008f * phys.hydrosphere);
+    p.starVisibility= airless ? 1.0f : std::clamp((1.0f - atmo) * 0.8f + xeno * 0.85f, 0.02f, 1.0f);
+
+    // Extrapolated worlds (airless, cryo, or high xenobiology) get rings & companion moons!
+    p.hasRings     = (xeno > 0.45f || airless || (heat < 0.18f && phys.gravity < 0.42f));
+    p.hasCompanion = (xeno > 0.45f || airless || (heat < 0.18f && phys.gravity < 0.42f));
+    p.ringTilt     = rng.range(0.18f, 0.44f);
+    p.ringColor[0] = 0.78f; p.ringColor[1] = 0.76f; p.ringColor[2] = 0.82f;
+    p.companionDir[0] = -0.34f; p.companionDir[1] = 0.32f; p.companionDir[2] = -0.88f; norm3(p.companionDir);
+    p.companionColor[0] = (xeno > 0.5f) ? 0.42f : 0.32f;
+    p.companionColor[1] = (xeno > 0.5f) ? 0.66f : 0.54f;
+    p.companionColor[2] = 0.88f;
+    p.companionRadius   = 0.13f;
+
+    // 4. Liquid chemistry: clear ocean, emerald karst river, turquoise lagoon, frozen ice, or molten lava
+    if (magma > 0.55f) {
+        p.hasLiquid = true; p.liquidLevel = -2.2f;
+        p.liquidColor[0] = 1.0f; p.liquidColor[1] = 0.30f; p.liquidColor[2] = 0.04f;
+        p.liquidEmissive = 1.35f; p.liquidRough = 0.20f;
+    } else if (phys.hydrosphere > 0.24f && atmo > 0.18f) {
+        p.hasLiquid = true;
+        p.liquidLevel = -4.2f + 4.4f * phys.hydrosphere;
+        if (heat < 0.22f) {
+            p.liquidColor[0] = 0.24f; p.liquidColor[1] = 0.48f; p.liquidColor[2] = 0.68f;
+            p.liquidRough = 0.14f;
+        } else if (p.terrain.karstWeight > 0.35f) {
+            p.liquidColor[0] = 0.05f; p.liquidColor[1] = 0.32f; p.liquidColor[2] = 0.26f; // jade/emerald karst river
+            p.liquidRough = 0.06f;
+        } else if (heat > 0.65f) {
+            p.liquidColor[0] = 0.04f; p.liquidColor[1] = 0.42f; p.liquidColor[2] = 0.50f; // turquoise tropical lagoon
+            p.liquidRough = 0.05f;
+        } else {
+            p.liquidColor[0] = 0.06f; p.liquidColor[1] = 0.24f; p.liquidColor[2] = 0.38f;
+            p.liquidRough = 0.06f;
+        }
+        p.liquidEmissive = (xeno > 0.55f) ? 0.10f : 0.0f;
+    } else if (p.terrain.duneAmp > 2.5f && phys.hydrosphere > 0.10f) {
+        // Desert oasis pool tucked into low dune hollows!
+        p.hasLiquid = true; p.liquidLevel = -2.8f;
+        p.liquidColor[0] = 0.05f; p.liquidColor[1] = 0.36f; p.liquidColor[2] = 0.40f;
+        p.liquidRough = 0.05f;
+    }
+
+    // 5. All 10 GPU PBR Material & Foliage Genomes driven continuously by PlanetPhysics + TerrainDNA!
+    bool exotic = (xeno > 0.45f);
+    int rockFam = (p.terrain.strataSteps > 1.5f) ? MFAM_ROCK_STRATIFIED
+                : ((magma > 0.45f || airless) ? MFAM_ROCK_FRACTURE
+                : (p.terrain.karstWeight > 0.30f ? MFAM_ROCK_STRATIFIED : MFAM_ROCK_CRYSTAL));
+    p.surfaceMats[0] = generate_rock_mineral_genome(rng.next_u64(), rockFam, &p.matLabels[0]);
+    p.surfaceMats[1] = generate_rock_mineral_genome(rng.next_u64(), MFAM_MINERAL_ORE, &p.matLabels[1]);
+
+    // Continuous geological rock tinting
+    if (p.terrain.strataSteps > 1.5f && heat > 0.55f) {
+        // Red Navajo sandstone mesas
+        p.surfaceMats[0].colA[0]=0.58f; p.surfaceMats[0].colA[1]=0.26f; p.surfaceMats[0].colA[2]=0.14f;
+        p.surfaceMats[0].colB[0]=0.40f; p.surfaceMats[0].colB[1]=0.18f; p.surfaceMats[0].colB[2]=0.10f;
+        p.surfaceMats[0].colC[0]=0.74f; p.surfaceMats[0].colC[1]=0.48f; p.surfaceMats[0].colC[2]=0.28f;
+    } else if (p.terrain.karstWeight > 0.30f && !exotic) {
+        // Pale grey-ivory Guilin limestone karst
+        p.surfaceMats[0].colA[0]=0.50f; p.surfaceMats[0].colA[1]=0.52f; p.surfaceMats[0].colA[2]=0.48f;
+        p.surfaceMats[0].colB[0]=0.34f; p.surfaceMats[0].colB[1]=0.36f; p.surfaceMats[0].colB[2]=0.33f;
+    } else if (magma > 0.45f) {
+        // Dark Icelandic basalt + sulfur/pyrite ore
+        p.surfaceMats[0].colA[0]=0.13f; p.surfaceMats[0].colA[1]=0.13f; p.surfaceMats[0].colA[2]=0.15f;
+        p.surfaceMats[0].colB[0]=0.22f; p.surfaceMats[0].colB[1]=0.21f; p.surfaceMats[0].colB[2]=0.22f;
+        p.surfaceMats[1].colC[0]=0.88f; p.surfaceMats[1].colC[1]=0.74f; p.surfaceMats[1].colC[2]=0.18f;
+    } else if (exotic) {
+        // Indigo-slate xeno bedrock + glowing cyan/violet veins
+        p.surfaceMats[0].colA[0]=0.16f; p.surfaceMats[0].colA[1]=0.14f; p.surfaceMats[0].colA[2]=0.26f;
+        p.surfaceMats[0].colB[0]=0.26f; p.surfaceMats[0].colB[1]=0.20f; p.surfaceMats[0].colB[2]=0.38f;
+        p.surfaceMats[1].colC[0]=0.24f; p.surfaceMats[1].colC[1]=0.88f; p.surfaceMats[1].colC[2]=0.94f;
+        p.surfaceMats[1].colC[3]=0.72f; p.surfaceMats[1].flags = 3u;
+    } else if (airless) {
+        p.surfaceMats[0].colA[0]=0.30f; p.surfaceMats[0].colA[1]=0.30f; p.surfaceMats[0].colA[2]=0.31f;
+        p.surfaceMats[0].colB[0]=0.44f; p.surfaceMats[0].colB[1]=0.43f; p.surfaceMats[0].colB[2]=0.42f;
+        p.surfaceMats[1].colC[0]=0.84f; p.surfaceMats[1].colC[1]=0.76f; p.surfaceMats[1].colC[2]=0.58f;
+        p.surfaceMats[1].pbr[3]=0.94f;
+    } else if (heat < 0.24f) {
+        p.surfaceMats[0].colA[0]=0.28f; p.surfaceMats[0].colA[1]=0.34f; p.surfaceMats[0].colA[2]=0.42f;
+        p.surfaceMats[0].colB[0]=0.44f; p.surfaceMats[0].colB[1]=0.52f; p.surfaceMats[0].colB[2]=0.62f;
+    }
+
+    // Lowland soil/sand/turf (slot 2) & highland alpine snow/frost/ash/sand (slot 3)
+    int lowSoilFam = (heat < 0.22f) ? MFAM_ICE_FROST
+                   : ((phys.hydrosphere < 0.25f || airless || magma > 0.45f) ? MFAM_SOIL_RIPPLED
+                   : MFAM_SOIL_ORGANIC);
+    int hiSoilFam  = (heat < 0.42f) ? MFAM_ICE_FROST
+                   : (phys.hydrosphere < 0.28f ? MFAM_SOIL_CRACKED : MFAM_SOIL_ORGANIC);
+    p.surfaceMats[2] = generate_soil_dirt_genome(rng.next_u64(), lowSoilFam, &p.matLabels[2]);
+    p.surfaceMats[3] = generate_soil_dirt_genome(rng.next_u64(), hiSoilFam,  &p.matLabels[3]);
+
+    if (lowSoilFam == MFAM_SOIL_ORGANIC && !exotic) {
+        float lush = std::clamp(phys.hydrosphere, 0.2f, 1.0f);
+        p.surfaceMats[2].colA[0]=0.18f; p.surfaceMats[2].colA[1]=0.26f; p.surfaceMats[2].colA[2]=0.11f;
+        p.surfaceMats[2].colB[0]=0.24f; p.surfaceMats[2].colB[1]=0.19f; p.surfaceMats[2].colB[2]=0.11f;
+        p.surfaceMats[2].colC[0]=0.14f; p.surfaceMats[2].colC[1]=0.30f + 0.14f * lush; p.surfaceMats[2].colC[2]=0.12f;
+        p.surfaceMats[2].veins[2]=0.74f;
+    } else if (p.terrain.duneAmp > 2.0f) {
+        // Golden silky Sahara silica dunes (wind-rippled, minimal pebbles)!
+        p.surfaceMats[2].colA[0]=0.86f; p.surfaceMats[2].colA[1]=0.68f; p.surfaceMats[2].colA[2]=0.42f;
+        p.surfaceMats[2].colB[0]=0.74f; p.surfaceMats[2].colB[1]=0.55f; p.surfaceMats[2].colB[2]=0.32f;
+        p.surfaceMats[2].structure[3] = 0.03f; p.surfaceMats[2].micro[2] = 1.35f; p.surfaceMats[2].pbr[0] = 0.72f;
+        p.surfaceMats[3].colA[0]=0.80f; p.surfaceMats[3].colA[1]=0.60f; p.surfaceMats[3].colA[2]=0.36f;
+        p.surfaceMats[3].structure[3] = 0.03f; p.surfaceMats[3].micro[2] = 1.35f;
+    } else if (p.terrain.strataSteps > 1.5f && heat > 0.55f) {
+        // Terracotta desert floor
+        p.surfaceMats[2].colA[0]=0.68f; p.surfaceMats[2].colA[1]=0.44f; p.surfaceMats[2].colA[2]=0.26f;
+        p.surfaceMats[2].colB[0]=0.52f; p.surfaceMats[2].colB[1]=0.32f; p.surfaceMats[2].colB[2]=0.18f;
+        p.surfaceMats[3].colA[0]=0.60f; p.surfaceMats[3].colA[1]=0.34f; p.surfaceMats[3].colA[2]=0.20f;
+    } else if (magma > 0.45f) {
+        // Dark volcanic tephra & mossy highlands (Iceland!)
+        p.surfaceMats[2].colA[0]=0.16f; p.surfaceMats[2].colA[1]=0.15f; p.surfaceMats[2].colA[2]=0.16f;
+        p.surfaceMats[2].colB[0]=0.24f; p.surfaceMats[2].colB[1]=0.22f; p.surfaceMats[2].colB[2]=0.20f;
+        p.surfaceMats[3].colA[0]=0.22f; p.surfaceMats[3].colA[1]=0.28f; p.surfaceMats[3].colA[2]=0.15f;
+        p.surfaceMats[3].colC[0]=0.30f; p.surfaceMats[3].colC[1]=0.38f; p.surfaceMats[3].colC[2]=0.18f;
+    } else if (airless) {
+        p.surfaceMats[2].colA[0]=0.40f; p.surfaceMats[2].colA[1]=0.39f; p.surfaceMats[2].colA[2]=0.38f;
+        p.surfaceMats[2].colB[0]=0.28f; p.surfaceMats[2].colB[1]=0.27f; p.surfaceMats[2].colB[2]=0.27f;
+        p.surfaceMats[3].colA[0]=0.50f; p.surfaceMats[3].colA[1]=0.49f; p.surfaceMats[3].colA[2]=0.47f;
+    } else if (exotic) {
+        p.surfaceMats[2].colA[0]=0.14f; p.surfaceMats[2].colA[1]=0.12f; p.surfaceMats[2].colA[2]=0.24f;
+        p.surfaceMats[2].colC[0]=0.12f; p.surfaceMats[2].colC[1]=0.52f; p.surfaceMats[2].colC[2]=0.58f;
+        p.surfaceMats[2].colC[3]=0.42f; p.surfaceMats[2].flags = 1u;
+    }
+
+    // Crisp alpine snowline when cold/alpine
+    if (hiSoilFam == MFAM_ICE_FROST) {
+        p.surfaceMats[3].colA[0]=0.86f; p.surfaceMats[3].colA[1]=0.92f; p.surfaceMats[3].colA[2]=0.98f;
+        p.surfaceMats[3].colB[0]=0.58f; p.surfaceMats[3].colB[1]=0.74f; p.surfaceMats[3].colB[2]=0.90f;
+        p.surfaceMats[3].colC[0]=0.94f; p.surfaceMats[3].colC[1]=0.97f; p.surfaceMats[3].colC[2]=1.00f;
+        p.highlandStart = (heat < 0.22f) ? -6.0f : 9.0f;
+        p.highlandSpan  = (heat < 0.22f) ? 10.0f : 12.0f;
+    } else {
+        p.highlandStart = 60.0f; // Warm/arid/tropical/volcanic: no alpine snowline
+        p.highlandSpan  = 18.0f;
+    }
+    p.rockSlopeThresh = (p.terrain.karstWeight > 0.30f || p.terrain.strataSteps > 1.5f) ? 0.84f : 0.77f;
+
+    // Bark, wood & 4 foliage/blossom/cap slots
+    p.surfaceMats[4] = generate_bark_or_wood_genome(rng.next_u64(), false, exotic, &p.matLabels[4]);
+    p.surfaceMats[5] = generate_bark_or_wood_genome(rng.next_u64(), true,  exotic, &p.matLabels[5]);
+
+    int mainLeafFam = (airless || (heat < 0.16f && phys.hydrosphere < 0.35f)) ? FFAM_SUCCULENT_RIB
+                    : ((heat < 0.44f && !exotic) ? FFAM_CONIFER_NEEDLES : FFAM_BROADLEAF_SPRAY);
+    int subLeafFam  = (phys.hydrosphere < 0.25f) ? FFAM_SUCCULENT_RIB : FFAM_PALM_FERN_FROND;
+    p.foliageMats[0] = generate_foliage_genome(rng.next_u64(), mainLeafFam,        exotic, &p.matLabels[6]);
+    p.foliageMats[1] = generate_foliage_genome(rng.next_u64(), subLeafFam,         exotic, &p.matLabels[7]);
+    p.foliageMats[2] = generate_foliage_genome(rng.next_u64(), FFAM_FLOWER_BLOSSOM,exotic, &p.matLabels[8]);
+    p.foliageMats[3] = generate_foliage_genome(rng.next_u64(), FFAM_MUSHROOM_CAP,  exotic, &p.matLabels[9]);
+
+    if (!exotic && mainLeafFam != FFAM_SUCCULENT_RIB) {
+        // Keep Earth chlorophyll grounded & rich!
+        float gHue = (heat < 0.42f) ? 0.36f : ((heat > 0.68f) ? 0.28f : 0.31f);
+        Color3 c0 = hsv_to_rgb(gHue, 0.54f, 0.30f);
+        Color3 c1 = hsv_to_rgb(gHue - 0.04f, 0.58f, 0.48f);
+        p.foliageMats[0].colBase[0]=c0.r; p.foliageMats[0].colBase[1]=c0.g; p.foliageMats[0].colBase[2]=c0.b;
+        p.foliageMats[0].colTip[0] =c1.r; p.foliageMats[0].colTip[1] =c1.g; p.foliageMats[0].colTip[2] =c1.b;
+        p.foliageMats[1].colBase[0]=c0.r * 0.9f; p.foliageMats[1].colBase[1]=std::min(1.0f, c0.g * 1.15f); p.foliageMats[1].colBase[2]=c0.b * 0.9f;
+        p.foliageMats[1].colTip[0] =c1.r; p.foliageMats[1].colTip[1] =std::min(1.0f, c1.g * 1.12f); p.foliageMats[1].colTip[2] =c1.b;
+    } else if (airless || heat < 0.16f) {
+        // Ice-blue or smoky-quartz crystal prisms
+        p.foliageMats[0].colBase[0] = airless ? 0.36f : 0.48f;
+        p.foliageMats[0].colBase[1] = airless ? 0.42f : 0.78f;
+        p.foliageMats[0].colBase[2] = airless ? 0.50f : 0.96f;
+        p.foliageMats[0].colTip[0]  = airless ? 0.74f : 0.86f;
+        p.foliageMats[0].colTip[1]  = airless ? 0.78f : 0.95f;
+        p.foliageMats[0].colTip[2]  = airless ? 0.86f : 1.00f;
+        p.foliageMats[0].flags      = 2u;
+    }
+
+    // 6. Evolve complete BotanyDNA ecosystem continuously from PlanetPhysics!
+    float biolum = exotic ? 0.85f : (magma > 0.55f ? 0.35f : 0.0f);
+    if (airless) {
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CRYSTAL_GEODE, 4, 6, 8, 9, 0.05f));
+        p.floraDensity = 0.18f; p.boulderDensity = 1.65f;
+    } else if (heat < 0.18f) {
+        // Cryogenic glacier & ice-spire moon
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CRYSTAL_GEODE, 4, 6, 8, 9, 0.18f));
+        if (phys.hydrosphere > 0.35f) {
+            p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CONIFER_SPIRE, 4, 6, 8, 9, 0.0f));
+        }
+        p.floraDensity = 0.42f; p.boulderDensity = 1.25f;
+    } else if (exotic) {
+        // Extrapolated Twilight Bioluminescent Xeno-World
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_XENO_BIOLUM,    4, 6, 8, 9, biolum));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_WEEPING_WILLOW, 4, 9, 8, 9, biolum * 0.7f));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_WILDFLOWER_TRIO,4, 7, 8, 9, biolum));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CRYSTAL_GEODE,  4, 6, 8, 9, biolum * 0.8f));
+        p.floraDensity = 0.92f; p.boulderDensity = 0.85f;
+    } else if (magma > 0.50f) {
+        // Volcanic basalt caldera (Icelandic moss/reeds/geothermal crystals + sparse hardy trees)
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CRYSTAL_GEODE,  4, 6, 8, 9, 0.25f));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CATTAIL_GRASS,  4, 7, 8, 9, 0.0f));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_LOTUS_SHRUB,    4, 6, 8, 9, 0.0f));
+        p.floraDensity = 0.44f; p.boulderDensity = 1.45f;
+    } else if (phys.hydrosphere < 0.25f) {
+        // Arid desert / Sahara dunes / Red Rock canyon (palms at oasis, saguaro & cladodes, lotus agave!)
+        if (p.terrain.duneAmp > 2.0f) {
+            p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_PINNATE_PALM,   4, 6, 8, 9, 0.0f));
+            p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CATTAIL_GRASS,  4, 7, 8, 9, 0.0f));
+            p.floraDensity = 0.45f; p.boulderDensity = 0.45f;
+        } else {
+            p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_BRAIDED_OAK,    4, 6, 8, 9, 0.0f));
+            p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CACTUS_CLADODE, 4, 7, 8, 9, 0.0f));
+            p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_LOTUS_SHRUB,    4, 6, 8, 9, 0.0f));
+            p.floraDensity = 0.56f; p.boulderDensity = 1.15f;
+        }
+    } else if (p.terrain.karstWeight > 0.30f) {
+        // Guilin Karst Limestone Towers & Bamboo River!
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_BAMBOO_GROVE,   4, 6, 8, 9, 0.0f));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_WEEPING_WILLOW, 4, 6, 8, 9, 0.0f));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_FERN_FIDDLEHEAD,4, 7, 8, 9, 0.0f));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CATTAIL_GRASS,  4, 7, 8, 9, 0.0f));
+        p.floraDensity = 0.96f; p.boulderDensity = 0.72f;
+    } else if (heat > 0.64f && phys.hydrosphere > 0.62f) {
+        // Tropical Mangrove Archipelago & Banyan Coast!
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_BANYAN_MANGROVE,4, 6, 8, 9, 0.0f));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_PINNATE_PALM,   4, 6, 8, 9, 0.0f));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_FERN_FIDDLEHEAD,4, 7, 8, 9, 0.0f));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_WILDFLOWER_TRIO,4, 7, 8, 9, 0.0f));
+        p.floraDensity = 1.05f; p.boulderDensity = 0.65f;
+    } else {
+        // Alpine Glacial Valley / Temperate Forest & Taiga!
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CONIFER_SPIRE,  4, 6, 8, 9, 0.0f));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_BRAIDED_OAK,    4, 6, 8, 9, 0.0f));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_FERN_FIDDLEHEAD,4, 7, 8, 9, 0.0f));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_WILDFLOWER_TRIO,4, 7, 8, 9, 0.0f));
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CATTAIL_GRASS,  4, 7, 8, 9, 0.0f));
+        p.floraDensity = 1.05f; p.boulderDensity = 0.82f;
+    }
+
+    return p;
+}
+
+} // namespace univ

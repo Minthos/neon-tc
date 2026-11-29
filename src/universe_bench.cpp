@@ -698,7 +698,7 @@ struct UniverseApp {
         u.sunColor[0]=g.sunColor[0]; u.sunColor[1]=g.sunColor[1]; u.sunColor[2]=g.sunColor[2]; u.sunColor[3]=g.atmoDensity;
         u.skyZenith[0]=g.skyZenith[0]; u.skyZenith[1]=g.skyZenith[1]; u.skyZenith[2]=g.skyZenith[2]; u.skyZenith[3]=g.starVisibility;
         u.skyHorizon[0]=g.skyHorizon[0]; u.skyHorizon[1]=g.skyHorizon[1]; u.skyHorizon[2]=g.skyHorizon[2]; u.skyHorizon[3]=g.fogDensity;
-        u.fogColor[0]=g.fogColor[0]; u.fogColor[1]=g.fogColor[1]; u.fogColor[2]=g.fogColor[2]; u.fogColor[3]=g.terrainAmp;
+        u.fogColor[0]=g.fogColor[0]; u.fogColor[1]=g.fogColor[1]; u.fogColor[2]=g.fogColor[2]; u.fogColor[3]=g.highlandStart;
         u.liquidColor[0]=g.liquidColor[0]; u.liquidColor[1]=g.liquidColor[1]; u.liquidColor[2]=g.liquidColor[2]; u.liquidColor[3]=g.liquidEmissive;
         u.ringParams[0]=g.ringColor[0]; u.ringParams[1]=g.ringColor[1]; u.ringParams[2]=g.ringColor[2];
         u.ringParams[3]=g.hasRings ? g.ringTilt : 0.0f;
@@ -916,38 +916,111 @@ int main(int argc, char** argv) {
                     avgSwatchMs / double(swatches.size()));
 
         // ---------------------------------------------------------------------
-        // [2/2] Generate, Bake (Zero-Copy JTC-Direct-BC7) & Render 6 Planets/Moons!
+        // [2/3] Generate, Bake (Zero-Copy JTC-Direct-BC7) & Render 9 Earth-to-Exoplanet Worlds!
+        //       ALL 9 worlds come from ONE unified generate_planet_from_physics()
+        //       + ONE ~85-line eval_terrain_height(TerrainDNA) + ONE BotanyDNA engine!
         // ---------------------------------------------------------------------
-        std::printf("[2/2] Generating & Benchmarking 6 Diverse Planets & Moons (1920x1080)...\n");
-        const uint64_t worldSeeds[6] = {
-            0x1A2B3C4D5E6F0001ull, // Verdant Terra
-            0x7F4E2911C0DE0002ull, // Arid Red Mesa
-            0x9C8D7E6F4B2A0003ull, // Xeno Biolum Moon
-            0x3B5E7A91F00D0004ull, // Cryo Frost World
-            0xD41E8823BEEF0005ull, // Volcanic Sulfur Moon
-            0x55AA1234FACE0006ull, // Airless Cratered Moon
+        std::printf("[2/3] Generating & Benchmarking 9 Earth-to-Exoplanet Worlds (1920x1080)...\n");
+
+        struct WorldCfg {
+            uint64_t seed;
+            const char* name;
+            const char* subtitle;
+            univ::PlanetPhysics phys;
+            univ::TerrainDNA td;
+            float camZ;
+            float camHeight;
+            float tgtZ;
+            float tgtHeight;
+        };
+
+        auto make_td = [](float amp, float freq, float warp, float ridge,
+                          float rivD, float rivF, float valPow,
+                          float strata, float strataSh,
+                          float karst, float karstSc,
+                          float duneA, float duneF, float duneAng,
+                          float crater, float caldera) {
+            univ::TerrainDNA t{};
+            t.upliftAmp = amp; t.baseFreq = freq; t.warpAmp = warp; t.ridgeWeight = ridge;
+            t.riverDepth = rivD; t.riverFreq = rivF; t.valleyPower = valPow;
+            t.strataSteps = strata; t.strataSharpness = strataSh;
+            t.karstWeight = karst; t.karstScale = karstSc;
+            t.duneAmp = duneA; t.duneFreq = duneF; t.duneAngle = duneAng;
+            t.craterWeight = crater; t.calderaRadius = caldera;
+            return t;
+        };
+
+        const WorldCfg worldCfgs[9] = {
+            // Row 1: Earth Alpine, Karst & Red-Rock Geology
+            {0xEA17000100001111ull, "Alpine Valley",   "Earth: Glacial Valley & Taiga",
+             {0.34f, 0.58f, 0.78f, 0.80f, 0.35f, 0.50f, 0.00f, 0.00f},
+             make_td(26.0f, 0.011f, 0.60f, 0.72f, 0.52f, 0.0085f, 2.35f, 0.0f, 0.5f, 0.00f, 0.022f, 0.0f, 0.03f, 0.4f, 0.00f, 0.0f),
+             24.0f, 3.6f, -26.0f, 8.2f},
+
+            {0xEA17000200002222ull, "Guilin Karst",    "Earth: Limestone Towers & Bamboo",
+             {0.58f, 0.82f, 0.82f, 0.72f, 0.25f, 0.50f, 0.00f, 0.00f},
+             make_td(28.0f, 0.010f, 0.55f, 0.30f, 0.48f, 0.009f,  1.65f, 0.0f, 0.5f, 0.82f, 0.024f, 0.0f, 0.03f, 0.4f, 0.00f, 0.0f),
+             26.0f, 4.2f, -24.0f, 9.5f},
+
+            {0xEA17000300003333ull, "Red Rock Mesa",   "Earth: Stratified Canyon & Cacti",
+             {0.82f, 0.14f, 0.65f, 0.75f, 0.42f, 0.50f, 0.00f, 0.00f},
+             make_td(24.0f, 0.012f, 0.40f, 0.35f, 0.62f, 0.009f,  0.85f, 6.5f, 0.84f, 0.00f, 0.022f, 0.0f, 0.03f, 0.4f, 0.02f, 0.0f),
+             24.0f, 3.4f, -24.0f, 7.6f},
+
+            // Row 2: Earth Dunes, Tropical Coast & Volcanic Caldera
+            {0xEA17000400004444ull, "Sahara Oasis",    "Earth: Barchan Sand Dunes & Palms",
+             {0.92f, 0.16f, 0.68f, 0.22f, 0.92f, 0.50f, 0.00f, 0.00f},
+             make_td(8.5f,  0.008f, 0.22f, 0.08f, 0.00f, 0.008f,  1.80f, 0.0f, 0.5f, 0.00f, 0.022f, 8.2f, 0.032f, 0.52f, 0.00f, 0.0f),
+             26.0f, 4.4f, -24.0f, 4.5f},
+
+            {0xEA17000500005555ull, "Mangrove Atoll",  "Earth: Turquoise Lagoon & Banyans",
+             {0.76f, 0.84f, 0.82f, 0.35f, 0.35f, 0.50f, 0.00f, 0.00f},
+             make_td(15.0f, 0.012f, 0.50f, 0.25f, 0.58f, 0.011f,  1.90f, 0.0f, 0.5f, 0.18f, 0.020f, 0.0f, 0.03f, 0.4f, 0.00f, 0.0f),
+             24.0f, 3.6f, -24.0f, 6.5f},
+
+            {0xEA17000600006666ull, "Basalt Caldera",  "Earth: Icelandic Volcanic Gorge",
+             {0.46f, 0.45f, 0.72f, 0.88f, 0.55f, 0.50f, 0.00f, 0.88f},
+             make_td(23.0f, 0.013f, 0.70f, 0.65f, 0.40f, 0.010f,  1.15f, 4.0f, 0.55f, 0.00f, 0.022f, 0.0f, 0.03f, 0.4f, 0.12f, 52.0f),
+             26.0f, 4.4f, -22.0f, 6.2f},
+
+            // Row 3: Smooth Extrapolations Beyond Earth!
+            {0xE000000700007777ull, "Cryo Glacier",    "Extrap: Methane-Ice & Spires Moon",
+             {0.08f, 0.48f, 0.55f, 0.76f, 0.68f, 0.32f, 0.00f, 0.00f},
+             make_td(24.0f, 0.011f, 0.55f, 0.82f, 0.45f, 0.009f,  2.40f, 0.0f, 0.5f, 0.00f, 0.022f, 2.2f, 0.042f, 0.75f, 0.28f, 0.0f),
+             24.0f, 3.6f, -24.0f, 7.6f},
+
+            {0xE000000800008888ull, "Xeno Twilight",   "Extrap: Biolum Karst & Lanterns",
+             {0.45f, 0.78f, 0.90f, 0.82f, 0.28f, 0.26f, 0.95f, 0.00f},
+             make_td(26.0f, 0.011f, 0.65f, 0.45f, 0.45f, 0.009f,  1.55f, 0.0f, 0.5f, 0.68f, 0.023f, 0.0f, 0.03f, 0.4f, 0.10f, 0.0f),
+             25.0f, 3.8f, -24.0f, 8.4f},
+
+            {0xE000000900009999ull, "Airless Ore",     "Extrap: Cratered Regolith Moon",
+             {0.35f, 0.00f, 0.00f, 0.48f, 0.00f, 0.20f, 0.00f, 0.00f},
+             make_td(18.0f, 0.013f, 0.30f, 0.32f, 0.00f, 0.008f,  1.40f, 0.0f, 0.5f, 0.00f, 0.022f, 0.0f, 0.03f, 0.4f, 0.98f, 0.0f),
+             24.0f, 3.4f, -24.0f, 6.2f},
         };
 
         std::ofstream wcsv("results/universe_summary.csv");
         wcsv << "world_idx,seed,name,subtitle,synth_ms,bc7_ms,total_bake_ms,vram_bc7_mb,vram_uncomp_mb,"
-             << "render_1080p_ms,opaque_tris,cutout_tris,tree_species,flower_species,plant_species\n";
+             << "render_1080p_ms,opaque_tris,cutout_tris,species_count,total_dna_bytes\n";
 
         double uncomp10MB = double(univ::PLANET_TOTAL_MATS) * (512.0 * 512.0 * 8.0 * 1.3333333) / (1024.0 * 1024.0);
 
-        auto run_world = [&](int wIdx, uint64_t wSeed, int forceArch, const std::string& outPpm) {
-            auto genome = univ::generate_planet_genome(wSeed, forceArch);
+        auto run_world = [&](int wIdx, const WorldCfg& cfg, const std::string& outPpm) {
+            auto genome = univ::generate_planet_from_physics(cfg.seed, cfg.phys, &cfg.td, cfg.name, cfg.subtitle);
             auto bakeSt = app.bake_world_palette(genome, 10.0);
 
             univ::MeshData mesh;
             univ::populate_planet_ecosystem(genome, mesh);
             app.upload_world_mesh(mesh);
 
-            float camY = univ::eval_planet_height(genome, 0.0f, 22.0f) + 2.7f;
-            float tgtY = univ::eval_planet_height(genome, 0.0f, -18.0f) + 6.4f;
-            univ::Vec3 eye = {0.0f, camY, 22.0f};
-            univ::Vec3 tgt = {0.0f, tgtY, -24.0f};
+            float groundEye = univ::eval_terrain_height(genome, 0.0f, cfg.camZ);
+            if (genome.hasLiquid) groundEye = std::max(groundEye, genome.liquidLevel + 0.8f);
+            float groundTgt = univ::eval_terrain_height(genome, 0.0f, cfg.tgtZ);
+            if (genome.hasLiquid) groundTgt = std::max(groundTgt, genome.liquidLevel);
+            univ::Vec3 eye = {0.0f, groundEye + cfg.camHeight, cfg.camZ};
+            univ::Vec3 tgt = {0.0f, groundTgt + cfg.tgtHeight, cfg.tgtZ};
 
-            // Warmup + 11 timed frames -> median GPU frame time!
             for (int k = 0; k < 3; ++k) app.render_world_frame(genome, eye, tgt, nullptr);
             std::vector<double> times;
             std::vector<uint8_t> rgba;
@@ -961,76 +1034,77 @@ int main(int argc, char** argv) {
             double bc7MB = double(bakeSt.bc7Bytes) / (1024.0 * 1024.0);
             uint32_t opqTris = uint32_t(mesh.opaqueIdx.size() / 3);
             uint32_t cutTris = uint32_t(mesh.cutoutIdx.size() / 3);
+            size_t dnaBytes = sizeof(univ::PlanetPhysics) + sizeof(univ::TerrainDNA);
+            for (const auto& sp : genome.species) dnaBytes += sp.byte_footprint();
 
-            std::printf("  [World %d] %-12s (%-34s) | bake=%5.1fms (synth=%.1f, BC7=%.1f) | VRAM=%4.2f MB (vs %.1f MB raw) | 1080p=%4.2f ms | tris=%uk\n",
+            std::printf("  [World %d] %-14s (%-34s) | bake=%5.1fms | 1080p=%4.2f ms (%.0f FPS) | DNA=%zu B | tris=%uk\n",
                         wIdx, genome.name.c_str(), genome.subtitle.c_str(),
-                        bakeSt.totalMs, bakeSt.synthMs, bakeSt.encMs,
-                        bc7MB, uncomp10MB, medMs, (opqTris + cutTris) / 1000u);
+                        bakeSt.totalMs, medMs, 1000.0 / std::max(0.01, medMs),
+                        dnaBytes, (opqTris + cutTris) / 1000u);
 
             if (wIdx >= 0) {
-                wcsv << wIdx << ",0x" << std::hex << wSeed << std::dec << ","
+                wcsv << wIdx << ",0x" << std::hex << cfg.seed << std::dec << ","
                      << genome.name << "," << genome.subtitle << ","
                      << std::fixed << std::setprecision(4)
                      << bakeSt.synthMs << "," << bakeSt.encMs << "," << bakeSt.totalMs << ","
                      << bc7MB << "," << uncomp10MB << "," << medMs << ","
                      << opqTris << "," << cutTris << ","
-                     << genome.trees.size() << "," << genome.flowers.size() << "," << genome.plants.size() << "\n";
+                     << genome.species.size() << "," << dnaBytes << "\n";
             }
         };
 
         // Warm up GPU clocks once before timing World 0
         {
-            auto warmG = univ::generate_planet_genome(0xCAFEBABEull, 0);
+            auto warmG = univ::generate_planet_from_physics(0xCAFEBABEull, worldCfgs[0].phys, &worldCfgs[0].td);
             app.bake_world_palette(warmG, 10.0);
         }
 
-        for (int w = 0; w < 6; ++w) {
+        for (int w = 0; w < 9; ++w) {
             char fn[128]; std::snprintf(fn, sizeof(fn), "results/univ_world_%d.ppm", w);
-            run_world(w, worldSeeds[w], w, fn);
+            run_world(w, worldCfgs[w], fn);
         }
 
         // ---------------------------------------------------------------------
-        // [3/3] Compositional Morphogenetic Botany Showcase (12 Evolved 3D Species!)
-        //   Demonstrates braided trunks, banyan prop-roots, wind-flagging, weeping veils,
-        //   pagoda shelves, 3D compound pinnate fronds, coral-antlers, glowing lanterns,
-        //   3D lotus succulents, cladodes, coiled fiddleheads & 3D trumpet/globe corollas!
+        // [3/3] Unified Single-Grammar Botany Showcase (12 Earth + Extrapolated Species!)
+        //       EVERY specimen is built by ONE function: univ::build_morpho_organism()!
         // ---------------------------------------------------------------------
-        std::printf("\n[3/3] Rendering 12-Specimen Compositional Morphogenetic Botany Showcase (1920x1080)...\n");
+        std::printf("\n[3/3] Rendering 12-Species Unified-Grammar Botany Showcase (1920x1080)...\n");
         {
             std::ofstream bcsv("results/universe_botany.csv");
-            bcsv << "idx,seed,species,dna_summary,tris\n";
+            bcsv << "idx,seed,species,dna_summary,stages,dna_bytes,tris\n";
 
             struct SpecCfg {
                 uint64_t seed;
-                int worldArch;
-                int kind; // 0=tree, 1=plant, 2=flower meadow
-                int organOrHabit;
-                int strategyOrExtra;
-                univ::EcoNiche niche;
-                int matSlot;
+                int worldIdx;
+                int formId;
                 float biolum;
-                const char* customName;
+                float camDist;
+                float camY;
+                float tgtY;
+                float shExt;
+                int twigLayout; // -1 = default, 0..3 = broadleaf twig morphology
+                const char* title;
             };
             const SpecCfg specs[12] = {
-                // Row 1: 4 Radically Distinct Evolved Tree Architectures
-                {0xB07A000100001111ull, 0, 0, univ::ORGAN_TWIG_SPRAY,    univ::BRANCH_SYMPODIAL_FORK,  {0.48f, 0.85f, 0.25f, 0.0f}, 6, 0.0f,  "Braided Blossom-Tree"},
-                {0xB07A000200002222ull, 0, 0, univ::ORGAN_TWIG_SPRAY,    univ::BRANCH_SYMPODIAL_FORK,  {0.58f, 0.95f, 0.22f, 0.0f}, 6, 0.0f,  "Banyan Prop-Root Cathedral"},
-                {0xB07A000300003333ull, 3, 0, univ::ORGAN_NEEDLE_BOUGH,  univ::BRANCH_MONOPODIAL,      {0.08f, 0.45f, 0.92f, 0.0f}, 6, 0.0f,  "Krummholz Frost-Conifer"},
-                {0xB07A000400004444ull, 0, 0, univ::ORGAN_TWIG_SPRAY,    univ::BRANCH_WEEPING_CURTAIN, {0.50f, 0.92f, 0.30f, 0.0f}, 6, 0.0f,  "Weeping Veil-Willow"},
-                // Row 2: 4 Architectural & Exotic Evolved Tree Forms
-                {0xB07A000500005555ull, 1, 0, univ::ORGAN_TWIG_SPRAY,    univ::BRANCH_TIERED_PAGODA,   {0.88f, 0.22f, 0.30f, 0.0f}, 6, 0.0f,  "Pagoda Acacia-Shelf"},
-                {0xB07A000600006666ull, 1, 0, univ::ORGAN_PINNATE_3D,    univ::BRANCH_SYMPODIAL_FORK,  {0.92f, 0.14f, 0.25f, 0.0f}, 9, 0.0f,  "3D Pinnate Dragon-Tree"},
-                {0xB07A000700007777ull, 2, 0, univ::ORGAN_PLEATED_CAP,   univ::BRANCH_SYMPODIAL_FORK,  {0.45f, 0.85f, 0.20f, 1.0f}, 6, 0.85f, "Goblet-Canopy + Lanterns"},
-                {0xB07A000800008888ull, 2, 0, univ::ORGAN_CORAL_ANTLER,  univ::BRANCH_SYMPODIAL_FORK,  {0.48f, 0.80f, 0.25f, 1.0f}, 6, 0.88f, "Antler-Coral Xeno-Tree"},
-                // Row 3: 4 Intricate 3D Ground Flora & Corolla Sculptures
-                {0xB07A000900009999ull, 0, 1, univ::HABIT_WOOD_SHRUB,    0,                            {0.50f, 0.82f, 0.25f, 0.0f}, 6, 0.0f,  "Flowering Woody Shrub"},
-                {0xB07A000A0000AAAAull, 1, 1, univ::HABIT_LOTUS_SUCCULENT,1,                           {0.94f, 0.10f, 0.20f, 0.0f}, 7, 0.0f,  "3D Lotus & Cladode Cacti"},
-                {0xB07A000B0000BBBBull, 0, 1, univ::HABIT_COMPOUND_FERN, 0,                            {0.52f, 0.88f, 0.18f, 0.0f}, 7, 0.0f,  "3D Pinnate Fern + Fiddleheads"},
-                {0xB07A000C0000CCCCull, 0, 2, univ::INFL_PENDULOUS,      0,                            {0.50f, 0.78f, 0.22f, 0.0f}, 8, 0.0f,  "3D Trumpet / Globe / Petals"},
+                // Row 1: Towering Conifers, Braided Deciduous, Prop-Root Banyan & Weeping Willow
+                {0xB07A000100001111ull, 0, univ::FORM_CONIFER_SPIRE,  0.0f, 15.5f, 5.4f, 5.4f, 18.0f, -1, "Giant Redwood + Cones"},
+                {0xB07A000200002222ull, 0, univ::FORM_BRAIDED_OAK,    0.0f, 12.2f, 4.4f, 4.5f, 16.0f,  0, "Braided Flowering Oak + Brackets"},
+                {0xB07A000300003333ull, 4, univ::FORM_BANYAN_MANGROVE,0.0f, 13.8f, 4.2f, 4.2f, 18.0f,  2, "Banyan Prop-Root Mangrove"},
+                {0xB07A000400004444ull, 1, univ::FORM_WEEPING_WILLOW, 0.0f, 13.0f, 4.3f, 4.3f, 16.0f,  3, "Weeping Veil-Willow"},
+                // Row 2: Segmented Bamboo, 3D Pinnate Date Palm, Saguaro/Cladode Cacti & Lotus/Shrub
+                {0xB07A000500005555ull, 1, univ::FORM_BAMBOO_GROVE,   0.0f, 11.2f, 4.0f, 4.2f, 14.0f,  3, "Segmented Bamboo Grove"},
+                {0xB07A000600006666ull, 3, univ::FORM_PINNATE_PALM,   0.0f, 14.2f, 5.2f, 5.4f, 17.0f, -1, "3D Pinnate Date Palm"},
+                {0xB07A000700007777ull, 2, univ::FORM_CACTUS_CLADODE, 0.0f,  8.6f, 2.8f, 2.7f, 10.0f, -1, "Saguaro & Prickly-Pear Cacti"},
+                {0xB07A000800008888ull, 2, univ::FORM_LOTUS_SHRUB,    0.0f,  5.6f, 1.8f, 1.3f,  7.0f,  0, "3D Lotus Agave & Flowering Shrub"},
+                // Row 3: 3D Fern + Fiddleheads, Cattail Reeds & Grass, Wildflower Trio & Xeno-Lantern Flora
+                {0xB07A000900009999ull, 0, univ::FORM_FERN_FIDDLEHEAD,0.0f,  5.0f, 1.8f, 1.1f,  6.0f, -1, "3D Pinnate Fern + Fiddleheads"},
+                {0xB07A000A0000AAAAull, 1, univ::FORM_CATTAIL_GRASS,  0.0f,  5.2f, 1.5f, 1.3f,  6.0f, -1, "Cattail Reeds & Meadow Grass"},
+                {0xB07A000B0000BBBBull, 0, univ::FORM_WILDFLOWER_TRIO,0.0f,  3.8f, 1.3f, 0.9f,  5.0f, -1, "3D Trumpet & Cupped Wildflowers"},
+                {0xB07A000C0000CCCCull, 7, univ::FORM_XENO_BIOLUM,    0.9f, 12.2f, 4.6f, 4.6f, 16.0f, -1, "Extrap: Xeno Goblet + Bio-Lanterns"},
             };
 
-            auto make_flat_plinth = [&](const univ::PlanetGenome& pg, univ::MeshData& m, float ext) {
-                int N = 48;
+            auto make_flat_plinth = [&](univ::MeshData& m, float ext) {
+                int N = 40;
                 uint32_t b = uint32_t(m.opaqueVerts.size());
                 for (int iz = 0; iz <= N; ++iz) {
                     float wz = -ext + (float(iz) / N) * 2.0f * ext;
@@ -1038,7 +1112,7 @@ int main(int argc, char** argv) {
                         float wx = -ext + (float(ix) / N) * 2.0f * ext;
                         float r2 = wx * wx + wz * wz;
                         float wy = -0.02f * std::min(r2, 400.0f) * 0.01f
-                                 + (univ::fbm2_cpu(wx * 0.12f, wz * 0.12f, 3, 777u) - 0.5f) * 0.22f * std::min(1.0f, r2 / 12.0f);
+                                 + (univ::fbm2_cpu(wx * 0.12f, wz * 0.12f, 777u, 3)) * 0.18f * std::min(1.0f, r2 / 14.0f);
                         m.add_vert(false, {wx, wy, wz}, {0, 1, 0}, wx * 0.20f, wz * 0.20f, 0.0f, 0.0f, 0.0f, wy);
                     }
                 }
@@ -1052,115 +1126,69 @@ int main(int argc, char** argv) {
 
             for (int i = 0; i < 12; ++i) {
                 const auto& sc = specs[i];
-                auto pg = univ::generate_planet_genome(worldSeeds[sc.worldArch], sc.worldArch);
+                const auto& wc = worldCfgs[sc.worldIdx];
+                auto pg = univ::generate_planet_from_physics(wc.seed, wc.phys, &wc.td);
                 pg.hasLiquid = false;
-                pg.fogDensity *= 0.45f;
-                // Showcase diverse GPU twig layouts & vivid crimson-rose blossom accents!
-                if (i == 0 || i == 8 || i == 11) {
-                    pg.foliageMats[2] = univ::generate_foliage_genome(0x40001ull, univ::FFAM_FLOWER_BLOSSOM);
+                pg.fogDensity *= 0.40f;
+                // Tailor clean foliage atlas variants for showcase readability
+                if (i == 1 || i == 6 || i == 7 || i == 10) {
+                    pg.foliageMats[2] = univ::generate_foliage_genome(0x40001ull + uint64_t(i), univ::FFAM_FLOWER_BLOSSOM);
                     pg.foliageMats[2].colBase[0] = 0.94f; pg.foliageMats[2].colBase[1] = 0.24f; pg.foliageMats[2].colBase[2] = 0.46f;
                     pg.foliageMats[2].colTip[0]  = 1.00f; pg.foliageMats[2].colTip[1]  = 0.72f; pg.foliageMats[2].colTip[2]  = 0.82f;
                     pg.foliageMats[2].colVein[0] = 0.98f; pg.foliageMats[2].colVein[1] = 0.80f; pg.foliageMats[2].colVein[2] = 0.14f;
                 }
-                if (i == 3) pg.foliageMats[0].layout[0] = 3.0f; // slender weeping willow lance twigs!
-                if (i == 4) pg.foliageMats[0].layout[0] = 1.0f; // feathery compound pinnate acacia twigs!
-                if (i == 1) pg.foliageMats[0].layout[0] = 2.0f; // lush radiating palmate fan leaves!
-                if (i == 10) {
-                    // Use solid lush green broadleaf texture for 3D compound fern leaflets!
-                    pg.foliageMats[1] = pg.foliageMats[0];
+                if (sc.twigLayout >= 0) {
+                    pg.foliageMats[0] = univ::generate_foliage_genome(0x50001ull + uint64_t(i), univ::FFAM_BROADLEAF_SPRAY);
+                    pg.foliageMats[0].layout[0] = float(sc.twigLayout);
+                    pg.foliageMats[0].colBase[0] = 0.14f; pg.foliageMats[0].colBase[1] = 0.34f; pg.foliageMats[0].colBase[2] = 0.11f;
+                    pg.foliageMats[0].colTip[0]  = 0.24f; pg.foliageMats[0].colTip[1]  = 0.50f; pg.foliageMats[0].colTip[2]  = 0.16f;
+                }
+                if (i == 0) {
+                    pg.foliageMats[0] = univ::generate_foliage_genome(0x60001ull, univ::FFAM_CONIFER_NEEDLES);
+                    pg.foliageMats[0].colBase[0] = 0.10f; pg.foliageMats[0].colBase[1] = 0.28f; pg.foliageMats[0].colBase[2] = 0.14f;
+                    pg.foliageMats[0].colTip[0]  = 0.18f; pg.foliageMats[0].colTip[1]  = 0.42f; pg.foliageMats[0].colTip[2]  = 0.20f;
                 }
                 app.bake_world_palette(pg, 10.0);
 
                 univ::MeshData m;
-                make_flat_plinth(pg, m, 36.0f);
-                std::string spLabel = sc.customName, dnaSum;
-                univ::Vec3 eye, tgt, shF;
-                float shExt = 15.0f;
+                make_flat_plinth(m, 34.0f);
 
-                if (sc.kind == 0) {
-                    auto tg = univ::evolve_tree_species(sc.seed, sc.niche, sc.organOrHabit, 4, sc.matSlot, sc.biolum, sc.strategyOrExtra, 8);
-                    // Highlight each compositional trait cleanly in its dedicated showcase card
-                    if (i == 0) { tg.stemCount = 3; tg.braidTwist = 3.4f; tg.trunkRadius = 0.34f; tg.crownStartFrac = 0.42f; tg.organScale = 1.65f; tg.canopyBlossomDensity = 0.92f; tg.trunkBracketDensity = 0.88f; tg.surfaceRootCrawl = 0.90f; }
-                    if (i == 1) { tg.stemCount = 2; tg.trunkRadius = 0.42f; tg.crownStartFrac = 0.38f; tg.propRootDensity = 0.92f; tg.surfaceRootCrawl = 0.95f; tg.epiphyteDensity = 0.65f; tg.crownRadius = 5.4f; tg.organScale = 1.65f; }
-                    if (i == 2) { tg.windFlagAngle = 0.25f; tg.windFlagStrength = 0.72f; tg.podDensity = 0.75f; tg.podStyle = 2; }
-                    if (i == 3) { tg.curtainDensity = 0.92f; tg.curtainLength = 3.2f; tg.crownStartFrac = 0.54f; }
-                    if (i == 4) { tg.branchWhorls = 4; tg.branchesPerNode = 5; tg.canopyBlossomDensity = 0.45f; }
-                    if (i == 5) { tg.trunkRadius = 0.36f; tg.crownStartFrac = 0.46f; tg.organScale = 2.35f; }
-                    if (i == 6) { tg.capDome = -0.36f; tg.podDensity = 0.92f; tg.podStyle = 1; tg.trunkBracketDensity = 0.85f; }
-                    if (i == 7) { tg.trunkRadius = 0.36f; tg.fluteRibs = 8; tg.fluteAmp = 0.15f; tg.organScale = 1.45f; tg.canopyBlossomDensity = 0.65f; }
+                auto dna = univ::evolve_botany_dna(sc.seed, wc.phys, sc.formId, 4, 6, 8, 9, sc.biolum);
+                // Render hero specimen + companion behind it using the EXACT SAME build_morpho_organism()!
+                univ::build_morpho_organism(m, dna, {0.0f, 0.0f, 0.0f}, 1.0f, nullptr);
+                float offX = (sc.camDist > 9.0f) ? 4.8f : (sc.camDist * 0.42f);
+                univ::build_morpho_organism(m, dna, {offX, 0.0f, -offX * 0.65f}, 0.85f, nullptr);
 
-                    univ::build_procedural_tree(m, tg, {0.0f, 0.0f, 0.0f}, sc.seed ^ 0x111u, 2);
-                    univ::build_procedural_tree(m, tg, {tg.crownRadius * 1.48f, 0.0f, -3.8f}, sc.seed ^ 0x222u, 2);
-                    char buf[160];
-                    std::snprintf(buf, sizeof(buf), "strat=%u stems=%d braid=%.1f prop=%.1f wind=%.1f blm=%.1f pod=%.1f",
-                                  uint32_t(tg.branchStrategy), tg.stemCount, tg.braidTwist, tg.propRootDensity,
-                                  tg.windFlagStrength, tg.canopyBlossomDensity, tg.podDensity);
-                    dnaSum = buf;
-                    float camD = std::max(11.5f, tg.height * 1.42f);
-                    eye = {tg.crownRadius * 0.35f, tg.height * 0.48f, camD};
-                    tgt = {tg.crownRadius * 0.35f, tg.height * 0.50f, -0.5f};
-                    shF = {tg.crownRadius * 0.35f, tg.height * 0.38f, -1.0f};
-                    shExt = std::max(15.0f, tg.height * 1.45f);
-                } else if (sc.kind == 1) {
-                    auto pl = univ::evolve_plant_species(sc.seed, sc.niche, sc.organOrHabit, sc.matSlot, 4, sc.biolum, 8);
-                    pl.accentDensity = 0.88f;
-                    univ::build_procedural_plant(m, pl, {0.0f, 0.0f, 0.0f}, sc.seed ^ 0x333u, 2);
-                    if (i == 9) {
-                        // Pair 3D Lotus Succulent in center with Prickly-Cladode & Spiral Xerophytes flanking it!
-                        auto cl = univ::evolve_plant_species(sc.seed ^ 0x555u, sc.niche, univ::HABIT_XEROPHYTE, sc.matSlot, 4, 0.0f, 8);
-                        cl.cladodeMode = 0.95f; cl.accentDensity = 0.90f; cl.scale = 1.45f;
-                        univ::build_procedural_plant(m, cl, {-1.55f, 0.0f, -0.55f}, sc.seed ^ 0x444u, 2);
-                        univ::build_procedural_plant(m, cl, { 1.55f, 0.0f, -0.65f}, sc.seed ^ 0x555u, 2);
-                    } else {
-                        univ::build_procedural_plant(m, pl, {-pl.scale * 1.45f, 0.0f, -0.95f}, sc.seed ^ 0x444u, 2);
-                        univ::build_procedural_plant(m, pl, { pl.scale * 1.42f, 0.0f, -1.15f}, sc.seed ^ 0x555u, 2);
-                    }
-                    char buf[160];
-                    std::snprintf(buf, sizeof(buf), "habit=%u elems=%d tiers=%d clad=%.1f acc=%.1f fold=%.2f",
-                                  uint32_t(pl.habit), pl.elementCount, pl.tiers, pl.cladodeMode, pl.accentDensity, pl.vFold);
-                    dnaSum = buf;
-                    float hEst = std::max(1.1f, pl.scale * pl.heightRatio);
-                    eye = {0.0f, hEst * 0.82f + 0.42f, hEst * 2.15f + 1.65f};
-                    tgt = {0.0f, hEst * 0.42f, -0.35f};
-                    shF = {0.0f, hEst * 0.40f, -0.4f};
-                    shExt = std::max(5.0f, hEst * 2.5f);
-                } else {
-                    // Close-up showcasing ALL 3 sculpted 3D corolla geometries side-by-side!
-                    auto f0 = univ::evolve_flower_species(sc.seed,          sc.niche, univ::INFL_PENDULOUS, 8, 6, 0.0f, univ::COROLLA_TRUMPET_BELL);
-                    auto f1 = univ::evolve_flower_species(sc.seed ^ 0x99u,  sc.niche, univ::INFL_UMBEL,     8, 6, 0.0f, univ::COROLLA_GLOBE_SPIKE);
-                    auto f2 = univ::evolve_flower_species(sc.seed ^ 0x77u,  sc.niche, univ::INFL_SOLITARY,  8, 6, 0.0f, univ::COROLLA_PETAL_WHORL);
-                    f0.blossomRadius = 0.11f; f1.blossomRadius = 0.11f; f2.blossomRadius = 0.14f;
-                    univ::build_procedural_flower(m, f0, {-0.46f, 0.0f,  0.10f}, sc.seed ^ 1u, 2);
-                    univ::build_procedural_flower(m, f1, { 0.02f, 0.0f, -0.05f}, sc.seed ^ 2u, 2);
-                    univ::build_procedural_flower(m, f2, { 0.44f, 0.0f,  0.14f}, sc.seed ^ 3u, 2);
-                    univ::build_grass_tussock(m, {-0.24f, 0.0f, -0.18f}, 0.85f, 7, sc.seed ^ 4u);
-                    univ::build_grass_tussock(m, { 0.25f, 0.0f,  0.22f}, 0.78f, 7, sc.seed ^ 5u);
-                    dnaSum = "3D Trumpet-Bell + 3D Starburst Globe + 2-Whorl Ruffled Petals";
-                    eye = {0.0f, 0.64f, 1.72f};
-                    tgt = {0.0f, 0.38f, 0.0f};
-                    shF = {0.0f, 0.34f, 0.0f};
-                    shExt = 3.0f;
-                }
+                univ::Vec3 eye = {offX * 0.24f, sc.camY, sc.camDist};
+                univ::Vec3 tgt = {offX * 0.24f, sc.tgtY, -0.5f};
+                univ::Vec3 shF = {offX * 0.24f, sc.tgtY * 0.8f, -0.8f};
 
                 app.upload_world_mesh(m);
                 std::vector<uint8_t> rgba;
-                app.render_world_frame(pg, eye, tgt, &rgba, shF, shExt);
+                app.render_world_frame(pg, eye, tgt, &rgba, shF, sc.shExt);
                 char fn[128]; std::snprintf(fn, sizeof(fn), "results/univ_botany_%d.ppm", i);
                 write_ppm_rgba(fn, UniverseApp::FB_W, UniverseApp::FB_H, rgba);
+
                 uint32_t tris = uint32_t((m.opaqueIdx.size() + m.cutoutIdx.size()) / 3);
-                std::printf("  [Specimen %2d] %-29s | %s | tris=%u\n", i, spLabel.c_str(), dnaSum.c_str(), tris);
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "%u stages | %zu bytes DNA | tier %u",
+                              unsigned(dna.stageCount), dna.byte_footprint(), unsigned(dna.tier));
+                std::printf("  [Specimen %2d] %-34s | %-34s | tris=%u\n", i, sc.title, buf, tris);
                 bcsv << i << ",0x" << std::hex << sc.seed << std::dec << ","
-                     << spLabel << "," << dnaSum << "," << tris << "\n";
+                     << sc.title << "," << buf << ","
+                     << unsigned(dna.stageCount) << "," << dna.byte_footprint() << "," << tris << "\n";
             }
         }
 
         if (hasCustomSeed) {
             std::printf("\n[Custom Seed] Generating custom planet from seed 0x%llx...\n",
                         static_cast<unsigned long long>(customSeed));
-            run_world(-1, customSeed, -1, "results/univ_world_custom.ppm");
+            WorldCfg cCfg = worldCfgs[int(customSeed % 9ull)];
+            cCfg.seed = customSeed;
+            run_world(-1, cCfg, "results/univ_world_custom.ppm");
         }
 
-        std::printf("\nUniverse Taxonomy Catalog & 6-World Showcase complete!\n");
+        std::printf("\nUniverse Taxonomy Catalog, 9-World Earth-to-Exoplanet Gallery & 12-Species Unified Botany complete!\n");
         app.destroy();
         return 0;
     } catch (const std::exception& e) {

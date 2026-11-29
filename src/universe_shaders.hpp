@@ -476,7 +476,8 @@ void main() {
         float nMacro = fbm_sky(vWorldPos.xz * 0.022);
         float nPatch = vnoise_sky(vWorldPos.xz * 0.055) * 0.65 + vnoise_sky(vWorldPos.xz * 0.16) * 0.35;
         float slopeRaw = 1.0 - smoothstep(W.camPos.w - 0.14, W.camPos.w + 0.07, Ngeom.y);
-        float highRaw  = smoothstep(4.0, 15.0, vWorldPos.y + (nPatch - 0.5) * 5.5);
+        float hiBase   = (W.fogColor.w < 40.0) ? W.fogColor.w : 6.0;
+        float highRaw  = smoothstep(hiBase - 4.0, hiBase + 8.0, vWorldPos.y + (nPatch - 0.5) * 5.5);
         float oreMask  = smoothstep(0.68, 0.88, nPatch) * smoothstep(0.25, 0.78, slopeRaw + highRaw * 0.45);
 
         vec3 a0, n0, a1, n1, a2, n2, a3, n3;
@@ -510,9 +511,9 @@ void main() {
         float strata = 0.88 + 0.24 * sin(vWorldPos.y * 1.65 + nPatch * 4.2 + nMacro * 3.0);
         albedo *= (0.84 + 0.32 * nMacro) * mix(1.0, strata, wRock * 0.75);
 
-        // High-altitude alpine snowline dusting on sunlit temperate mountain peaks!
-        if (W.skyZenith.b > 0.55 && W.liquidColor.w < 0.05 && W.fogColor.b > 0.62) {
-            float snowLine = smoothstep(10.5, 16.5, vWorldPos.y + (nPatch - 0.5) * 4.5) * smoothstep(0.45, 0.78, Ngeom.y);
+        // Physics-driven alpine snowline dusting (only when planet has a cold snowline!)
+        if (W.fogColor.w < 25.0 && W.liquidColor.w < 0.05) {
+            float snowLine = smoothstep(W.fogColor.w, W.fogColor.w + 6.5, vWorldPos.y + (nPatch - 0.5) * 4.5) * smoothstep(0.45, 0.78, Ngeom.y);
             albedo = mix(albedo, vec3(0.86, 0.90, 0.96), snowLine * 0.92);
             rough  = mix(rough, 0.48, snowLine * 0.85);
         }

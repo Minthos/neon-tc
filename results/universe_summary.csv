@@ -1,7 +1,10 @@
-world_idx,seed,name,subtitle,synth_ms,bc7_ms,total_bake_ms,vram_bc7_mb,vram_uncomp_mb,render_1080p_ms,opaque_tris,cutout_tris,tree_species,flower_species,plant_species
-0,0x1a2b3c4d5e6f0001,Erebusal-III,Temperate Alpine Valley & Forest,3.9340,25.5376,29.4716,3.3334,26.6667,15.4717,324230,142306,4,3,4
-1,0x7f4e2911c0de0002,Calyxux-V,Red Sandstone Canyon & Desert Oasis,3.1951,22.2788,25.4739,3.3334,26.6667,11.1254,256226,49194,3,2,4
-2,0x9c8d7e6f4b2a0003,Thalum-VI,Bioluminescent Twilight Xeno-Moon,2.8642,21.7021,24.5662,3.3334,26.6667,11.1363,398517,5648,3,2,3
-3,0x3b5e7a91f00d0004,Erebusal-I,Cryogenic Glacier & Frost-Taiga World,2.9269,20.6327,23.5596,3.3334,26.6667,13.2312,448965,76364,3,1,2
-4,0xd41e8823beef0005,Erebusor-III,Tectonic Basalt & Pyrite Lava Moon,2.7546,20.1785,22.9331,3.3334,26.6667,9.3935,227570,14410,2,1,3
-5,0x55aa1234face0006,Calyxia-III,Airless Cratered Regolith & Ore Moon,2.7507,21.3179,24.0686,3.3334,26.6667,8.4689,149912,0,0,0,1
+world_idx,seed,name,subtitle,synth_ms,bc7_ms,total_bake_ms,vram_bc7_mb,vram_uncomp_mb,render_1080p_ms,opaque_tris,cutout_tris,species_count,total_dna_bytes
+0,0xea17000100001111,Alpine Valley,Earth: Glacial Valley & Taiga,3.5781,23.7366,27.3147,3.3334,26.6667,17.1855,460450,36000,5,2874
+1,0xea17000200002222,Guilin Karst,Earth: Limestone Towers & Bamboo,3.1315,20.5384,23.6700,3.3334,26.6667,18.2454,519168,119616,4,1924
+2,0xea17000300003333,Red Rock Mesa,Earth: Stratified Canyon & Cacti,2.7224,20.7688,23.4912,3.3334,26.6667,8.2859,142374,36480,3,2030
+3,0xea17000400004444,Sahara Oasis,Earth: Barchan Sand Dunes & Palms,2.8229,20.9883,23.8112,3.3334,26.6667,10.6824,251002,0,2,948
+4,0xea17000500005555,Mangrove Atoll,Earth: Turquoise Lagoon & Banyans,2.9819,20.8079,23.7898,3.3334,26.6667,16.1125,659881,30240,4,2056
+5,0xea17000600006666,Basalt Caldera,Earth: Icelandic Volcanic Gorge,2.9649,20.9665,23.9314,3.3334,26.6667,7.9576,158494,14784,3,1370
+6,0xe000000700007777,Cryo Glacier,Extrap: Methane-Ice & Spires Moon,3.0584,21.5189,24.5772,3.3334,26.6667,11.0721,84342,10296,2,948
+7,0xe000000800008888,Xeno Twilight,Extrap: Biolum Karst & Lanterns,3.2370,21.7886,25.0256,3.3334,26.6667,13.5084,321123,26880,4,2188
+8,0xe000000900009999,Airless Ore,Extrap: Cratered Regolith Moon,2.5994,21.2121,23.8115,3.3334,26.6667,6.4784,75372,0,1,394
