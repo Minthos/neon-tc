@@ -72,6 +72,18 @@ static Mat4 mat4_persp_vk(float fovYDeg, float aspect, float zn, float zf) {
     return r;
 }
 
+static Mat4 mat4_ortho_vk(float l, float r, float b, float t, float zn, float zf) {
+    Mat4 m{};
+    m.m[0]  =  2.0f / (r - l);
+    m.m[5]  = -2.0f / (t - b); // Vulkan Y-down clip space
+    m.m[10] = -1.0f / (zf - zn);
+    m.m[12] = -(r + l) / (r - l);
+    m.m[13] =  (t + b) / (t - b);
+    m.m[14] = -zn / (zf - zn);
+    m.m[15] =  1.0f;
+    return m;
+}
+
 static Mat4 mat4_inv(const Mat4& M) {
     const float* m = M.m;
     float inv[16];
@@ -132,6 +144,7 @@ static void write_ppm_rgba(const std::string& path, int W, int H, const std::vec
 // -----------------------------------------------------------------------------
 struct UniverseApp {
     static constexpr int FB_W = 1920, FB_H = 1080;
+    static constexpr int SHADOW_RES = 2048;
     static constexpr int MAT_RES = 512;
     static constexpr uint32_t MAX_TEXTURES = 64;
 
@@ -148,12 +161,13 @@ struct UniverseApp {
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool tsPool = VK_NULL_HANDLE;
     VkSampler sampAniso = VK_NULL_HANDLE;
+    VkSampler sampShadow = VK_NULL_HANDLE;
 
-    VkRenderPass rp = VK_NULL_HANDLE;
-    VkImage colorImg = VK_NULL_HANDLE, depthImg = VK_NULL_HANDLE;
-    VkDeviceMemory colorMem = VK_NULL_HANDLE, depthMem = VK_NULL_HANDLE;
-    VkImageView colorView = VK_NULL_HANDLE, depthView = VK_NULL_HANDLE;
-    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkRenderPass rp = VK_NULL_HANDLE, rpShadow = VK_NULL_HANDLE;
+    VkImage colorImg = VK_NULL_HANDLE, depthImg = VK_NULL_HANDLE, shadowImg = VK_NULL_HANDLE;
+    VkDeviceMemory colorMem = VK_NULL_HANDLE, depthMem = VK_NULL_HANDLE, shadowMem = VK_NULL_HANDLE;
+    VkImageView colorView = VK_NULL_HANDLE, depthView = VK_NULL_HANDLE, shadowView = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE, fbShadow = VK_NULL_HANDLE;
 
     struct Buf { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; uint64_t size = 0; };
     Buf uboWorld, ssboMats, rbFb;
@@ -165,6 +179,7 @@ struct UniverseApp {
     VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
     VkDescriptorSet ds = VK_NULL_HANDLE;
     VkPipeline pipeSky = VK_NULL_HANDLE, pipeOpaque = VK_NULL_HANDLE, pipeCutout = VK_NULL_HANDLE;
+    VkPipeline pipeShadowOpaque = VK_NULL_HANDLE, pipeShadowCutout = VK_NULL_HANDLE;
 
     jtc::JtcDirectBC7GpuEncoder encoder;
     univ::GpuUniverseSynth synth;
@@ -304,11 +319,23 @@ struct UniverseApp {
         sci.anisotropyEnable = VK_TRUE; sci.maxAnisotropy = 16.0f; sci.maxLod = 16.0f;
         VK_CHECK(vkCreateSampler(dev, &sci, nullptr, &sampAniso));
 
-        // Offscreen 1080p Color + Depth Framebuffer
-        auto makeFbImg = [&](VkFormat fmt, VkImageUsageFlags u, VkImageAspectFlags asp,
+        // Hardware PCF depth-comparison sampler for 2048x2048 directional sun shadow map
+        VkSamplerCreateInfo ssci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        ssci.magFilter = VK_FILTER_LINEAR; ssci.minFilter = VK_FILTER_LINEAR;
+        ssci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        ssci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        ssci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        ssci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        ssci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+        ssci.compareEnable = VK_TRUE;
+        ssci.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+        VK_CHECK(vkCreateSampler(dev, &ssci, nullptr, &sampShadow));
+
+        // Offscreen 1080p Color + Depth Framebuffer & 2048x2048 Shadow Map
+        auto makeFbImg = [&](uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags u, VkImageAspectFlags asp,
                              VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
             VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-            ci.imageType = VK_IMAGE_TYPE_2D; ci.format = fmt; ci.extent = {FB_W, FB_H, 1};
+            ci.imageType = VK_IMAGE_TYPE_2D; ci.format = fmt; ci.extent = {w, h, 1};
             ci.mipLevels = 1; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
             ci.tiling = VK_IMAGE_TILING_OPTIMAL; ci.usage = u; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             VK_CHECK(vkCreateImage(dev, &ci, nullptr, &img));
@@ -322,10 +349,48 @@ struct UniverseApp {
             vi.subresourceRange = {asp, 0, 1, 0, 1};
             VK_CHECK(vkCreateImageView(dev, &vi, nullptr, &view));
         };
-        makeFbImg(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        makeFbImg(FB_W, FB_H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                   VK_IMAGE_ASPECT_COLOR_BIT, colorImg, colorMem, colorView);
-        makeFbImg(VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        makeFbImg(FB_W, FB_H, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                   VK_IMAGE_ASPECT_DEPTH_BIT, depthImg, depthMem, depthView);
+        makeFbImg(SHADOW_RES, SHADOW_RES, VK_FORMAT_D32_SFLOAT,
+                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                  VK_IMAGE_ASPECT_DEPTH_BIT, shadowImg, shadowMem, shadowView);
+
+        // Depth-only Shadow Render Pass (transitions depth attachment -> DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+        {
+            VkAttachmentDescription sAtt{};
+            sAtt.format = VK_FORMAT_D32_SFLOAT; sAtt.samples = VK_SAMPLE_COUNT_1_BIT;
+            sAtt.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; sAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            sAtt.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; sAtt.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            sAtt.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            sAtt.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            VkAttachmentReference sdRef{0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription ssp{};
+            ssp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            ssp.pDepthStencilAttachment = &sdRef;
+            VkSubpassDependency deps[2] = {};
+            deps[0].srcSubpass = VK_SUBPASS_EXTERNAL; deps[0].dstSubpass = 0;
+            deps[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            deps[0].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+            deps[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            deps[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            deps[1].srcSubpass = 0; deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+            deps[1].srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            deps[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            VkRenderPassCreateInfo srpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+            srpci.attachmentCount = 1; srpci.pAttachments = &sAtt;
+            srpci.subpassCount = 1; srpci.pSubpasses = &ssp;
+            srpci.dependencyCount = 2; srpci.pDependencies = deps;
+            VK_CHECK(vkCreateRenderPass(dev, &srpci, nullptr, &rpShadow));
+
+            VkFramebufferCreateInfo sfbci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            sfbci.renderPass = rpShadow; sfbci.attachmentCount = 1; sfbci.pAttachments = &shadowView;
+            sfbci.width = SHADOW_RES; sfbci.height = SHADOW_RES; sfbci.layers = 1;
+            VK_CHECK(vkCreateFramebuffer(dev, &sfbci, nullptr, &fbShadow));
+        }
 
         VkAttachmentDescription atts[2] = {};
         atts[0].format = VK_FORMAT_R8G8B8A8_UNORM; atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
@@ -356,18 +421,19 @@ struct UniverseApp {
         rbFb     = create_buf(uint64_t(FB_W) * uint64_t(FB_H) * 4ull, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 
-        // Descriptors
-        VkDescriptorSetLayoutBinding binds[4] = {
-            {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-            {2, VK_DESCRIPTOR_TYPE_SAMPLER,        1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-            {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  MAX_TEXTURES, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        // Descriptors (0: WorldUBO, 1: MatSSBO, 2: AnisoSampler, 3: BC7 TexPool[], 4: ShadowMap)
+        VkDescriptorSetLayoutBinding binds[5] = {
+            {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_SAMPLER,                1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          MAX_TEXTURES, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         };
-        VkDescriptorBindingFlags bFlags[4] = {0, 0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT};
+        VkDescriptorBindingFlags bFlags[5] = {0, 0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0};
         VkDescriptorSetLayoutBindingFlagsCreateInfo fciD{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-        fciD.bindingCount = 4; fciD.pBindingFlags = bFlags;
+        fciD.bindingCount = 5; fciD.pBindingFlags = bFlags;
         VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dslci.pNext = &fciD; dslci.bindingCount = 4; dslci.pBindings = binds;
+        dslci.pNext = &fciD; dslci.bindingCount = 5; dslci.pBindings = binds;
         VK_CHECK(vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl));
 
         VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -375,45 +441,55 @@ struct UniverseApp {
         VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &pipeLayout));
 
         VkDescriptorPoolSize psz[] = {
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2},
-            {VK_DESCRIPTOR_TYPE_SAMPLER,        2},
-            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  MAX_TEXTURES},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         2},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         2},
+            {VK_DESCRIPTOR_TYPE_SAMPLER,                2},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          MAX_TEXTURES},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
         };
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpci.maxSets = 2; dpci.poolSizeCount = 4; dpci.pPoolSizes = psz;
+        dpci.maxSets = 2; dpci.poolSizeCount = 5; dpci.pPoolSizes = psz;
         VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &descPool));
         VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dsai.descriptorPool = descPool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &dsl;
         VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &ds));
 
-        // Bind static buffer/sampler descriptors
+        // Bind static buffer/sampler/shadow descriptors
         VkDescriptorBufferInfo bU{uboWorld.buf, 0, sizeof(univ::WorldUniformGPU)};
         VkDescriptorBufferInfo bM{ssboMats.buf, 0, VK_WHOLE_SIZE};
         VkDescriptorImageInfo iS{sampAniso, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-        VkWriteDescriptorSet ws[3] = {
+        VkDescriptorImageInfo iSh{sampShadow, shadowView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet ws[4] = {
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bM, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &iS, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iSh, nullptr, nullptr},
         };
-        vkUpdateDescriptorSets(dev, 3, ws, 0, nullptr);
+        vkUpdateDescriptorSets(dev, 4, ws, 0, nullptr);
 
-        // Compile graphics pipelines (Sky, Opaque, Double-Sided Cutout Foliage/Flowers)
+        // Compile graphics pipelines (Sky, Opaque, Cutout + Opaque/Cutout Shadow Map Passes)
+        auto mkMod = [&](const std::vector<uint32_t>& code) {
+            VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            ci.codeSize = code.size() * 4; ci.pCode = code.data();
+            VkShaderModule m = VK_NULL_HANDLE; VK_CHECK(vkCreateShaderModule(dev, &ci, nullptr, &m));
+            return m;
+        };
         auto make_gfx = [&](const char* vsSrc, const std::string& fsSrc, const char* tag,
-                            bool hasVertexInput, bool depthWrite, VkCullModeFlags cull) -> VkPipeline {
+                            bool hasVertexInput, bool depthWrite, VkCullModeFlags cull,
+                            VkRenderPass targetRp, uint32_t vpW, uint32_t vpH,
+                            bool isShadowPass) -> VkPipeline {
             auto vs = compile_glsl(vsSrc, shaderc_glsl_vertex_shader, (std::string(tag) + ".vert").c_str());
-            auto fs = compile_glsl(fsSrc.c_str(), shaderc_glsl_fragment_shader, (std::string(tag) + ".frag").c_str());
-            auto mkMod = [&](const std::vector<uint32_t>& code) {
-                VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-                ci.codeSize = code.size() * 4; ci.pCode = code.data();
-                VkShaderModule m = VK_NULL_HANDLE; VK_CHECK(vkCreateShaderModule(dev, &ci, nullptr, &m));
-                return m;
-            };
-            VkShaderModule mv = mkMod(vs), mf = mkMod(fs);
-            VkPipelineShaderStageCreateInfo st[2] = {
-                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, mv, "main", nullptr},
-                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, mf, "main", nullptr},
-            };
+            VkShaderModule mv = mkMod(vs);
+            VkShaderModule mf = VK_NULL_HANDLE;
+            VkPipelineShaderStageCreateInfo st[2] = {};
+            uint32_t nSt = 1;
+            st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, mv, "main", nullptr};
+            if (!fsSrc.empty()) {
+                auto fs = compile_glsl(fsSrc.c_str(), shaderc_glsl_fragment_shader, (std::string(tag) + ".frag").c_str());
+                mf = mkMod(fs);
+                st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, mf, "main", nullptr};
+                nSt = 2;
+            }
             VkVertexInputBindingDescription vb{0, sizeof(univ::UnivVert), VK_VERTEX_INPUT_RATE_VERTEX};
             VkVertexInputAttributeDescription va[4] = {
                 {0, 0, VK_FORMAT_R32G32B32_SFLOAT,    offsetof(univ::UnivVert, pos)},
@@ -428,13 +504,18 @@ struct UniverseApp {
             }
             VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
             ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-            VkViewport vp{0, 0, float(FB_W), float(FB_H), 0.0f, 1.0f};
-            VkRect2D sc{{0, 0}, {FB_W, FB_H}};
+            VkViewport vp{0, 0, float(vpW), float(vpH), 0.0f, 1.0f};
+            VkRect2D sc{{0, 0}, {vpW, vpH}};
             VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
             vps.viewportCount = 1; vps.pViewports = &vp; vps.scissorCount = 1; vps.pScissors = &sc;
             VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
             rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = cull;
             rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
+            if (isShadowPass) {
+                rs.depthBiasEnable = VK_TRUE;
+                rs.depthBiasConstantFactor = 1.25f;
+                rs.depthBiasSlopeFactor = 1.75f;
+            }
             VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
             ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
             VkPipelineDepthStencilStateCreateInfo dsS{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -444,23 +525,26 @@ struct UniverseApp {
             VkPipelineColorBlendAttachmentState cba{};
             cba.colorWriteMask = 0xF;
             VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-            cb.attachmentCount = 1; cb.pAttachments = &cba;
+            cb.attachmentCount = isShadowPass ? 0 : 1;
+            cb.pAttachments = isShadowPass ? nullptr : &cba;
 
             VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-            pci.stageCount = 2; pci.pStages = st; pci.pVertexInputState = &vi;
+            pci.stageCount = nSt; pci.pStages = st; pci.pVertexInputState = &vi;
             pci.pInputAssemblyState = &ia; pci.pViewportState = &vps; pci.pRasterizationState = &rs;
             pci.pMultisampleState = &ms; pci.pDepthStencilState = &dsS; pci.pColorBlendState = &cb;
-            pci.layout = pipeLayout; pci.renderPass = rp;
+            pci.layout = pipeLayout; pci.renderPass = targetRp;
             VkPipeline pipe = VK_NULL_HANDLE;
             VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pci, nullptr, &pipe));
             vkDestroyShaderModule(dev, mv, nullptr);
-            vkDestroyShaderModule(dev, mf, nullptr);
+            if (mf) vkDestroyShaderModule(dev, mf, nullptr);
             return pipe;
         };
 
-        pipeSky    = make_gfx(univ::SHADER_UNIV_SKY_VERT, univ::build_univ_sky_frag(), "univ_sky",    false, false, VK_CULL_MODE_NONE);
-        pipeOpaque = make_gfx(univ::SHADER_UNIV_OBJ_VERT, univ::build_univ_obj_frag(false), "univ_opq", true, true, VK_CULL_MODE_NONE);
-        pipeCutout = make_gfx(univ::SHADER_UNIV_OBJ_VERT, univ::build_univ_obj_frag(true),  "univ_cut", true, true, VK_CULL_MODE_NONE);
+        pipeSky          = make_gfx(univ::SHADER_UNIV_SKY_VERT,    univ::build_univ_sky_frag(),          "univ_sky",   false, false, VK_CULL_MODE_NONE, rp,       FB_W,       FB_H,       false);
+        pipeOpaque       = make_gfx(univ::SHADER_UNIV_OBJ_VERT,    univ::build_univ_obj_frag(false),     "univ_opq",   true,  true,  VK_CULL_MODE_NONE, rp,       FB_W,       FB_H,       false);
+        pipeCutout       = make_gfx(univ::SHADER_UNIV_OBJ_VERT,    univ::build_univ_obj_frag(true),      "univ_cut",   true,  true,  VK_CULL_MODE_NONE, rp,       FB_W,       FB_H,       false);
+        pipeShadowOpaque = make_gfx(univ::SHADER_UNIV_SHADOW_VERT, "",                                   "univ_sh_op", true,  true,  VK_CULL_MODE_NONE, rpShadow, SHADOW_RES, SHADOW_RES, true);
+        pipeShadowCutout = make_gfx(univ::SHADER_UNIV_SHADOW_VERT, univ::build_univ_shadow_cutout_frag(),"univ_sh_ct", true,  true,  VK_CULL_MODE_NONE, rpShadow, SHADOW_RES, SHADOW_RES, true);
 
         encoder.init(pd, dev, qFam, queue, 512);
         synth.init(pd, dev, qFam, queue, 512, encoder.scratch_y0_view(), encoder.scratch_y1_view());
@@ -471,12 +555,18 @@ struct UniverseApp {
         for (auto& t : worldTex) destroy_bc7_tex(t);
         synth.destroy();
         encoder.destroy();
-        for (auto p : {pipeSky, pipeOpaque, pipeCutout}) if (p) vkDestroyPipeline(dev, p, nullptr);
+        for (auto p : {pipeSky, pipeOpaque, pipeCutout, pipeShadowOpaque, pipeShadowCutout})
+            if (p) vkDestroyPipeline(dev, p, nullptr);
         if (pipeLayout) vkDestroyPipelineLayout(dev, pipeLayout, nullptr);
         if (dsl) vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
         if (descPool) vkDestroyDescriptorPool(dev, descPool, nullptr);
         destroy_buf(vbOpaque); destroy_buf(ibOpaque); destroy_buf(vbCutout); destroy_buf(ibCutout);
         destroy_buf(uboWorld); destroy_buf(ssboMats); destroy_buf(rbFb);
+        if (fbShadow) vkDestroyFramebuffer(dev, fbShadow, nullptr);
+        if (rpShadow) vkDestroyRenderPass(dev, rpShadow, nullptr);
+        if (shadowView) vkDestroyImageView(dev, shadowView, nullptr);
+        if (shadowImg) vkDestroyImage(dev, shadowImg, nullptr);
+        if (shadowMem) vkFreeMemory(dev, shadowMem, nullptr);
         if (fb) vkDestroyFramebuffer(dev, fb, nullptr);
         if (rp) vkDestroyRenderPass(dev, rp, nullptr);
         if (colorView) vkDestroyImageView(dev, colorView, nullptr);
@@ -485,6 +575,7 @@ struct UniverseApp {
         if (depthView) vkDestroyImageView(dev, depthView, nullptr);
         if (depthImg) vkDestroyImage(dev, depthImg, nullptr);
         if (depthMem) vkFreeMemory(dev, depthMem, nullptr);
+        if (sampShadow) vkDestroySampler(dev, sampShadow, nullptr);
         if (sampAniso) vkDestroySampler(dev, sampAniso, nullptr);
         if (tsPool) vkDestroyQueryPool(dev, tsPool, nullptr);
         if (fence) vkDestroyFence(dev, fence, nullptr);
@@ -585,13 +676,23 @@ struct UniverseApp {
     double render_world_frame(const univ::PlanetGenome& g, univ::Vec3 eye, univ::Vec3 target,
                               std::vector<uint8_t>* outRGBA = nullptr) {
         Mat4 view = mat4_lookat(eye, target, {0, 1, 0});
-        Mat4 proj = mat4_persp_vk(54.0f, float(FB_W) / float(FB_H), 0.25f, 650.0f);
+        Mat4 proj = mat4_persp_vk(52.0f, float(FB_W) / float(FB_H), 0.25f, 650.0f);
         Mat4 vp   = mat4_mul(proj, view);
         Mat4 ivp  = mat4_inv(vp);
+
+        // Directional Sun Shadow Camera (tight orthographic frustum covering foreground + mid-ground hills)
+        univ::Vec3 sunD = univ::norm3(univ::Vec3{g.sunDir[0], g.sunDir[1], g.sunDir[2]});
+        univ::Vec3 shFocus = {0.0f, 3.0f, -14.0f};
+        univ::Vec3 shEye = shFocus + sunD * 115.0f;
+        univ::Vec3 shUp  = (std::fabs(sunD.y) > 0.92f) ? univ::Vec3{0, 0, 1} : univ::Vec3{0, 1, 0};
+        Mat4 lView = mat4_lookat(shEye, shFocus, shUp);
+        Mat4 lProj = mat4_ortho_vk(-68.0f, 68.0f, -68.0f, 68.0f, 5.0f, 240.0f);
+        Mat4 lvp   = mat4_mul(lProj, lView);
 
         univ::WorldUniformGPU u{};
         std::memcpy(u.viewProj, vp.m, 64);
         std::memcpy(u.invViewProj, ivp.m, 64);
+        std::memcpy(u.lightViewProj, lvp.m, 64);
         u.camPos[0]=eye.x; u.camPos[1]=eye.y; u.camPos[2]=eye.z; u.camPos[3]=g.rockSlopeThresh;
         u.sunDir[0]=g.sunDir[0]; u.sunDir[1]=g.sunDir[1]; u.sunDir[2]=g.sunDir[2]; u.sunDir[3]=g.sunIntensity;
         u.sunColor[0]=g.sunColor[0]; u.sunColor[1]=g.sunColor[1]; u.sunColor[2]=g.sunColor[2]; u.sunColor[3]=g.atmoDensity;
@@ -613,6 +714,34 @@ struct UniverseApp {
         vkCmdResetQueryPool(cmdBuf, tsPool, 0, 2);
         vkCmdWriteTimestamp(cmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, tsPool, 0);
 
+        VkDeviceSize zero = 0;
+
+        // Pass 1: 2048x2048 Directional Sun Shadow Map (Opaque + Alpha-Cutout Foliage/Flowers)
+        {
+            VkClearValue sClr{};
+            sClr.depthStencil = {1.0f, 0};
+            VkRenderPassBeginInfo srbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            srbi.renderPass = rpShadow; srbi.framebuffer = fbShadow;
+            srbi.renderArea = {{0, 0}, {SHADOW_RES, SHADOW_RES}};
+            srbi.clearValueCount = 1; srbi.pClearValues = &sClr;
+            vkCmdBeginRenderPass(cmdBuf, &srbi, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &ds, 0, nullptr);
+            if (numOpaqueIdx > 0) {
+                vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeShadowOpaque);
+                vkCmdBindVertexBuffers(cmdBuf, 0, 1, &vbOpaque.buf, &zero);
+                vkCmdBindIndexBuffer(cmdBuf, ibOpaque.buf, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdDrawIndexed(cmdBuf, numOpaqueIdx, 1, 0, 0, 0);
+            }
+            if (numCutoutIdx > 0) {
+                vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeShadowCutout);
+                vkCmdBindVertexBuffers(cmdBuf, 0, 1, &vbCutout.buf, &zero);
+                vkCmdBindIndexBuffer(cmdBuf, ibCutout.buf, 0, VK_INDEX_TYPE_UINT32);
+                vkCmdDrawIndexed(cmdBuf, numCutoutIdx, 1, 0, 0, 0);
+            }
+            vkCmdEndRenderPass(cmdBuf);
+        }
+
+        // Pass 2: Main 1080p HDR PBR Render Pass with 16-tap Vogel-Disk PCF Shadows
         VkClearValue clr[2] = {};
         clr[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
         clr[1].depthStencil = {1.0f, 0};
@@ -625,7 +754,6 @@ struct UniverseApp {
         vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeSky);
         vkCmdDraw(cmdBuf, 3, 1, 0, 0);
 
-        VkDeviceSize zero = 0;
         if (numOpaqueIdx > 0) {
             vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeOpaque);
             vkCmdBindVertexBuffers(cmdBuf, 0, 1, &vbOpaque.buf, &zero);
@@ -814,10 +942,10 @@ int main(int argc, char** argv) {
             univ::populate_planet_ecosystem(genome, mesh);
             app.upload_world_mesh(mesh);
 
-            float camY = univ::eval_planet_height(genome, 0.0f, 22.0f) + 3.2f;
-            float tgtY = univ::eval_planet_height(genome, 0.0f, -18.0f) + 4.8f;
+            float camY = univ::eval_planet_height(genome, 0.0f, 22.0f) + 2.7f;
+            float tgtY = univ::eval_planet_height(genome, 0.0f, -18.0f) + 6.4f;
             univ::Vec3 eye = {0.0f, camY, 22.0f};
-            univ::Vec3 tgt = {0.0f, tgtY, -22.0f};
+            univ::Vec3 tgt = {0.0f, tgtY, -24.0f};
 
             // Warmup + 11 timed frames -> median GPU frame time!
             for (int k = 0; k < 3; ++k) app.render_world_frame(genome, eye, tgt, nullptr);

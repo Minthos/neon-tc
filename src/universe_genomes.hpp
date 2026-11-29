@@ -917,77 +917,110 @@ inline PlanetGenome generate_planet_genome(uint64_t worldSeed, int forceArchetyp
     };
 
     if (p.archetype == WORLD_TERRESTRIAL_LUSH) {
-        p.subtitle = "Temperate Biosphere World";
-        p.sunDir[0] = 0.58f; p.sunDir[1] = 0.54f; p.sunDir[2] = 0.60f; norm3(p.sunDir);
-        p.sunColor[0] = 1.0f; p.sunColor[1] = 0.95f; p.sunColor[2] = 0.85f; p.sunIntensity = 3.2f;
-        p.skyZenith[0] = 0.13f; p.skyZenith[1] = 0.36f; p.skyZenith[2] = 0.74f;
-        p.skyHorizon[0]= 0.62f; p.skyHorizon[1]= 0.79f; p.skyHorizon[2]= 0.94f;
-        p.fogColor[0]  = 0.56f; p.fogColor[1]  = 0.74f; p.fogColor[2]  = 0.88f;
-        p.fogDensity = 0.0018f; p.atmoDensity = 1.0f; p.starVisibility = 0.02f;
+        p.subtitle = "Temperate Alpine Valley & Forest";
+        p.sunDir[0] = 0.72f; p.sunDir[1] = 0.34f; p.sunDir[2] = 0.60f; norm3(p.sunDir);
+        p.sunColor[0] = 1.0f; p.sunColor[1] = 0.89f; p.sunColor[2] = 0.72f; p.sunIntensity = 4.2f;
+        p.skyZenith[0] = 0.07f; p.skyZenith[1] = 0.24f; p.skyZenith[2] = 0.62f;
+        p.skyHorizon[0]= 0.56f; p.skyHorizon[1]= 0.72f; p.skyHorizon[2]= 0.88f;
+        p.fogColor[0]  = 0.48f; p.fogColor[1]  = 0.64f; p.fogColor[2]  = 0.84f;
+        p.fogDensity = 0.0022f; p.atmoDensity = 1.0f; p.starVisibility = 0.0f;
         p.hasCompanion = true;
-        p.companionDir[0] = -0.35f; p.companionDir[1] = 0.36f; p.companionDir[2] = -0.86f; norm3(p.companionDir);
-        p.companionColor[0] = 0.85f; p.companionColor[1] = 0.84f; p.companionColor[2] = 0.80f; p.companionRadius = 0.065f;
-        p.hasLiquid = true; p.liquidLevel = -2.2f;
-        p.liquidColor[0] = 0.05f; p.liquidColor[1] = 0.25f; p.liquidColor[2] = 0.38f; p.liquidRough = 0.07f;
-        p.terrainAmp = 24.0f; p.terrainFreq = 0.011f; p.ridgeWeight = 0.38f; p.craterWeight = 0.05f; p.rockSlopeThresh = 0.78f;
+        p.companionDir[0] = -0.35f; p.companionDir[1] = 0.30f; p.companionDir[2] = -0.89f; norm3(p.companionDir);
+        p.companionColor[0] = 0.86f; p.companionColor[1] = 0.84f; p.companionColor[2] = 0.80f; p.companionRadius = 0.048f;
+        p.hasLiquid = true; p.liquidLevel = -1.8f;
+        p.liquidColor[0] = 0.02f; p.liquidColor[1] = 0.13f; p.liquidColor[2] = 0.21f; p.liquidRough = 0.04f;
+        p.terrainAmp = 24.0f; p.terrainFreq = 0.011f; p.ridgeWeight = 0.62f; p.craterWeight = 0.02f; p.rockSlopeThresh = 0.76f;
 
         p.surfaceMats[0] = generate_rock_mineral_genome(rng.next_u64(), MFAM_ROCK_CRYSTAL, &p.matLabels[0]);
-        p.surfaceMats[1] = generate_rock_mineral_genome(rng.next_u64(), MFAM_MINERAL_ORE,  &p.matLabels[1]);
+        p.surfaceMats[0].colA[0]=0.32f; p.surfaceMats[0].colA[1]=0.32f; p.surfaceMats[0].colA[2]=0.31f;
+        p.surfaceMats[0].colB[0]=0.48f; p.surfaceMats[0].colB[1]=0.47f; p.surfaceMats[0].colB[2]=0.44f;
+        p.surfaceMats[0].colC[0]=0.14f; p.surfaceMats[0].colC[1]=0.15f; p.surfaceMats[0].colC[2]=0.14f;
+        p.surfaceMats[1] = generate_rock_mineral_genome(rng.next_u64(), MFAM_ROCK_FRACTURE, &p.matLabels[1]);
+        p.surfaceMats[1].colA[0]=0.26f; p.surfaceMats[1].colA[1]=0.27f; p.surfaceMats[1].colA[2]=0.28f;
+        p.surfaceMats[1].colB[0]=0.40f; p.surfaceMats[1].colB[1]=0.39f; p.surfaceMats[1].colB[2]=0.36f;
+        p.surfaceMats[1].colC[0]=0.18f; p.surfaceMats[1].colC[1]=0.25f; p.surfaceMats[1].colC[2]=0.11f; // mossy crevices!
         p.surfaceMats[2] = generate_soil_dirt_genome(rng.next_u64(),    MFAM_SOIL_ORGANIC, &p.matLabels[2]);
-        // Force lush green moss/humus on terrestrial lowland
-        p.surfaceMats[2].colA[0]=0.22f; p.surfaceMats[2].colA[1]=0.17f; p.surfaceMats[2].colA[2]=0.11f;
-        p.surfaceMats[2].colC[0]=0.16f; p.surfaceMats[2].colC[1]=0.34f; p.surfaceMats[2].colC[2]=0.10f;
-        p.surfaceMats[2].veins[2] = 0.72f;
+        // Natural temperate forest floor: dark earthy loam + deep olive-emerald meadow turf
+        p.surfaceMats[2].colA[0]=0.17f; p.surfaceMats[2].colA[1]=0.13f; p.surfaceMats[2].colA[2]=0.08f;
+        p.surfaceMats[2].colB[0]=0.25f; p.surfaceMats[2].colB[1]=0.20f; p.surfaceMats[2].colB[2]=0.12f;
+        p.surfaceMats[2].colC[0]=0.13f; p.surfaceMats[2].colC[1]=0.24f; p.surfaceMats[2].colC[2]=0.07f;
+        p.surfaceMats[2].veins[2] = 0.78f;
         p.surfaceMats[3] = generate_soil_dirt_genome(rng.next_u64(),    MFAM_SOIL_RIPPLED, &p.matLabels[3]);
+        // Alpine gravel scree / dry highland grass transition
+        p.surfaceMats[3].colA[0]=0.36f; p.surfaceMats[3].colA[1]=0.34f; p.surfaceMats[3].colA[2]=0.26f;
+        p.surfaceMats[3].colB[0]=0.26f; p.surfaceMats[3].colB[1]=0.24f; p.surfaceMats[3].colB[2]=0.18f;
         p.surfaceMats[4] = generate_bark_or_wood_genome(rng.next_u64(), false, false, &p.matLabels[4]);
+        p.surfaceMats[4].colA[0]=0.24f; p.surfaceMats[4].colA[1]=0.19f; p.surfaceMats[4].colA[2]=0.14f;
+        p.surfaceMats[4].colB[0]=0.09f; p.surfaceMats[4].colB[1]=0.07f; p.surfaceMats[4].colB[2]=0.05f;
         p.surfaceMats[5] = generate_bark_or_wood_genome(rng.next_u64(), true,  false, &p.matLabels[5]);
 
         p.foliageMats[0] = generate_foliage_genome(rng.next_u64(), FFAM_BROADLEAF_SPRAY, false, &p.matLabels[6]);
+        p.foliageMats[0].colBase[0]=0.09f; p.foliageMats[0].colBase[1]=0.21f; p.foliageMats[0].colBase[2]=0.05f;
+        p.foliageMats[0].colTip[0] =0.22f; p.foliageMats[0].colTip[1] =0.35f; p.foliageMats[0].colTip[2] =0.08f;
+        p.foliageMats[0].colVein[0]=0.28f; p.foliageMats[0].colVein[1]=0.39f; p.foliageMats[0].colVein[2]=0.10f;
         p.foliageMats[1] = generate_foliage_genome(rng.next_u64(), FFAM_PALM_FERN_FROND, false, &p.matLabels[7]);
+        p.foliageMats[1].colBase[0]=0.08f; p.foliageMats[1].colBase[1]=0.20f; p.foliageMats[1].colBase[2]=0.05f;
+        p.foliageMats[1].colTip[0] =0.18f; p.foliageMats[1].colTip[1] =0.33f; p.foliageMats[1].colTip[2] =0.08f;
         p.foliageMats[2] = generate_foliage_genome(rng.next_u64(), FFAM_FLOWER_BLOSSOM,  false, &p.matLabels[8]);
+        // Warm golden alpine wildflowers (buttercups & mountain daisies)
+        p.foliageMats[2].layout[0] = 6.0f; p.foliageMats[2].shape[0] = 0.56f;
+        p.foliageMats[2].colBase[0]=0.94f; p.foliageMats[2].colBase[1]=0.74f; p.foliageMats[2].colBase[2]=0.14f;
+        p.foliageMats[2].colTip[0] =0.99f; p.foliageMats[2].colTip[1] =0.92f; p.foliageMats[2].colTip[2] =0.52f;
+        p.foliageMats[2].colVein[0]=0.72f; p.foliageMats[2].colVein[1]=0.38f; p.foliageMats[2].colVein[2]=0.06f;
         p.foliageMats[3] = generate_foliage_genome(rng.next_u64(), FFAM_CONIFER_NEEDLES, false, &p.matLabels[9]);
+        p.foliageMats[3].colBase[0]=0.05f; p.foliageMats[3].colBase[1]=0.15f; p.foliageMats[3].colBase[2]=0.06f;
+        p.foliageMats[3].colTip[0] =0.12f; p.foliageMats[3].colTip[1] =0.25f; p.foliageMats[3].colTip[2] =0.09f;
 
-        p.trees.push_back(generate_tree_genome(rng.next_u64(), TREE_DECIDUOUS, 4, 6, 0.0f));
         p.trees.push_back(generate_tree_genome(rng.next_u64(), TREE_CONIFER,   4, 9, 0.0f));
-        p.flowers.push_back(generate_flower_genome(rng.next_u64(), FLOWER_OPEN_CUP, 8, 6, 0.0f));
+        p.trees.push_back(generate_tree_genome(rng.next_u64(), TREE_DECIDUOUS, 4, 6, 0.0f));
         p.flowers.push_back(generate_flower_genome(rng.next_u64(), FLOWER_UMBEL,    8, 6, 0.0f));
+        p.flowers.push_back(generate_flower_genome(rng.next_u64(), FLOWER_OPEN_CUP, 8, 6, 0.0f));
         p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_FERN_ROSETTE, 7, 0.0f));
         p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_GRASS_TUFT,   7, 0.0f));
-        p.floraDensity = 1.0f; p.boulderDensity = 0.9f;
+        p.floraDensity = 1.05f; p.boulderDensity = 0.88f;
 
     } else if (p.archetype == WORLD_ARID_MESA) {
         p.subtitle = "Red Sandstone Canyon & Desert Oasis";
-        p.sunDir[0] = 0.68f; p.sunDir[1] = 0.42f; p.sunDir[2] = 0.60f; norm3(p.sunDir);
-        p.sunColor[0] = 1.0f; p.sunColor[1] = 0.86f; p.sunColor[2] = 0.66f; p.sunIntensity = 3.5f;
-        p.skyZenith[0] = 0.24f; p.skyZenith[1] = 0.44f; p.skyZenith[2] = 0.68f;
-        p.skyHorizon[0]= 0.92f; p.skyHorizon[1]= 0.72f; p.skyHorizon[2]= 0.50f;
-        p.fogColor[0]  = 0.84f; p.fogColor[1]  = 0.64f; p.fogColor[2]  = 0.46f;
-        p.fogDensity = 0.0022f; p.atmoDensity = 1.0f; p.starVisibility = 0.02f;
-        p.hasRings = true; p.ringTilt = 0.30f;
-        p.ringColor[0] = 0.92f; p.ringColor[1] = 0.76f; p.ringColor[2] = 0.56f;
+        p.sunDir[0] = 0.74f; p.sunDir[1] = 0.30f; p.sunDir[2] = 0.60f; norm3(p.sunDir);
+        p.sunColor[0] = 1.0f; p.sunColor[1] = 0.83f; p.sunColor[2] = 0.60f; p.sunIntensity = 4.3f;
+        p.skyZenith[0] = 0.09f; p.skyZenith[1] = 0.28f; p.skyZenith[2] = 0.62f;
+        p.skyHorizon[0]= 0.88f; p.skyHorizon[1]= 0.70f; p.skyHorizon[2]= 0.50f;
+        p.fogColor[0]  = 0.80f; p.fogColor[1]  = 0.60f; p.fogColor[2]  = 0.44f;
+        p.fogDensity = 0.0020f; p.atmoDensity = 1.0f; p.starVisibility = 0.0f;
+        p.hasRings = true; p.ringTilt = 0.28f;
+        p.ringColor[0] = 0.90f; p.ringColor[1] = 0.74f; p.ringColor[2] = 0.56f;
         p.hasLiquid = false;
-        p.terrainAmp = 28.0f; p.terrainFreq = 0.010f; p.ridgeWeight = 0.25f; p.craterWeight = 0.12f;
-        p.terraceSteps = 5.0f; p.rockSlopeThresh = 0.80f;
+        p.terrainAmp = 26.0f; p.terrainFreq = 0.010f; p.ridgeWeight = 0.38f; p.craterWeight = 0.08f;
+        p.terraceSteps = 5.5f; p.rockSlopeThresh = 0.80f;
 
         p.surfaceMats[0] = generate_rock_mineral_genome(rng.next_u64(), MFAM_ROCK_STRATIFIED, &p.matLabels[0]);
-        p.surfaceMats[0].colA[0]=0.72f; p.surfaceMats[0].colA[1]=0.38f; p.surfaceMats[0].colA[2]=0.22f;
-        p.surfaceMats[0].colB[0]=0.54f; p.surfaceMats[0].colB[1]=0.24f; p.surfaceMats[0].colB[2]=0.14f;
+        p.surfaceMats[0].colA[0]=0.64f; p.surfaceMats[0].colA[1]=0.32f; p.surfaceMats[0].colA[2]=0.18f;
+        p.surfaceMats[0].colB[0]=0.42f; p.surfaceMats[0].colB[1]=0.19f; p.surfaceMats[0].colB[2]=0.10f;
+        p.surfaceMats[0].colC[0]=0.76f; p.surfaceMats[0].colC[1]=0.52f; p.surfaceMats[0].colC[2]=0.34f;
         p.surfaceMats[1] = generate_rock_mineral_genome(rng.next_u64(), MFAM_MINERAL_ORE,     &p.matLabels[1]);
-        // Turquoise/malachite copper seams in red canyon rock!
-        p.surfaceMats[1].colC[0]=0.18f; p.surfaceMats[1].colC[1]=0.74f; p.surfaceMats[1].colC[2]=0.62f;
+        p.surfaceMats[1].colA[0]=0.38f; p.surfaceMats[1].colA[1]=0.24f; p.surfaceMats[1].colA[2]=0.16f;
+        p.surfaceMats[1].colB[0]=0.52f; p.surfaceMats[1].colB[1]=0.32f; p.surfaceMats[1].colB[2]=0.20f;
+        p.surfaceMats[1].colC[0]=0.16f; p.surfaceMats[1].colC[1]=0.62f; p.surfaceMats[1].colC[2]=0.52f; // natural malachite/turquoise
         p.surfaceMats[2] = generate_soil_dirt_genome(rng.next_u64(),    MFAM_SOIL_RIPPLED,    &p.matLabels[2]);
-        p.surfaceMats[2].colA[0]=0.82f; p.surfaceMats[2].colA[1]=0.58f; p.surfaceMats[2].colA[2]=0.35f;
-        p.surfaceMats[2].colB[0]=0.66f; p.surfaceMats[2].colB[1]=0.42f; p.surfaceMats[2].colB[2]=0.24f;
+        p.surfaceMats[2].colA[0]=0.74f; p.surfaceMats[2].colA[1]=0.50f; p.surfaceMats[2].colA[2]=0.30f;
+        p.surfaceMats[2].colB[0]=0.58f; p.surfaceMats[2].colB[1]=0.36f; p.surfaceMats[2].colB[2]=0.20f;
         p.surfaceMats[3] = generate_soil_dirt_genome(rng.next_u64(),    MFAM_SOIL_CRACKED,    &p.matLabels[3]);
+        p.surfaceMats[3].colA[0]=0.60f; p.surfaceMats[3].colA[1]=0.36f; p.surfaceMats[3].colA[2]=0.22f;
         p.surfaceMats[4] = generate_bark_or_wood_genome(rng.next_u64(), false, false, &p.matLabels[4]);
+        p.surfaceMats[4].colA[0]=0.34f; p.surfaceMats[4].colA[1]=0.26f; p.surfaceMats[4].colA[2]=0.19f;
         p.surfaceMats[5] = generate_bark_or_wood_genome(rng.next_u64(), true,  false, &p.matLabels[5]);
 
         p.foliageMats[0] = generate_foliage_genome(rng.next_u64(), FFAM_BROADLEAF_SPRAY, false, &p.matLabels[6]);
+        // Sun-baked olive/sage acacia canopy!
+        p.foliageMats[0].colBase[0]=0.16f; p.foliageMats[0].colBase[1]=0.24f; p.foliageMats[0].colBase[2]=0.08f;
+        p.foliageMats[0].colTip[0] =0.32f; p.foliageMats[0].colTip[1] =0.38f; p.foliageMats[0].colTip[2] =0.13f;
         p.foliageMats[1] = generate_foliage_genome(rng.next_u64(), FFAM_SUCCULENT_RIB,   false, &p.matLabels[7]);
+        p.foliageMats[1].flags &= ~2u; // ribbed saguaro skin (not mineral crystal!)
+        p.foliageMats[1].colBase[0]=0.16f; p.foliageMats[1].colBase[1]=0.28f; p.foliageMats[1].colBase[2]=0.13f;
+        p.foliageMats[1].colTip[0] =0.26f; p.foliageMats[1].colTip[1] =0.38f; p.foliageMats[1].colTip[2] =0.19f;
         p.foliageMats[2] = generate_foliage_genome(rng.next_u64(), FFAM_FLOWER_BLOSSOM,  false, &p.matLabels[8]);
-        // Vivid golden/magenta desert blooms!
-        p.foliageMats[2].colBase[0]=0.95f; p.foliageMats[2].colBase[1]=0.38f; p.foliageMats[2].colBase[2]=0.14f;
-        p.foliageMats[2].colTip[0] =0.99f; p.foliageMats[2].colTip[1] =0.78f; p.foliageMats[2].colTip[2] =0.18f;
+        p.foliageMats[2].colBase[0]=0.92f; p.foliageMats[2].colBase[1]=0.36f; p.foliageMats[2].colBase[2]=0.10f;
+        p.foliageMats[2].colTip[0] =0.98f; p.foliageMats[2].colTip[1] =0.74f; p.foliageMats[2].colTip[2] =0.16f;
         p.foliageMats[3] = generate_foliage_genome(rng.next_u64(), FFAM_PALM_FERN_FROND, false, &p.matLabels[9]);
 
         p.trees.push_back(generate_tree_genome(rng.next_u64(), TREE_ACACIA, 4, 6, 0.0f));
@@ -995,182 +1028,209 @@ inline PlanetGenome generate_planet_genome(uint64_t worldSeed, int forceArchetyp
         p.flowers.push_back(generate_flower_genome(rng.next_u64(), FLOWER_OPEN_CUP, 8, 6, 0.0f));
         p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_CACTUS_BARREL, 7, 0.0f));
         p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_AGAVE_SPINE,   7, 0.0f));
-        p.floraDensity = 0.72f; p.boulderDensity = 1.15f;
+        p.floraDensity = 0.78f; p.boulderDensity = 1.15f;
 
     } else if (p.archetype == WORLD_XENO_BIOLUM) {
-        p.subtitle = "Bioluminescent Xeno-Flora Moon";
-        p.sunDir[0] = -0.42f; p.sunDir[1] = 0.34f; p.sunDir[2] = 0.84f; norm3(p.sunDir);
-        p.sunColor[0] = 0.78f; p.sunColor[1] = 0.84f; p.sunColor[2] = 1.0f; p.sunIntensity = 2.4f;
-        p.skyZenith[0] = 0.04f; p.skyZenith[1] = 0.05f; p.skyZenith[2] = 0.16f;
-        p.skyHorizon[0]= 0.24f; p.skyHorizon[1]= 0.16f; p.skyHorizon[2]= 0.42f;
-        p.fogColor[0]  = 0.18f; p.fogColor[1]  = 0.15f; p.fogColor[2]  = 0.34f;
-        p.fogDensity = 0.0024f; p.atmoDensity = 0.90f; p.starVisibility = 0.75f;
-        p.hasRings = true; p.ringTilt = -0.42f;
-        p.ringColor[0] = 0.56f; p.ringColor[1] = 0.82f; p.ringColor[2] = 0.96f;
+        p.subtitle = "Bioluminescent Twilight Xeno-Moon";
+        p.sunDir[0] = -0.52f; p.sunDir[1] = 0.30f; p.sunDir[2] = 0.80f; norm3(p.sunDir);
+        p.sunColor[0] = 0.74f; p.sunColor[1] = 0.84f; p.sunColor[2] = 1.0f; p.sunIntensity = 2.8f;
+        p.skyZenith[0] = 0.02f; p.skyZenith[1] = 0.05f; p.skyZenith[2] = 0.16f;
+        p.skyHorizon[0]= 0.15f; p.skyHorizon[1]= 0.22f; p.skyHorizon[2]= 0.40f;
+        p.fogColor[0]  = 0.10f; p.fogColor[1]  = 0.16f; p.fogColor[2]  = 0.32f;
+        p.fogDensity = 0.0032f; p.atmoDensity = 0.90f; p.starVisibility = 0.88f;
+        p.hasRings = true; p.ringTilt = -0.36f;
+        p.ringColor[0] = 0.56f; p.ringColor[1] = 0.80f; p.ringColor[2] = 0.94f;
         p.hasCompanion = true;
-        p.companionDir[0] = 0.22f; p.companionDir[1] = 0.34f; p.companionDir[2] = -0.91f; norm3(p.companionDir);
-        p.companionColor[0] = 0.46f; p.companionColor[1] = 0.62f; p.companionColor[2] = 0.92f; p.companionRadius = 0.15f;
-        p.hasLiquid = true; p.liquidLevel = -2.0f;
-        p.liquidColor[0] = 0.06f; p.liquidColor[1] = 0.28f; p.liquidColor[2] = 0.36f; p.liquidEmissive = 0.12f; p.liquidRough = 0.06f;
-        p.terrainAmp = 22.0f; p.terrainFreq = 0.012f; p.ridgeWeight = 0.45f; p.craterWeight = 0.22f; p.rockSlopeThresh = 0.76f;
+        p.companionDir[0] = 0.18f; p.companionDir[1] = 0.26f; p.companionDir[2] = -0.95f; norm3(p.companionDir);
+        p.companionColor[0] = 0.42f; p.companionColor[1] = 0.62f; p.companionColor[2] = 0.92f; p.companionRadius = 0.13f;
+        p.hasLiquid = true; p.liquidLevel = -1.8f;
+        p.liquidColor[0] = 0.03f; p.liquidColor[1] = 0.20f; p.liquidColor[2] = 0.28f; p.liquidEmissive = 0.12f; p.liquidRough = 0.04f;
+        p.terrainAmp = 22.0f; p.terrainFreq = 0.012f; p.ridgeWeight = 0.52f; p.craterWeight = 0.18f; p.rockSlopeThresh = 0.76f;
 
         p.surfaceMats[0] = generate_rock_mineral_genome(rng.next_u64(), MFAM_ROCK_FRACTURE, &p.matLabels[0]);
+        p.surfaceMats[0].colA[0]=0.15f; p.surfaceMats[0].colA[1]=0.16f; p.surfaceMats[0].colA[2]=0.22f;
+        p.surfaceMats[0].colB[0]=0.24f; p.surfaceMats[0].colB[1]=0.24f; p.surfaceMats[0].colB[2]=0.32f;
         p.surfaceMats[1] = generate_rock_mineral_genome(rng.next_u64(), MFAM_MINERAL_ORE,   &p.matLabels[1]);
-        // Glowing cyan-amethyst crystal veins!
-        p.surfaceMats[1].colC[0]=0.22f; p.surfaceMats[1].colC[1]=0.92f; p.surfaceMats[1].colC[2]=0.98f;
-        p.surfaceMats[1].colC[3]=0.85f; p.surfaceMats[1].flags = 3u;
+        p.surfaceMats[1].colA[0]=0.16f; p.surfaceMats[1].colA[1]=0.15f; p.surfaceMats[1].colA[2]=0.22f;
+        p.surfaceMats[1].colC[0]=0.14f; p.surfaceMats[1].colC[1]=0.88f; p.surfaceMats[1].colC[2]=0.96f;
+        p.surfaceMats[1].colC[3]=0.88f; p.surfaceMats[1].flags = 3u;
         p.surfaceMats[2] = generate_soil_dirt_genome(rng.next_u64(),    MFAM_SOIL_ORGANIC,  &p.matLabels[2]);
-        p.surfaceMats[2].colA[0]=0.14f; p.surfaceMats[2].colA[1]=0.10f; p.surfaceMats[2].colA[2]=0.22f;
-        p.surfaceMats[2].colC[0]=0.12f; p.surfaceMats[2].colC[1]=0.52f; p.surfaceMats[2].colC[2]=0.56f;
-        p.surfaceMats[2].veins[2] = 0.68f; p.surfaceMats[2].flags = 1u;
+        p.surfaceMats[2].colA[0]=0.11f; p.surfaceMats[2].colA[1]=0.10f; p.surfaceMats[2].colA[2]=0.17f;
+        p.surfaceMats[2].colB[0]=0.16f; p.surfaceMats[2].colB[1]=0.14f; p.surfaceMats[2].colB[2]=0.24f;
+        p.surfaceMats[2].colC[0]=0.08f; p.surfaceMats[2].colC[1]=0.42f; p.surfaceMats[2].colC[2]=0.48f;
+        p.surfaceMats[2].veins[2] = 0.66f; p.surfaceMats[2].flags = 1u;
         p.surfaceMats[3] = generate_soil_dirt_genome(rng.next_u64(),    MFAM_SOIL_CRACKED,  &p.matLabels[3]);
-        p.surfaceMats[3].colA[0]=0.26f; p.surfaceMats[3].colA[1]=0.16f; p.surfaceMats[3].colA[2]=0.36f;
+        p.surfaceMats[3].colA[0]=0.18f; p.surfaceMats[3].colA[1]=0.16f; p.surfaceMats[3].colA[2]=0.26f;
         p.surfaceMats[4] = generate_bark_or_wood_genome(rng.next_u64(), false, true, &p.matLabels[4]);
+        p.surfaceMats[4].colA[0]=0.16f; p.surfaceMats[4].colA[1]=0.17f; p.surfaceMats[4].colA[2]=0.25f;
+        p.surfaceMats[4].colC[0]=0.12f; p.surfaceMats[4].colC[1]=0.78f; p.surfaceMats[4].colC[2]=0.86f;
+        p.surfaceMats[4].flags = 1u;
         p.surfaceMats[5] = generate_bark_or_wood_genome(rng.next_u64(), true,  true, &p.matLabels[5]);
 
         p.foliageMats[0] = generate_foliage_genome(rng.next_u64(), FFAM_MUSHROOM_CAP,    true, &p.matLabels[6]);
-        p.foliageMats[0].colBase[0]=0.38f; p.foliageMats[0].colBase[1]=0.14f; p.foliageMats[0].colBase[2]=0.68f;
-        p.foliageMats[0].colVein[0]=0.18f; p.foliageMats[0].colVein[1]=0.95f; p.foliageMats[0].colVein[2]=0.98f;
+        p.foliageMats[0].colBase[0]=0.22f; p.foliageMats[0].colBase[1]=0.10f; p.foliageMats[0].colBase[2]=0.44f;
+        p.foliageMats[0].colTip[0] =0.12f; p.foliageMats[0].colTip[1] =0.48f; p.foliageMats[0].colTip[2] =0.68f;
+        p.foliageMats[0].colVein[0]=0.18f; p.foliageMats[0].colVein[1]=0.96f; p.foliageMats[0].colVein[2]=0.98f;
         p.foliageMats[0].colVein[3]=0.95f; p.foliageMats[0].flags = 1u;
         p.foliageMats[1] = generate_foliage_genome(rng.next_u64(), FFAM_PALM_FERN_FROND, true, &p.matLabels[7]);
+        p.foliageMats[1].colBase[0]=0.10f; p.foliageMats[1].colBase[1]=0.32f; p.foliageMats[1].colBase[2]=0.42f;
+        p.foliageMats[1].colTip[0] =0.22f; p.foliageMats[1].colTip[1] =0.72f; p.foliageMats[1].colTip[2] =0.76f;
         p.foliageMats[2] = generate_foliage_genome(rng.next_u64(), FFAM_FLOWER_BLOSSOM,  true, &p.matLabels[8]);
-        p.foliageMats[2].colBase[0]=0.95f; p.foliageMats[2].colBase[1]=0.20f; p.foliageMats[2].colBase[2]=0.76f;
-        p.foliageMats[2].colVein[0]=0.30f; p.foliageMats[2].colVein[1]=0.98f; p.foliageMats[2].colVein[2]=0.92f;
+        p.foliageMats[2].colBase[0]=0.88f; p.foliageMats[2].colBase[1]=0.18f; p.foliageMats[2].colBase[2]=0.68f;
+        p.foliageMats[2].colVein[0]=0.24f; p.foliageMats[2].colVein[1]=0.98f; p.foliageMats[2].colVein[2]=0.92f;
         p.foliageMats[2].colVein[3]=0.95f; p.foliageMats[2].flags = 1u;
         p.foliageMats[3] = generate_foliage_genome(rng.next_u64(), FFAM_SUCCULENT_RIB,   true, &p.matLabels[9]);
+        p.foliageMats[3].colBase[0]=0.20f; p.foliageMats[3].colBase[1]=0.66f; p.foliageMats[3].colBase[2]=0.94f;
+        p.foliageMats[3].colTip[0] =0.58f; p.foliageMats[3].colTip[1] =0.42f; p.foliageMats[3].colTip[2] =0.96f;
+        p.foliageMats[3].flags = 3u;
 
         p.trees.push_back(generate_tree_genome(rng.next_u64(), TREE_FUNGAL_ALIEN, 4, 6, 0.85f));
         p.trees.push_back(generate_tree_genome(rng.next_u64(), TREE_PALM,         4, 7, 0.45f));
         p.flowers.push_back(generate_flower_genome(rng.next_u64(), FLOWER_BELL_PEND, 8, 7, 0.90f));
         p.flowers.push_back(generate_flower_genome(rng.next_u64(), FLOWER_SPIKE,     8, 7, 0.75f));
         p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_MUSHROOM_CLUST, 6, 0.90f));
-        p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_CRYSTAL_SPIRE,  9, 0.80f));
+        p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_CRYSTAL_SPIRE,  9, 0.70f));
         p.floraDensity = 1.0f; p.boulderDensity = 1.0f;
 
     } else if (p.archetype == WORLD_CRYO_FROST) {
         p.subtitle = "Cryogenic Glacier & Frost-Taiga World";
-        p.sunDir[0] = 0.50f; p.sunDir[1] = 0.36f; p.sunDir[2] = 0.78f; norm3(p.sunDir);
-        p.sunColor[0] = 0.90f; p.sunColor[1] = 0.95f; p.sunColor[2] = 1.0f; p.sunIntensity = 3.1f;
-        p.skyZenith[0] = 0.16f; p.skyZenith[1] = 0.34f; p.skyZenith[2] = 0.58f;
-        p.skyHorizon[0]= 0.74f; p.skyHorizon[1]= 0.86f; p.skyHorizon[2]= 0.96f;
-        p.fogColor[0]  = 0.72f; p.fogColor[1]  = 0.84f; p.fogColor[2]  = 0.94f;
-        p.fogDensity = 0.0020f; p.atmoDensity = 1.0f; p.starVisibility = 0.12f;
+        p.sunDir[0] = 0.68f; p.sunDir[1] = 0.28f; p.sunDir[2] = 0.68f; norm3(p.sunDir);
+        p.sunColor[0] = 1.0f; p.sunColor[1] = 0.95f; p.sunColor[2] = 0.92f; p.sunIntensity = 3.9f;
+        p.skyZenith[0] = 0.08f; p.skyZenith[1] = 0.24f; p.skyZenith[2] = 0.56f;
+        p.skyHorizon[0]= 0.64f; p.skyHorizon[1]= 0.78f; p.skyHorizon[2]= 0.92f;
+        p.fogColor[0]  = 0.60f; p.fogColor[1]  = 0.75f; p.fogColor[2]  = 0.90f;
+        p.fogDensity = 0.0022f; p.atmoDensity = 1.0f; p.starVisibility = 0.08f;
         p.hasCompanion = true;
-        p.companionDir[0] = -0.38f; p.companionDir[1] = 0.32f; p.companionDir[2] = -0.87f; norm3(p.companionDir);
-        p.companionColor[0] = 0.72f; p.companionColor[1] = 0.84f; p.companionColor[2] = 0.95f; p.companionRadius = 0.09f;
-        p.hasLiquid = true; p.liquidLevel = -2.2f;
-        p.liquidColor[0] = 0.14f; p.liquidColor[1] = 0.38f; p.liquidColor[2] = 0.54f; p.liquidRough = 0.05f;
-        p.terrainAmp = 26.0f; p.terrainFreq = 0.011f; p.ridgeWeight = 0.55f; p.craterWeight = 0.12f; p.rockSlopeThresh = 0.76f;
+        p.companionDir[0] = -0.34f; p.companionDir[1] = 0.28f; p.companionDir[2] = -0.90f; norm3(p.companionDir);
+        p.companionColor[0] = 0.72f; p.companionColor[1] = 0.84f; p.companionColor[2] = 0.95f; p.companionRadius = 0.085f;
+        p.hasLiquid = true; p.liquidLevel = -1.9f;
+        p.liquidColor[0] = 0.03f; p.liquidColor[1] = 0.16f; p.liquidColor[2] = 0.28f; p.liquidRough = 0.04f;
+        p.terrainAmp = 24.0f; p.terrainFreq = 0.011f; p.ridgeWeight = 0.66f; p.craterWeight = 0.08f; p.rockSlopeThresh = 0.76f;
 
         p.surfaceMats[0] = generate_rock_mineral_genome(rng.next_u64(), MFAM_ROCK_CRYSTAL, &p.matLabels[0]);
-        p.surfaceMats[0].colA[0]=0.34f; p.surfaceMats[0].colA[1]=0.40f; p.surfaceMats[0].colA[2]=0.48f;
+        p.surfaceMats[0].colA[0]=0.26f; p.surfaceMats[0].colA[1]=0.31f; p.surfaceMats[0].colA[2]=0.38f;
+        p.surfaceMats[0].colB[0]=0.42f; p.surfaceMats[0].colB[1]=0.47f; p.surfaceMats[0].colB[2]=0.54f;
         p.surfaceMats[1] = generate_soil_dirt_genome(rng.next_u64(),    MFAM_ICE_FROST,    &p.matLabels[1]);
         p.surfaceMats[2] = generate_soil_dirt_genome(rng.next_u64(),    MFAM_ICE_FROST,    &p.matLabels[2]);
-        p.surfaceMats[2].colA[0]=0.82f; p.surfaceMats[2].colA[1]=0.89f; p.surfaceMats[2].colA[2]=0.95f;
+        p.surfaceMats[2].colA[0]=0.84f; p.surfaceMats[2].colA[1]=0.90f; p.surfaceMats[2].colA[2]=0.96f;
+        p.surfaceMats[2].colB[0]=0.62f; p.surfaceMats[2].colB[1]=0.76f; p.surfaceMats[2].colB[2]=0.88f;
         p.surfaceMats[3] = generate_soil_dirt_genome(rng.next_u64(),    MFAM_SOIL_CRACKED, &p.matLabels[3]);
-        p.surfaceMats[3].colA[0]=0.42f; p.surfaceMats[3].colA[1]=0.54f; p.surfaceMats[3].colA[2]=0.66f;
+        p.surfaceMats[3].colA[0]=0.42f; p.surfaceMats[3].colA[1]=0.56f; p.surfaceMats[3].colA[2]=0.70f;
         p.surfaceMats[4] = generate_bark_or_wood_genome(rng.next_u64(), false, false, &p.matLabels[4]);
+        p.surfaceMats[4].colA[0]=0.22f; p.surfaceMats[4].colA[1]=0.19f; p.surfaceMats[4].colA[2]=0.17f;
         p.surfaceMats[5] = generate_bark_or_wood_genome(rng.next_u64(), true,  false, &p.matLabels[5]);
 
         p.foliageMats[0] = generate_foliage_genome(rng.next_u64(), FFAM_CONIFER_NEEDLES, false, &p.matLabels[6]);
-        p.foliageMats[0].colBase[0]=0.14f; p.foliageMats[0].colBase[1]=0.32f; p.foliageMats[0].colBase[2]=0.34f;
-        p.foliageMats[0].colTip[0] =0.72f; p.foliageMats[0].colTip[1] =0.86f; p.foliageMats[0].colTip[2] =0.92f; // frosted tips!
+        p.foliageMats[0].colBase[0]=0.07f; p.foliageMats[0].colBase[1]=0.19f; p.foliageMats[0].colBase[2]=0.18f;
+        p.foliageMats[0].colTip[0] =0.72f; p.foliageMats[0].colTip[1] =0.84f; p.foliageMats[0].colTip[2] =0.92f;
         p.foliageMats[1] = generate_foliage_genome(rng.next_u64(), FFAM_SUCCULENT_RIB,   true,  &p.matLabels[7]);
-        p.foliageMats[1].colBase[0]=0.42f; p.foliageMats[1].colBase[1]=0.78f; p.foliageMats[1].colBase[2]=0.96f;
+        p.foliageMats[1].colBase[0]=0.32f; p.foliageMats[1].colBase[1]=0.68f; p.foliageMats[1].colBase[2]=0.92f;
+        p.foliageMats[1].colTip[0] =0.76f; p.foliageMats[1].colTip[1] =0.90f; p.foliageMats[1].colTip[2] =0.98f;
+        p.foliageMats[1].flags = 2u; // glossy striated glacial crystal!
         p.foliageMats[2] = generate_foliage_genome(rng.next_u64(), FFAM_FLOWER_BLOSSOM,  false, &p.matLabels[8]);
-        p.foliageMats[2].colBase[0]=0.66f; p.foliageMats[2].colBase[1]=0.88f; p.foliageMats[2].colBase[2]=1.0f;
-        p.foliageMats[2].colVein[0]=0.95f; p.foliageMats[2].colVein[1]=0.86f; p.foliageMats[2].colVein[2]=0.32f;
+        p.foliageMats[2].colBase[0]=0.58f; p.foliageMats[2].colBase[1]=0.84f; p.foliageMats[2].colBase[2]=0.98f;
+        p.foliageMats[2].colVein[0]=0.95f; p.foliageMats[2].colVein[1]=0.84f; p.foliageMats[2].colVein[2]=0.28f;
         p.foliageMats[3] = generate_foliage_genome(rng.next_u64(), FFAM_BROADLEAF_SPRAY, false, &p.matLabels[9]);
 
         p.trees.push_back(generate_tree_genome(rng.next_u64(), TREE_CONIFER, 4, 6, 0.0f));
-        p.flowers.push_back(generate_flower_genome(rng.next_u64(), FLOWER_BELL_PEND, 8, 6, 0.15f));
-        p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_CRYSTAL_SPIRE, 7, 0.25f));
+        p.flowers.push_back(generate_flower_genome(rng.next_u64(), FLOWER_BELL_PEND, 8, 6, 0.08f));
+        p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_CRYSTAL_SPIRE, 7, 0.14f));
         p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_GRASS_TUFT,    6, 0.0f));
-        p.floraDensity = 0.68f; p.boulderDensity = 1.1f;
+        p.floraDensity = 0.72f; p.boulderDensity = 1.05f;
 
     } else if (p.archetype == WORLD_VOLCANIC_SULFUR) {
         p.subtitle = "Tectonic Basalt & Pyrite Lava Moon";
-        p.sunDir[0] = 0.62f; p.sunDir[1] = 0.36f; p.sunDir[2] = 0.69f; norm3(p.sunDir);
-        p.sunColor[0] = 1.0f; p.sunColor[1] = 0.72f; p.sunColor[2] = 0.44f; p.sunIntensity = 3.0f;
-        p.skyZenith[0] = 0.16f; p.skyZenith[1] = 0.07f; p.skyZenith[2] = 0.05f;
-        p.skyHorizon[0]= 0.62f; p.skyHorizon[1]= 0.26f; p.skyHorizon[2]= 0.12f;
-        p.fogColor[0]  = 0.48f; p.fogColor[1]  = 0.22f; p.fogColor[2]  = 0.12f;
-        p.fogDensity = 0.0026f; p.atmoDensity = 0.95f; p.starVisibility = 0.18f;
+        p.sunDir[0] = 0.68f; p.sunDir[1] = 0.28f; p.sunDir[2] = 0.68f; norm3(p.sunDir);
+        p.sunColor[0] = 1.0f; p.sunColor[1] = 0.64f; p.sunColor[2] = 0.34f; p.sunIntensity = 3.6f;
+        p.skyZenith[0] = 0.09f; p.skyZenith[1] = 0.04f; p.skyZenith[2] = 0.04f;
+        p.skyHorizon[0]= 0.62f; p.skyHorizon[1]= 0.24f; p.skyHorizon[2]= 0.09f;
+        p.fogColor[0]  = 0.44f; p.fogColor[1]  = 0.18f; p.fogColor[2]  = 0.08f;
+        p.fogDensity = 0.0028f; p.atmoDensity = 0.95f; p.starVisibility = 0.18f;
         p.hasLiquid = true; p.liquidLevel = -1.6f;
-        p.liquidColor[0] = 1.0f; p.liquidColor[1] = 0.34f; p.liquidColor[2] = 0.04f;
-        p.liquidEmissive = 2.4f; p.liquidRough = 0.28f;
-        p.terrainAmp = 26.0f; p.terrainFreq = 0.012f; p.ridgeWeight = 0.55f; p.craterWeight = 0.38f; p.rockSlopeThresh = 0.74f;
+        p.liquidColor[0] = 1.0f; p.liquidColor[1] = 0.30f; p.liquidColor[2] = 0.03f;
+        p.liquidEmissive = 2.9f; p.liquidRough = 0.28f;
+        p.terrainAmp = 25.0f; p.terrainFreq = 0.012f; p.ridgeWeight = 0.66f; p.craterWeight = 0.36f; p.rockSlopeThresh = 0.74f;
 
         p.surfaceMats[0] = generate_rock_mineral_genome(rng.next_u64(), MFAM_ROCK_FRACTURE, &p.matLabels[0]);
+        p.surfaceMats[0].colA[0]=0.15f; p.surfaceMats[0].colA[1]=0.14f; p.surfaceMats[0].colA[2]=0.15f;
+        p.surfaceMats[0].colB[0]=0.26f; p.surfaceMats[0].colB[1]=0.23f; p.surfaceMats[0].colB[2]=0.21f;
         p.surfaceMats[1] = generate_rock_mineral_genome(rng.next_u64(), MFAM_MINERAL_ORE,   &p.matLabels[1]);
-        // Golden pyrite / sulfur / glowing magma veins!
-        p.surfaceMats[1].colC[0]=0.98f; p.surfaceMats[1].colC[1]=0.74f; p.surfaceMats[1].colC[2]=0.14f;
-        p.surfaceMats[1].colC[3]=0.75f; p.surfaceMats[1].pbr[3]=0.88f; p.surfaceMats[1].flags = 3u;
+        p.surfaceMats[1].colA[0]=0.16f; p.surfaceMats[1].colA[1]=0.15f; p.surfaceMats[1].colA[2]=0.15f;
+        p.surfaceMats[1].colC[0]=0.96f; p.surfaceMats[1].colC[1]=0.68f; p.surfaceMats[1].colC[2]=0.12f;
+        p.surfaceMats[1].colC[3]=0.70f; p.surfaceMats[1].pbr[3]=0.92f; p.surfaceMats[1].flags = 3u;
         p.surfaceMats[2] = generate_soil_dirt_genome(rng.next_u64(),    MFAM_SOIL_RIPPLED,  &p.matLabels[2]);
         p.surfaceMats[2].colA[0]=0.18f; p.surfaceMats[2].colA[1]=0.16f; p.surfaceMats[2].colA[2]=0.15f;
-        p.surfaceMats[2].colB[0]=0.26f; p.surfaceMats[2].colB[1]=0.22f; p.surfaceMats[2].colB[2]=0.18f;
+        p.surfaceMats[2].colB[0]=0.28f; p.surfaceMats[2].colB[1]=0.22f; p.surfaceMats[2].colB[2]=0.18f;
         p.surfaceMats[3] = generate_soil_dirt_genome(rng.next_u64(),    MFAM_SOIL_CRACKED,  &p.matLabels[3]);
-        p.surfaceMats[3].colA[0]=0.72f; p.surfaceMats[3].colA[1]=0.62f; p.surfaceMats[3].colA[2]=0.18f; // sulfur crust!
+        p.surfaceMats[3].colA[0]=0.56f; p.surfaceMats[3].colA[1]=0.46f; p.surfaceMats[3].colA[2]=0.14f;
         p.surfaceMats[4] = generate_bark_or_wood_genome(rng.next_u64(), false, false, &p.matLabels[4]);
-        p.surfaceMats[4].colA[0]=0.14f; p.surfaceMats[4].colA[1]=0.12f; p.surfaceMats[4].colA[2]=0.12f;
+        p.surfaceMats[4].colA[0]=0.16f; p.surfaceMats[4].colA[1]=0.13f; p.surfaceMats[4].colA[2]=0.12f;
         p.surfaceMats[5] = generate_bark_or_wood_genome(rng.next_u64(), true,  false, &p.matLabels[5]);
 
         p.foliageMats[0] = generate_foliage_genome(rng.next_u64(), FFAM_SUCCULENT_RIB,   true, &p.matLabels[6]);
-        p.foliageMats[0].colBase[0]=0.88f; p.foliageMats[0].colBase[1]=0.58f; p.foliageMats[0].colBase[2]=0.10f;
-        p.foliageMats[0].colVein[0]=1.0f;  p.foliageMats[0].colVein[1]=0.42f; p.foliageMats[0].colVein[2]=0.08f;
-        p.foliageMats[1] = generate_foliage_genome(rng.next_u64(), FFAM_MUSHROOM_CAP,    true, &p.matLabels[7]);
-        p.foliageMats[1].colBase[0]=0.24f; p.foliageMats[1].colBase[1]=0.14f; p.foliageMats[1].colBase[2]=0.12f;
-        p.foliageMats[1].colVein[0]=1.0f;  p.foliageMats[1].colVein[1]=0.48f; p.foliageMats[1].colVein[2]=0.08f;
+        p.foliageMats[0].colBase[0]=0.86f; p.foliageMats[0].colBase[1]=0.48f; p.foliageMats[0].colBase[2]=0.08f;
+        p.foliageMats[0].colTip[0] =1.0f;  p.foliageMats[0].colTip[1] =0.76f; p.foliageMats[0].colTip[2] =0.18f;
+        p.foliageMats[0].colVein[0]=1.0f;  p.foliageMats[0].colVein[1]=0.38f; p.foliageMats[0].colVein[2]=0.05f;
+        p.foliageMats[0].flags = 3u; // glowing sulfur/amber crystal prisms!
+        p.foliageMats[1] = generate_foliage_genome(rng.next_u64(), FFAM_BROADLEAF_SPRAY, false, &p.matLabels[7]);
+        // Scorched volcanic autumn/ember-ash foliage on gnarled trees!
+        p.foliageMats[1].colBase[0]=0.26f; p.foliageMats[1].colBase[1]=0.11f; p.foliageMats[1].colBase[2]=0.06f;
+        p.foliageMats[1].colTip[0] =0.58f; p.foliageMats[1].colTip[1] =0.24f; p.foliageMats[1].colTip[2] =0.07f;
+        p.foliageMats[1].colVein[0]=0.86f; p.foliageMats[1].colVein[1]=0.36f; p.foliageMats[1].colVein[2]=0.08f;
         p.foliageMats[2] = generate_foliage_genome(rng.next_u64(), FFAM_FLOWER_BLOSSOM,  true, &p.matLabels[8]);
-        p.foliageMats[2].colBase[0]=0.98f; p.foliageMats[2].colBase[1]=0.32f; p.foliageMats[2].colBase[2]=0.06f;
-        p.foliageMats[3] = generate_foliage_genome(rng.next_u64(), FFAM_BROADLEAF_SPRAY, false,&p.matLabels[9]);
+        p.foliageMats[2].colBase[0]=0.96f; p.foliageMats[2].colBase[1]=0.28f; p.foliageMats[2].colBase[2]=0.04f;
+        p.foliageMats[3] = generate_foliage_genome(rng.next_u64(), FFAM_MUSHROOM_CAP,    true, &p.matLabels[9]);
+        p.foliageMats[3].colBase[0]=0.22f; p.foliageMats[3].colBase[1]=0.12f; p.foliageMats[3].colBase[2]=0.10f;
+        p.foliageMats[3].colTip[0] =0.46f; p.foliageMats[3].colTip[1] =0.20f; p.foliageMats[3].colTip[2] =0.10f;
 
-        p.trees.push_back(generate_tree_genome(rng.next_u64(), TREE_FUNGAL_ALIEN, 4, 7, 0.70f));
-        p.flowers.push_back(generate_flower_genome(rng.next_u64(), FLOWER_OPEN_CUP, 8, 6, 0.65f));
-        p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_CRYSTAL_SPIRE,  6, 0.75f));
-        p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_MUSHROOM_CLUST, 7, 0.70f));
-        p.floraDensity = 0.42f; p.boulderDensity = 1.35f;
+        p.trees.push_back(generate_tree_genome(rng.next_u64(), TREE_ACACIA, 4, 7, 0.15f));
+        p.flowers.push_back(generate_flower_genome(rng.next_u64(), FLOWER_OPEN_CUP, 8, 7, 0.55f));
+        p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_CRYSTAL_SPIRE,  6, 0.55f));
+        p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_MUSHROOM_CLUST, 9, 0.65f));
+        p.floraDensity = 0.42f; p.boulderDensity = 1.40f;
 
     } else {
-        // WORLD_AIRLESS_MOON: Cratered regolith, metallic iron-nickel meteorites, crystal outcrops, black starry sky
+        // WORLD_AIRLESS_MOON: Cratered regolith, metallic iron-nickel meteorites, smoky quartz crystals, black starry sky
         p.subtitle = "Airless Cratered Regolith & Ore Moon";
-        p.sunDir[0] = 0.72f; p.sunDir[1] = 0.34f; p.sunDir[2] = 0.60f; norm3(p.sunDir);
-        p.sunColor[0] = 1.0f; p.sunColor[1] = 0.99f; p.sunColor[2] = 0.96f; p.sunIntensity = 3.8f;
-        p.skyZenith[0] = 0.004f; p.skyZenith[1] = 0.005f; p.skyZenith[2] = 0.009f;
-        p.skyHorizon[0]= 0.008f; p.skyHorizon[1]= 0.010f; p.skyHorizon[2]= 0.016f;
-        p.fogColor[0]  = 0.01f;  p.fogColor[1]  = 0.01f;  p.fogColor[2]  = 0.015f;
+        p.sunDir[0] = 0.78f; p.sunDir[1] = 0.28f; p.sunDir[2] = 0.56f; norm3(p.sunDir);
+        p.sunColor[0] = 1.0f; p.sunColor[1] = 0.98f; p.sunColor[2] = 0.94f; p.sunIntensity = 4.2f;
+        p.skyZenith[0] = 0.002f; p.skyZenith[1] = 0.003f; p.skyZenith[2] = 0.006f;
+        p.skyHorizon[0]= 0.005f; p.skyHorizon[1]= 0.006f; p.skyHorizon[2]= 0.010f;
+        p.fogColor[0]  = 0.005f; p.fogColor[1]  = 0.006f; p.fogColor[2]  = 0.010f;
         p.fogDensity = 0.0f; p.atmoDensity = 0.0f; p.starVisibility = 1.0f;
         p.hasRings = true; p.ringTilt = 0.22f;
         p.ringColor[0] = 0.84f; p.ringColor[1] = 0.80f; p.ringColor[2] = 0.74f;
         p.hasCompanion = true;
-        p.companionDir[0] = -0.25f; p.companionDir[1] = 0.30f; p.companionDir[2] = -0.92f; norm3(p.companionDir);
-        p.companionColor[0] = 0.28f; p.companionColor[1] = 0.54f; p.companionColor[2] = 0.88f; p.companionRadius = 0.14f;
+        p.companionDir[0] = -0.24f; p.companionDir[1] = 0.26f; p.companionDir[2] = -0.94f; norm3(p.companionDir);
+        p.companionColor[0] = 0.26f; p.companionColor[1] = 0.52f; p.companionColor[2] = 0.86f; p.companionRadius = 0.14f;
         p.hasLiquid = false;
-        p.terrainAmp = 18.0f; p.terrainFreq = 0.013f; p.ridgeWeight = 0.22f; p.craterWeight = 0.92f; p.rockSlopeThresh = 0.82f;
+        p.terrainAmp = 18.0f; p.terrainFreq = 0.013f; p.ridgeWeight = 0.30f; p.craterWeight = 0.98f; p.rockSlopeThresh = 0.82f;
 
         p.surfaceMats[0] = generate_rock_mineral_genome(rng.next_u64(), MFAM_ROCK_FRACTURE, &p.matLabels[0]);
-        p.surfaceMats[0].colA[0]=0.38f; p.surfaceMats[0].colA[1]=0.38f; p.surfaceMats[0].colA[2]=0.39f;
-        p.surfaceMats[0].colB[0]=0.52f; p.surfaceMats[0].colB[1]=0.51f; p.surfaceMats[0].colB[2]=0.50f;
+        p.surfaceMats[0].colA[0]=0.30f; p.surfaceMats[0].colA[1]=0.30f; p.surfaceMats[0].colA[2]=0.31f;
+        p.surfaceMats[0].colB[0]=0.44f; p.surfaceMats[0].colB[1]=0.43f; p.surfaceMats[0].colB[2]=0.42f;
         p.surfaceMats[1] = generate_rock_mineral_genome(rng.next_u64(), MFAM_MINERAL_ORE,   &p.matLabels[1]);
-        // Metallic titanium / iron-nickel / gold-flecked meteorite ore!
-        p.surfaceMats[1].colC[0]=0.82f; p.surfaceMats[1].colC[1]=0.76f; p.surfaceMats[1].colC[2]=0.62f;
+        p.surfaceMats[1].colA[0]=0.24f; p.surfaceMats[1].colA[1]=0.24f; p.surfaceMats[1].colA[2]=0.26f;
+        p.surfaceMats[1].colC[0]=0.82f; p.surfaceMats[1].colC[1]=0.74f; p.surfaceMats[1].colC[2]=0.56f;
         p.surfaceMats[1].pbr[3]=0.94f;
         p.surfaceMats[2] = generate_soil_dirt_genome(rng.next_u64(),    MFAM_SOIL_RIPPLED,  &p.matLabels[2]);
-        p.surfaceMats[2].colA[0]=0.44f; p.surfaceMats[2].colA[1]=0.43f; p.surfaceMats[2].colA[2]=0.42f;
-        p.surfaceMats[2].colB[0]=0.32f; p.surfaceMats[2].colB[1]=0.31f; p.surfaceMats[2].colB[2]=0.31f;
+        p.surfaceMats[2].colA[0]=0.40f; p.surfaceMats[2].colA[1]=0.39f; p.surfaceMats[2].colA[2]=0.38f;
+        p.surfaceMats[2].colB[0]=0.28f; p.surfaceMats[2].colB[1]=0.27f; p.surfaceMats[2].colB[2]=0.27f;
         p.surfaceMats[3] = generate_soil_dirt_genome(rng.next_u64(),    MFAM_SOIL_CRACKED,  &p.matLabels[3]);
-        p.surfaceMats[3].colA[0]=0.56f; p.surfaceMats[3].colA[1]=0.55f; p.surfaceMats[3].colA[2]=0.53f;
+        p.surfaceMats[3].colA[0]=0.50f; p.surfaceMats[3].colA[1]=0.49f; p.surfaceMats[3].colA[2]=0.47f;
         p.surfaceMats[4] = generate_rock_mineral_genome(rng.next_u64(), MFAM_ROCK_CRYSTAL,  &p.matLabels[4]);
         p.surfaceMats[5] = generate_rock_mineral_genome(rng.next_u64(), MFAM_ROCK_STRATIFIED,&p.matLabels[5]);
 
         p.foliageMats[0] = generate_foliage_genome(rng.next_u64(), FFAM_SUCCULENT_RIB, true, &p.matLabels[6]);
-        p.foliageMats[0].colBase[0]=0.68f; p.foliageMats[0].colBase[1]=0.76f; p.foliageMats[0].colBase[2]=0.86f;
+        p.foliageMats[0].colBase[0]=0.36f; p.foliageMats[0].colBase[1]=0.42f; p.foliageMats[0].colBase[2]=0.50f;
+        p.foliageMats[0].colTip[0] =0.72f; p.foliageMats[0].colTip[1] =0.76f; p.foliageMats[0].colTip[2] =0.84f;
+        p.foliageMats[0].flags = 2u; // smoky lunar quartz crystal!
         p.foliageMats[1] = p.foliageMats[0]; p.matLabels[7] = "Quartz Prism";
         p.foliageMats[2] = p.foliageMats[0]; p.matLabels[8] = "Mineral Shard";
         p.foliageMats[3] = p.foliageMats[0]; p.matLabels[9] = "Ore Crystal";
 
-        p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_CRYSTAL_SPIRE, 6, 0.15f));
-        p.floraDensity = 0.22f; p.boulderDensity = 1.65f;
+        p.plants.push_back(generate_plant_genome(rng.next_u64(), PLANT_CRYSTAL_SPIRE, 6, 0.04f));
+        p.floraDensity = 0.20f; p.boulderDensity = 1.65f;
     }
 
     return p;

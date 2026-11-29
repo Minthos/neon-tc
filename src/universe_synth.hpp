@@ -221,29 +221,37 @@ void main() {
         met    = mix(metBase, metVein, ore);
         if ((G.flags & 1u) != 0u) emissive = ore * G.colC.w;
     } else if (G.family == 4u) {
-        // MFAM_SOIL_ORGANIC: Humus loam, pebbles, moss / lichen / alien mycelium turf
-        float clump = fbmTile(uv, ivec2(6, 6), 4, s + 51u);
+        // MFAM_SOIL_ORGANIC: Rich multi-scale forest loam, soil crumbs, pebbles & velvety moss/mycelium tufts
+        float macro = fbmTile(uv, ivec2(6, 6), 4, s + 51u);
+        float midN  = fbmTile(uv, ivec2(18, 18), 4, s + 54u);
+        float fineN = fbmTile(uv, ivec2(52, 52), 3, s + 55u);
         vec4 vTuft  = voronoiTile(uv, anisoPer(G.scales.y, 1.0), s + 52u);
-        vec4 vMicro = voronoiTile(uv, ivec2(104, 104), s + 53u);
-        float cover = smoothstep(0.68 - G.veins.z * 0.48, 0.86 - G.veins.z * 0.40, clump);
+        vec4 vMicro = voronoiTile(uv, ivec2(112, 112), s + 53u);
+        // Natural feathered organic moss boundary broken up by high-frequency tufts!
+        float clump = macro * 0.56 + midN * 0.30 + fineN * 0.14;
+        float cover = smoothstep(0.64 - G.veins.z * 0.44, 0.80 - G.veins.z * 0.38, clump);
 
-        vec3 dirt = mix(cA, cB, vTuft.z * 0.65 + (1.0 - vMicro.x) * 0.35);
-        vec3 bio  = mix(cC * 0.72, cC * 1.32, clamp(vTuft.w * 0.6 + (1.0 - vMicro.x) * 0.4, 0.0, 1.0));
-        albedo = mix(dirt, bio, cover) + (bn1 - 0.5) * 0.04;
-        height = clamp(0.28 * (1.0 - cover) + cover * (0.48 + 0.30 * (1.0 - vTuft.x) + 0.22 * (1.0 - vMicro.x)), 0.0, 1.0);
-        rough  = clamp(roughBase - 0.06 * cover + (bn2 - 0.5) * 0.06, 0.65, 0.98);
+        vec3 dirt = mix(cA, cB, clamp(midN * 0.45 + vTuft.z * 0.35 + (1.0 - vMicro.x) * 0.20, 0.0, 1.0));
+        // Subtle scattered dark organic twigs / dry humus flecks
+        float fleck = smoothstep(0.76, 0.90, fineN) * (1.0 - cover * 0.5);
+        dirt = mix(dirt, cA * 0.55, fleck * 0.55);
+        vec3 bio  = mix(cC * 0.62, cC * 1.28, clamp(fineN * 0.48 + vTuft.w * 0.32 + (1.0 - vMicro.x) * 0.20, 0.0, 1.0));
+        albedo = mix(dirt, bio, cover) + (bn1 - 0.5) * 0.036;
+        height = clamp(0.24 * (1.0 - cover) + 0.14 * midN + cover * (0.42 + 0.26 * fineN + 0.18 * (1.0 - vMicro.x)), 0.0, 1.0);
+        rough  = clamp(roughBase - 0.05 * cover + (bn2 - 0.5) * 0.06, 0.68, 0.98);
         if ((G.flags & 1u) != 0u) emissive = cover * smoothstep(0.55, 0.92, vTuft.w) * G.colC.w;
     } else if (G.family == 5u) {
-        // MFAM_SOIL_CRACKED: Desiccated polygonal clay mudflats & alkali salt crusts
-        float w = (fbmTile(uv, ivec2(6, 6), 3, s + 61u) - 0.5) * 0.03;
-        vec4 vPlate = voronoiTile(fract(uv + vec2(w, -w)), anisoPer(G.scales.x, 1.0), s + 62u);
+        // MFAM_SOIL_CRACKED: Domain-warped desiccated polygonal clay mudflats & alkali crusts
+        float w1 = (fbmTile(uv, ivec2(5, 5), 4, s + 61u) - 0.5) * 0.065;
+        float w2 = (fbmTile(uv, ivec2(9, 9), 3, s + 64u) - 0.5) * 0.045;
+        vec4 vPlate = voronoiTile(fract(uv + vec2(w1, w2)), anisoPer(G.scales.x, 1.0), s + 62u);
         float fineN = fbmTile(uv, ivec2(24, 24), 4, s + 63u);
-        float crack = (1.0 - smoothstep(0.015, 0.13, vPlate.y)) * G.structure.z;
-        // Characteristic upturned cupped rim along mud polygon edges!
-        float rim   = smoothstep(0.06, 0.16, vPlate.y) * (1.0 - smoothstep(0.16, 0.42, vPlate.y));
-        vec3 plateCol = mix(cA, cB, vPlate.z * 0.45 + fineN * 0.55);
-        albedo = mix(plateCol * (0.94 + 0.14 * rim), cC, clamp(crack * 0.92, 0.0, 1.0)) + (bn1 - 0.5) * 0.038;
-        height = clamp(0.56 + 0.22 * rim + 0.14 * fineN - 0.58 * crack, 0.0, 1.0);
+        float grit  = fbmTile(uv, ivec2(64, 64), 3, s + 65u);
+        float crack = (1.0 - smoothstep(0.012, 0.11, vPlate.y)) * G.structure.z;
+        float rim   = smoothstep(0.05, 0.16, vPlate.y) * (1.0 - smoothstep(0.16, 0.42, vPlate.y));
+        vec3 plateCol = mix(cA, cB, clamp(vPlate.z * 0.40 + fineN * 0.45 + grit * 0.15, 0.0, 1.0));
+        albedo = mix(plateCol * (0.92 + 0.14 * rim), cC, clamp(crack * 0.94, 0.0, 1.0)) + (bn1 - 0.5) * 0.036;
+        height = clamp(0.56 + 0.22 * rim + 0.14 * fineN + 0.06 * grit - 0.62 * crack, 0.0, 1.0);
         rough  = clamp(roughBase + 0.14 * crack - 0.10 * rim + (bn2 - 0.5) * 0.06, 0.48, 0.98);
     } else if (G.family == 6u) {
         // MFAM_SOIL_RIPPLED: Wind-rippled sand, Martian ochre dust, volcanic ash regolith w/ pebbles
@@ -400,78 +408,106 @@ void main() {
     float nStr = F.surface.w;
 
     if (F.family == 0u) {
-        // FFAM_BROADLEAF_SPRAY: 5-7 parametric veined leaves on a woody twig
-        float twigX = (uv.x - 0.5) + 0.022 * sin(uv.y * 9.0 + float(F.seed));
-        float dTwig = max(abs(twigX) - 0.015 * (1.2 - 0.6 * uv.y), max(0.04 - uv.y, uv.y - 0.84));
+        // FFAM_BROADLEAF_SPRAY: Lush 9-leaf botanical branchlet cluster with organic venation & depth!
+        float twigX = (uv.x - 0.5) + 0.028 * sin(uv.y * 8.0 + float(F.seed));
+        float dTwig = max(abs(twigX) - 0.014 * (1.2 - 0.7 * uv.y), max(0.03 - uv.y, uv.y - 0.86));
         float bestA = 1.0 - smoothstep(-0.008, 0.008, dTwig);
-        float bestH = bestA * 0.45;
+        float bestH = bestA * 0.42;
         float bestT = 0.06;
-        vec3  bestC = mix(vec3(0.24, 0.17, 0.11), cBase * 0.5, 0.35);
+        vec3  bestC = mix(vec3(0.22, 0.15, 0.10), cBase * 0.45, 0.30);
         float bestR = 0.78;
 
-        const vec4 kPos[7] = vec4[7](
-            vec4(0.50, 0.46,  0.00, 0.50),
-            vec4(0.49, 0.36, -0.74, 0.44),
-            vec4(0.51, 0.38,  0.72, 0.44),
-            vec4(0.49, 0.22, -1.04, 0.42),
-            vec4(0.51, 0.24,  1.02, 0.42),
-            vec4(0.49, 0.10, -1.24, 0.34),
-            vec4(0.51, 0.11,  1.22, 0.34)
+        const vec4 kPos[9] = vec4[9](
+            vec4(0.50, 0.50,  0.02, 0.48),
+            vec4(0.47, 0.44, -0.58, 0.44),
+            vec4(0.53, 0.45,  0.56, 0.44),
+            vec4(0.45, 0.30, -0.92, 0.44),
+            vec4(0.55, 0.31,  0.90, 0.44),
+            vec4(0.44, 0.16, -1.16, 0.40),
+            vec4(0.56, 0.17,  1.14, 0.40),
+            vec4(0.32, 0.24, -0.35, 0.36),
+            vec4(0.68, 0.26,  0.34, 0.36)
         );
-        int cnt = clamp(int(round(F.layoutP.x)), 5, 7);
-        for (int i = 0; i < cnt; ++i) {
+        for (int i = 0; i < 9; ++i) {
             vec2 org = kPos[i].xy;
-            float ang = kPos[i].z * clamp(F.layoutP.y, 0.65, 1.25);
+            float ang = kPos[i].z * clamp(F.layoutP.y, 0.70, 1.18);
             float scl = kPos[i].w;
             vec2 d = (uv - org) / scl;
             float ca = cos(ang), sa = sin(ang);
             vec2 lp = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
-            vec4 lf = evalParamLeaf(lp, float(i) * 0.21 + 0.15, F.shape.x, F.shape.y, F.shape.z, F.shape.w);
-            if (lf.x > 0.02 && (lf.x >= bestA * 0.8 || i == 0)) {
+            vec4 lf = evalParamLeaf(lp, float(i) * 0.17 + 0.11, F.shape.x, F.shape.y, F.shape.z, F.shape.w);
+            if (lf.x > 0.02 && (lf.x >= bestA * 0.75 || i == 0)) {
                 float bl = clamp(lf.x, 0.0, 1.0);
-                vec3 lc = mix(cBase, cTip, clamp(lf.w * 0.68 + bioN * 0.32, 0.0, 1.0));
-                lc = mix(lc, cVein, smoothstep(0.45, 0.85, lf.y) * 0.55);
+                float leafVar = hash12(vec2(float(i), 3.0), F.seed);
+                vec3 lc = mix(cBase, cTip, clamp(lf.w * 0.62 + bioN * 0.26 + leafVar * 0.18, 0.0, 1.0));
+                lc *= (0.86 + 0.26 * leafVar);
+                lc = mix(lc, cVein, smoothstep(0.45, 0.85, lf.y) * 0.48);
                 bestC = mix(bestC, lc, bl);
-                bestH = mix(bestH, lf.y, bl);
+                bestH = mix(bestH, lf.y * (0.85 + 0.15 * float(i) / 9.0), bl);
                 bestT = mix(bestT, lf.z, bl);
                 bestR = mix(bestR, F.surface.x + 0.16 * (1.0 - lf.y), bl);
                 bestA = max(bestA, lf.x);
             }
         }
-        albedo = mix(mix(cBase, cTip, 0.4), bestC, smoothstep(0.05, 0.45, bestA)) + (bn1 - 0.5) * 0.02;
+        albedo = mix(mix(cBase, cTip, 0.38), bestC, smoothstep(0.05, 0.45, bestA)) + (bn1 - 0.5) * 0.022;
         height = bestH; rough = bestR; alpha = bestA; transOrEmiss = bestT;
 
     } else if (F.family == 1u) {
-        // FFAM_CONIFER_NEEDLES: Dense radiating pine/fir/frost needles along woody branchlet
-        float twigX = (uv.x - 0.5);
-        float dTwig = max(abs(twigX) - 0.018 * (1.2 - 0.7 * uv.y), max(0.03 - uv.y, uv.y - 0.94));
-        float bestA = 1.0 - smoothstep(-0.008, 0.008, dTwig);
-        float bestH = bestA * 0.40;
-        vec3  bestC = vec3(0.26, 0.18, 0.12);
-        int pairs = clamp(int(round(F.layoutP.x)), 10, 20);
-        for (int i = 0; i < pairs; ++i) {
-            float fy = 0.08 + 0.82 * (float(i) / float(pairs));
-            float len = 0.38 * (1.0 - 0.62 * pow(fy, 1.4));
-            for (int side = -1; side <= 1; side += 2) {
-                float jitter = (hash12(vec2(float(i), float(side + 2)), F.seed) - 0.5) * 0.25;
-                float ang = float(side) * (0.72 + 0.25 * (1.0 - fy) + jitter);
-                vec2 d = (uv - vec2(0.5, fy)) / max(len, 0.08);
-                float ca = cos(ang), sa = sin(ang);
-                vec2 lp = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
-                float t = clamp(lp.y, 0.0, 1.0);
-                float hw = F.shape.x * (1.0 - 0.75 * t);
-                float dn = max(abs(lp.x) - hw, max(-lp.y, lp.y - 1.0));
-                float na = 1.0 - smoothstep(-0.018, 0.018, dn);
-                if (na > bestA) {
-                    vec3 nc = mix(cBase, cTip, clamp(pow(t, 1.1) * 0.85 + bioN * 0.2, 0.0, 1.0));
-                    bestC = mix(bestC, nc, na);
-                    bestH = mix(bestH, 0.35 + 0.55 * (1.0 - abs(lp.x) / max(hw, 0.01)), na);
-                    bestA = max(bestA, na);
+        // FFAM_CONIFER_NEEDLES: Lush multi-twig evergreen pine/spruce bough (main shoot + 4 side shoots!)
+        float bestA = 0.0, bestH = 0.25;
+        vec3 bestC = vec3(0.22, 0.15, 0.10);
+
+        // 5 sub-twigs forming a full fan-shaped evergreen bough!
+        const vec4 kTwigs[5] = vec4[5](
+            vec4(0.50, 0.06,  0.00, 0.86),
+            vec4(0.48, 0.16, -0.52, 0.64),
+            vec4(0.52, 0.18,  0.50, 0.64),
+            vec4(0.48, 0.38, -0.44, 0.50),
+            vec4(0.52, 0.40,  0.42, 0.50)
+        );
+        for (int tw = 0; tw < 5; ++tw) {
+            vec2 o = kTwigs[tw].xy;
+            float a = kTwigs[tw].z;
+            float L = kTwigs[tw].w;
+            vec2 d = (uv - o) / L;
+            float ca = cos(a), sa = sin(a);
+            vec2 tp = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
+            // Woody shoot axis
+            float dt = max(abs(tp.x) - 0.018 * (1.1 - 0.6 * clamp(tp.y, 0.0, 1.0)), max(-tp.y, tp.y - 0.96));
+            float ta = 1.0 - smoothstep(-0.012, 0.012, dt);
+            if (ta > bestA) { bestC = vec3(0.24, 0.16, 0.10); bestH = 0.42; bestA = ta; }
+
+            // Dense pairs of crisp pine needles along each shoot!
+            if (tp.y > -0.05 && tp.y < 1.08 && abs(tp.x) < 0.42) {
+                float yScaled = tp.y * 15.0;
+                int baseI = int(floor(yScaled));
+                for (int di = -1; di <= 1; ++di) {
+                    int idx = baseI + di;
+                    if (idx < 0 || idx > 14) continue;
+                    float fy = (float(idx) + 0.5) / 15.0;
+                    float nLen = 0.28 * (1.0 - 0.55 * pow(fy, 1.5));
+                    for (int side = -1; side <= 1; side += 2) {
+                        float j = (hash12(vec2(float(idx + tw * 17), float(side + 2)), F.seed) - 0.5) * 0.28;
+                        float na = float(side) * (0.58 + 0.22 * (1.0 - fy) + j);
+                        vec2 nd = (tp - vec2(0.0, fy)) / max(nLen, 0.06);
+                        float cn = cos(na), sn = sin(na);
+                        vec2 np = vec2(cn * nd.x - sn * nd.y, sn * nd.x + cn * nd.y);
+                        float nt = clamp(np.y, 0.0, 1.0);
+                        float hw = 0.13 * (1.0 - 0.72 * nt);
+                        float dn = max(abs(np.x) - hw, max(-np.y, np.y - 1.0));
+                        float aN = 1.0 - smoothstep(-0.024, 0.024, dn);
+                        if (aN > bestA * 0.85) {
+                            vec3 nc = mix(cBase, cTip, clamp(pow(nt, 1.05) * 0.78 + bioN * 0.22, 0.0, 1.0));
+                            bestC = mix(bestC, nc, aN);
+                            bestH = mix(bestH, 0.35 + 0.55 * (1.0 - abs(np.x) / max(hw, 0.01)), aN);
+                            bestA = max(bestA, aN);
+                        }
+                    }
                 }
             }
         }
-        albedo = mix(mix(cBase, cTip, 0.45), bestC, smoothstep(0.05, 0.45, bestA)) + (bn1 - 0.5) * 0.02;
-        height = bestH; rough = F.surface.x; alpha = bestA; transOrEmiss = F.colTip.w * 0.85;
+        albedo = mix(mix(cBase, cTip, 0.40), bestC, smoothstep(0.05, 0.45, bestA)) + (bn1 - 0.5) * 0.02;
+        height = bestH; rough = F.surface.x; alpha = bestA; transOrEmiss = F.colTip.w * 0.75;
 
     } else if (F.family == 2u) {
         // FFAM_PALM_FERN_FROND: Arching central rachis + symmetric pinnate feather leaflets!
@@ -589,18 +625,35 @@ void main() {
                      ? clamp((spot * 0.95 + smoothstep(0.65, 1.0, r) * 0.55) * F.colVein.w, 0.0, 1.0)
                      : F.colTip.w;
     } else {
-        // FFAM_SUCCULENT_RIB: Ribbed cactus/agave skin OR crystalline hexagonal flora!
-        float ribs = max(4.0, round(F.shape.x));
-        float ribWave = 0.5 + 0.5 * cos(uv.x * 6.2831853 * ribs);
-        float spineGridX = abs(fract(uv.x * ribs) - 0.5);
-        float spineGridY = abs(fract(uv.y * F.shape.z) - 0.5);
-        float areole = (1.0 - smoothstep(0.06, 0.14, length(vec2(spineGridX, spineGridY)))) * F.surface.z;
-        vec3 body = mix(cBase, cTip, ribWave * 0.75 + bioN * 0.25);
-        albedo = mix(body, cVein, areole) + (bn1 - 0.5) * 0.025;
-        height = clamp(0.25 + 0.60 * ribWave + 0.20 * areole, 0.0, 1.0);
-        rough  = clamp(F.surface.x - 0.18 * float((F.flags & 2u) != 0u), 0.14, 0.92);
-        alpha  = 1.0;
-        transOrEmiss = ((F.flags & 1u) != 0u) ? clamp((0.35 + 0.65 * ribWave) * F.colVein.w, 0.0, 1.0) : F.colTip.w;
+        // FFAM_SUCCULENT_RIB: Either smooth faceted mineral crystal (flags&2) OR ribbed cactus/agave skin!
+        if ((F.flags & 2u) != 0u) {
+            // Natural mineral quartz/amethyst/ice crystal prism faces: horizontal growth striations + milky base!
+            float stria = 0.5 + 0.5 * sin(uv.y * 140.0 + bioN * 4.0);
+            float microF = vnoise(uv * vec2(12.0, 40.0), F.seed + 91u);
+            float milky = smoothstep(0.55, 0.0, uv.y) * 0.45 + smoothstep(0.70, 0.95, microF) * 0.25;
+            vec3 cryCol = mix(cBase, cTip, clamp(uv.y * 0.65 + milky * 0.55, 0.0, 1.0));
+            cryCol = mix(cryCol, vec3(0.95, 0.97, 1.0), milky * 0.35);
+            albedo = cryCol + (bn1 - 0.5) * 0.018;
+            height = clamp(0.45 + 0.22 * stria + 0.25 * microF, 0.0, 1.0);
+            rough  = clamp(0.08 + 0.16 * milky + (bn2 - 0.5) * 0.03, 0.06, 0.36);
+            alpha  = 1.0;
+            transOrEmiss = ((F.flags & 1u) != 0u) ? clamp((0.25 + 0.75 * uv.y) * F.colVein.w, 0.0, 1.0) : 0.45;
+            nStr = 0.85;
+        } else {
+            // Organic cactus/agave skin: subtle waxy bloom + fine spine areoles (3D ribs are real geometry!)
+            float ribs = max(4.0, round(F.shape.x));
+            float ribWave = 0.5 + 0.5 * cos(uv.x * 6.2831853 * ribs);
+            float spineGridX = abs(fract(uv.x * ribs) - 0.5);
+            float spineGridY = abs(fract(uv.y * F.shape.z) - 0.5);
+            float areole = (1.0 - smoothstep(0.04, 0.11, length(vec2(spineGridX, spineGridY)))) * F.surface.z;
+            float waxy = vnoise(uv * 16.0, F.seed + 77u);
+            vec3 body = mix(cBase, cTip, ribWave * 0.55 + waxy * 0.35 + bioN * 0.10);
+            albedo = mix(body, cVein, areole * 0.85) + (bn1 - 0.5) * 0.025;
+            height = clamp(0.32 + 0.46 * ribWave + 0.22 * areole, 0.0, 1.0);
+            rough  = clamp(F.surface.x + 0.12 * waxy - 0.08 * ribWave, 0.34, 0.92);
+            alpha  = 1.0;
+            transOrEmiss = F.colTip.w;
+        }
     }
 
     imageStore(imgA, px, vec4(clamp(albedo, 0.0, 1.0), clamp(height, 0.0, 1.0)));
