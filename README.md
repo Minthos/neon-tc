@@ -314,11 +314,11 @@ Upstream `nntc_encode` performs iterative conjugate-gradient / sparse solves and
 
 ---
 
-## 5. Deep Dive for Intermediate Programmers
+## 5. More about how it works
 
 If you have written a shader that samples an albedo map, a normal map, and a roughness/metallic map, you have all the background needed to understand how JTC-Direct-BC7 works.
 
-### Step 1: Why Compressing PBR Textures Separately Wastes Space
+### Compressing PBR Textures Separately Wastes Space
 
 In a standard renderer, one material (say a brick wall) is stored as three separate compressed textures:
 
@@ -328,7 +328,7 @@ In a standard renderer, one material (say a brick wall) is stored as three separ
 
 That totals 16–20+ bpp before mipmaps, and each texture compressor works blind to the other two. On real materials, wherever brick meets mortar, albedo, normal, and roughness all change at the same pixels. Storing that same edge layout in three independent block-compressed textures spends a large share of the VRAM budget repeating the same geometry.
 
-### Step 2: Rotating Channels Together with PCA / KLT
+### Rotating Channels Together with PCA / KLT
 
 Think of each texel as an 8-number point `(R, G, B, Nx, Ny, Roughness, Metallic, Aux)`. Just as JPEG converts RGB to YCbCr (one brightness channel plus two lower-energy color-difference channels), PCA / KLT computes the best custom 8x8 rotation matrix for each individual material.
 
@@ -343,7 +343,7 @@ We pack `L0..L3` into one standard 4-channel BC7 texture ("Plane 0", 8 bpp) and 
 - 1/4x (8.5 bpp base) or 1/2x (10 bpp base): `L4..L7` vary smoothly across the surface, so Plane 1 is stored at quarter or half resolution.
 - 1x (16 bpp base): complex multi-material surfaces get full resolution on both planes (31 of 196 Bistro materials).
 
-### Step 3: Why a Linear Decoder Works Well on GPUs
+### A Linear Decoder Works Well on GPUs
 
 To turn the 8 latent values `(s0, s1)` back into `(R, G, B, Nx, Ny, Rough, Metal)` inside the shader, you could use a small neural network (like NTC) or a nonlinear polynomial (like NNTC). The tradeoff is how GPUs filter textures.
 
@@ -357,7 +357,7 @@ $$
 
 The shader issues one or two ordinary `textureGrad()` calls—getting full hardware BC7 decompression, mipmapping, and 16x anisotropic filtering—and reconstructs all PBR channels in 14 `dot()` instructions. On Sponza and Bistro 1x, `JTC-Direct-BC7 (Adaptive)` shades faster than standard `BC1+BC5+BC1` (0.92 ms vs 1.05 ms on Sponza; 1.01 ms vs 1.02 ms on Bistro) because most materials issue 1–2 texture fetches instead of 3 and read 40% less VRAM.
 
-### Step 4: The Five Optimizations Behind Quality and Speed
+### Optimizations
 
 1. Spatial-frequency subspace split and GPU 35-partition search: instead of splitting `L0..L3` vs `L4..L7` by global variance alone, the encoder measures within-4x4-block variance so sharp edges always land in full-res Plane 0 while smooth gradients go to Plane 1. For full-res `1x+1x` materials, `SHADER_DIR_ENC_PART35` tests all 35 ways to divide 8 channels into two 4-channel BC7 blocks so loud independent modes (like albedo brightness and normal X) do not fight over the same BC7 block endpoints.
 2. PBR-space weighted BC7 with a 72-flip Hamiltonian walk: inside a BC7 block, `L0` typically has far more visual impact than `L3`. Passing each latent channel's exact PBR sensitivity weight $\omega_k$ into the BC7 encoder (Modes 1, 3, 4, 5, 6, 7) directs endpoints and index bits toward channels that matter visually. To keep 2-subset BC7 modes (Modes 1, 3, 7) fast on GPU, the 32 primary 2-region partition patterns are traversed in minimum-Hamming order (`BC7_P2_WALK32`), flipping on average 2 pixels per step (72 flips total vs 466 naive, 6.5x fewer ops).
