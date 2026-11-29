@@ -28,6 +28,8 @@ results/*
 !results/scene_direct_bistro.png
 !results/scene_direct_bistro_msaa4.png
 !results/planet_summary.csv
+!results/planet_pacing.csv
 !results/planet_descent_showcase.png
 !results/planet_diagnostics_sheet.png
 !results/planet_benchmarks.png
+!results/planet_opportunistic_pacing.png

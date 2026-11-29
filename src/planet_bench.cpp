@@ -1264,13 +1264,14 @@ struct PlanetApp {
         return st;
     }
 
-    // Sync re-baked dirty tiles back into Bank 0 after a live dynamic edit!
+    // Sync active tile views (either hot uncompressed scratch slot or compacted JTC-Direct-BC7!) into Bank 0!
     void sync_rebaked_tiles_to_bank0() {
         const size_t baseMat = procmat::PMAT_COUNT + 1;
         for (size_t i = 0; i < leafTileIds.size(); ++i) {
-            auto& t = quadtree.tiles[leafTileIds[i]];
-            banks[0].texViews[t.texSlotP0] = t.bc7P0View;
-            banks[0].texViews[t.texSlotP1] = t.bc7P1View;
+            int tid = leafTileIds[i];
+            auto& t = quadtree.tiles[tid];
+            banks[0].texViews[t.texSlotP0] = quadtree.tile_active_view_p0(tid);
+            banks[0].texViews[t.texSlotP1] = quadtree.tile_active_view_p1(tid);
             t.matGPU.tex0Idx = uint32_t(t.texSlotP0);
             t.matGPU.tex1Idx = uint32_t(t.texSlotP1);
             banks[0].mats[baseMat + i] = t.matGPU;
@@ -1700,7 +1701,190 @@ int main() {
             }
         }
 
-        std::printf("\nAll renders & results/planet_summary.csv written successfully!\n");
+        // =====================================================================
+        // [6/6] 60-Frame Real-Time Pacing Benchmark:
+        //       Synchronous BC7 Baking vs. Uncompressed Pool + Opportunistic
+        //       Idle-Budget BC7 Compaction (Target: 16.67 ms / 60 FPS)
+        // =====================================================================
+        std::printf("\n[6/6] Running 60-Frame Pacing Benchmark (Sync BC7 vs. Opportunistic Deferred Compaction)...\n");
+        constexpr int N_FRAMES = 60;
+        constexpr double TARGET_FRAME_MS = 16.67;
+        const double palMB = double(app.banks[0].paletteVram) / (1024.0 * 1024.0);
+
+        // Deterministic 60-frame camera path:
+        //   0..15:  Rapid descent with 4-tile quadtree split bursts (on frames 2, 6, 10, 14)
+        //   16..37: Ground-level live sculpting right by the solids clearing (~9-11 ms render load!)
+        //   38..59: Calm exploration glide as opportunistic compactor drains raw slots to 0!
+        auto frame_cam = [&](int f, V3& outEye, M4& outView, M4& outProj) {
+            if (f < 16) {
+                float t = float(f) / 15.0f;
+                outEye = {120.0f * (1 - t) + 1.5f * t, (gY + 260.0f) * (1 - t) + (gY + 4.2f) * t, 220.0f * (1 - t) + 8.5f * t};
+                V3 tgt = {-40.0f * (1 - t) + 4.0f * t, gY + 10.0f * (1 - t) + 1.2f * t, -80.0f * (1 - t) - 10.0f * t};
+                outView = M4::lookAt(outEye, tgt, {0, 1, 0});
+                outProj = M4::perspectiveVk(48.0f * 3.14159265f / 180.0f, aspect, 0.2f, 5000.0f);
+            } else if (f <= 37) {
+                float u = float(f - 16) / 21.0f;
+                outEye = {0.4f + 3.5f * std::sin(u * 1.4f), gY + 3.6f, 7.6f - 1.2f * std::cos(u * 1.4f)};
+                V3 tgt = {2.5f, gY + 0.8f, -12.0f};
+                outView = M4::lookAt(outEye, tgt, {0, 1, 0});
+                outProj = M4::perspectiveVk(46.0f * 3.14159265f / 180.0f, aspect, 0.15f, 3500.0f);
+            } else {
+                float u = float(f - 38) / 21.0f;
+                outEye = {3.8f + 36.0f * u, gY + 3.6f + 26.0f * u, 7.5f + 16.0f * u};
+                V3 tgt = {8.0f, gY + 1.0f, -18.0f};
+                outView = M4::lookAt(outEye, tgt, {0, 1, 0});
+                outProj = M4::perspectiveVk(48.0f * 3.14159265f / 180.0f, aspect, 0.2f, 4000.0f);
+            }
+        };
+
+        // Select 16 leaf tiles to simulate 4-tile quadtree split bursts on frames 2, 6, 10, 14
+        std::vector<int> streamOrder;
+        for (int tid : app.leafTileIds)
+            if (app.quadtree.tiles[tid].level >= 4) streamOrder.push_back(tid);
+        if (streamOrder.size() < 16) {
+            for (int tid : app.leafTileIds)
+                if (app.quadtree.tiles[tid].level == 3 && streamOrder.size() < 16) streamOrder.push_back(tid);
+        }
+        auto trigger_stream_burst = [&](int f) {
+            if (f == 2 || f == 6 || f == 10 || f == 14) {
+                int base = ((f - 2) / 4) * 4;
+                for (int k = 0; k < 4; ++k)
+                    if (base + k < int(streamOrder.size()))
+                        app.quadtree.mark_tile_dirty(streamOrder[base + k]);
+            }
+        };
+
+        // Scripted live digging edits on even frames 16, 18, ..., 36 (11 continuous sculpting strokes!)
+        auto frame_edit = [&](int f, planet::DynamicEditGPU& outE) -> bool {
+            if (f < 16 || f > 36 || (f % 2) != 0) return false;
+            int k = (f - 16) / 2;
+            float a = float(k) * 0.58f;
+            outE = {10.0f + 12.0f * std::cos(a), -20.0f + 10.0f * std::sin(a),
+                    7.5f + float(k % 3) * 1.5f, 3.2f, 0.88f, std::cos(a), std::sin(a),
+                    (k % 3 == 0) ? planet::EDIT_IMPACT_CRATER : planet::EDIT_EXCAVATE};
+            return true;
+        };
+
+        struct FrameTelemetry {
+            const char* phase = "";
+            double syncRenderMs = 0, syncBakeMs = 0, syncTotalMs = 0, syncVramMB = 0;
+            int syncEncodes = 0;
+            double optRenderMs = 0, optSynthMs = 0, optCompactMs = 0, optTotalMs = 0, optVramMB = 0;
+            int rawSlotsUsed = 0, optCompacted = 0, optCoalesced = 0;
+        };
+        std::vector<FrameTelemetry> pacing(N_FRAMES);
+
+        // --- Pass A: Synchronous BC7 Baking ---
+        app.quadtree.clear_dynamic_edits_and_mark_all_clean_bc7();
+        app.quadtree.bake_dirty_tiles(app.encoder, rdLambda, true, nullptr);
+        app.sync_rebaked_tiles_to_bank0();
+
+        int totalSyncEncodes = 0, syncOverBudget = 0;
+        double syncMaxMs = 0.0;
+        std::vector<uint8_t> pxSyncEnd;
+        for (int f = 0; f < N_FRAMES; ++f) {
+            pacing[f].phase = (f < 16) ? "stream" : ((f <= 37) ? "digging" : "idle");
+            trigger_stream_burst(f);
+            planet::DynamicEditGPU de{};
+            if (frame_edit(f, de)) app.quadtree.add_dynamic_edit(de);
+
+            auto bs = app.quadtree.bake_dirty_tiles(app.encoder, rdLambda, true, nullptr);
+            if (bs.tilesBaked > 0) app.sync_rebaked_tiles_to_bank0();
+
+            V3 eye; M4 view, proj;
+            frame_cam(f, eye, view, proj);
+            double rMs = app.render_frame(0, view, proj, eye, true, false, false, 0, 16.0f,
+                                          (f == N_FRAMES - 1) ? &pxSyncEnd : nullptr);
+
+            pacing[f].syncRenderMs = rMs;
+            pacing[f].syncBakeMs   = bs.totalMs;
+            pacing[f].syncTotalMs  = rMs + bs.totalMs;
+            pacing[f].syncVramMB   = palMB + double(app.quadtree.active_terrain_vram_bytes()) / (1024.0 * 1024.0);
+            pacing[f].syncEncodes  = bs.tilesBaked;
+            totalSyncEncodes += bs.tilesBaked;
+            syncMaxMs = std::max(syncMaxMs, pacing[f].syncTotalMs);
+            if (pacing[f].syncTotalMs > TARGET_FRAME_MS) ++syncOverBudget;
+        }
+
+        // --- Pass B: Uncompressed Scratch Pool + Opportunistic Idle-Budget BC7 Compaction ---
+        app.quadtree.clear_dynamic_edits_and_mark_all_clean_bc7();
+        app.quadtree.bake_dirty_tiles(app.encoder, rdLambda, true, nullptr);
+        app.sync_rebaked_tiles_to_bank0();
+
+        int totalOptEncodes = 0, totalCoalesced = 0, optOverBudget = 0, peakRawSlots = 0;
+        double optMaxMs = 0.0, peakOptVramMB = 0.0;
+        std::vector<uint8_t> pxOptEnd;
+        for (int f = 0; f < N_FRAMES; ++f) {
+            trigger_stream_burst(f);
+            planet::DynamicEditGPU de{};
+            if (frame_edit(f, de)) app.quadtree.add_dynamic_edit(de);
+
+            // Fast sub-ms uncompressed bake into bounded scratch pool (coalesces hot re-edits!)
+            auto us = app.quadtree.bake_dirty_tiles_uncompressed(app.encoder, rdLambda, uint64_t(f), true);
+            if (us.tilesBaked > 0 || us.forcedEvictions > 0) app.sync_rebaked_tiles_to_bank0();
+
+            V3 eye; M4 view, proj;
+            frame_cam(f, eye, view, proj);
+            double rMs = app.render_frame(0, view, proj, eye, true, false, false, 0, 16.0f,
+                                          (f == N_FRAMES - 1) ? &pxOptEnd : nullptr);
+
+            // Spend ONLY genuine spare frame-time headroom on background BC7 compaction
+            // (skip compaction on active burst/edit frames unless pool > 75% full!)
+            planet::CompactStats cs{};
+            double spareMs = std::max(0.0, TARGET_FRAME_MS - (rMs + us.totalMs) - 1.5);
+            bool poolPressured = (app.quadtree.active_raw_slots() * 4 >= app.quadtree.raw_pool_capacity() * 3);
+            if (us.tilesBaked == 0 || poolPressured) {
+                cs = app.quadtree.compact_opportunistic(app.encoder, rdLambda, spareMs,
+                                                        uint64_t(f), /*cooldownFrames=*/4, true,
+                                                        /*maxTiles=*/(spareMs > 8.5 ? 2 : 1));
+                if (cs.tilesCompacted > 0) app.sync_rebaked_tiles_to_bank0();
+            }
+
+            double totMs = rMs + us.totalMs + cs.compactMs;
+            double vMB = palMB + double(app.quadtree.active_terrain_vram_bytes()) / (1024.0 * 1024.0);
+            int rSlots = app.quadtree.active_raw_slots();
+
+            pacing[f].optRenderMs  = rMs;
+            pacing[f].optSynthMs   = us.totalMs;
+            pacing[f].optCompactMs = cs.compactMs;
+            pacing[f].optTotalMs   = totMs;
+            pacing[f].optVramMB    = vMB;
+            pacing[f].rawSlotsUsed = rSlots;
+            pacing[f].optCompacted = cs.tilesCompacted + us.forcedEvictions;
+            pacing[f].optCoalesced = us.coalescedHot;
+
+            totalOptEncodes += pacing[f].optCompacted;
+            totalCoalesced  += us.coalescedHot;
+            peakRawSlots     = std::max(peakRawSlots, rSlots);
+            peakOptVramMB    = std::max(peakOptVramMB, vMB);
+            optMaxMs         = std::max(optMaxMs, totMs);
+            if (totMs > TARGET_FRAME_MS) ++optOverBudget;
+        }
+
+        double endPsnr = compute_psnr_rgba(pxSyncEnd, pxOptEnd);
+        double endVramMB = pacing.back().optVramMB;
+        std::printf("  -> Sync BC7 Baking:          max=%5.2f ms | >16.67ms frames=%2d/%d | BC7 encodes=%2d | steady VRAM=%.2f MB\n",
+                    syncMaxMs, syncOverBudget, N_FRAMES, totalSyncEncodes, pacing.back().syncVramMB);
+        std::printf("  -> Opportunistic Deferred:   max=%5.2f ms | >16.67ms frames=%2d/%d | BC7 encodes=%2d (saved %d coalesced!) | peak VRAM=%.2f MB -> final=%.2f MB (%d raw left)\n",
+                    optMaxMs, optOverBudget, N_FRAMES, totalOptEncodes, totalCoalesced,
+                    peakOptVramMB, endVramMB, pacing.back().rawSlotsUsed);
+        std::printf("  -> End-of-sequence visual parity (Opportunistic vs Sync): %.2f dB PSNR\n", endPsnr);
+
+        {
+            std::ofstream pcsv("results/planet_pacing.csv");
+            pcsv << "frame,phase,sync_render_ms,sync_bake_ms,sync_total_ms,sync_vram_mb,sync_encodes,"
+                 << "opt_render_ms,opt_synth_ms,opt_compact_ms,opt_total_ms,opt_vram_mb,raw_slots,opt_compacted,opt_coalesced\n";
+            pcsv << std::fixed << std::setprecision(4);
+            for (int f = 0; f < N_FRAMES; ++f) {
+                const auto& p = pacing[f];
+                pcsv << f << "," << p.phase << ","
+                     << p.syncRenderMs << "," << p.syncBakeMs << "," << p.syncTotalMs << "," << p.syncVramMB << "," << p.syncEncodes << ","
+                     << p.optRenderMs << "," << p.optSynthMs << "," << p.optCompactMs << "," << p.optTotalMs << "," << p.optVramMB << ","
+                     << p.rawSlotsUsed << "," << p.optCompacted << "," << p.optCoalesced << "\n";
+            }
+        }
+
+        std::printf("\nAll renders, results/planet_summary.csv & results/planet_pacing.csv written successfully!\n");
         app.destroy();
         return 0;
     } catch (const std::exception& e) {

@@ -499,20 +499,47 @@ struct QuadTile {
     int chosenDiv = 2;
     uint64_t bc7Bytes = 0;
 
-    // DirectBC7 decode matrix & latent means
+    // DirectBC7 decode matrix & latent means (or identity matrix when hot/uncompressed!)
     procmat::PlanetMatGPU matGPU{};
     int texSlotP0 = -1;
     int texSlotP1 = -1;
+
+    // Opportunistic deferred compression state:
+    //   When hot (isUncompressed == true), the tile renders directly from rawPool[rawSlot]
+    //   via an identity PlanetMatGPU (zero extra shader branches!) until compacted in idle cycles.
+    bool isUncompressed = false;
+    int rawSlot = -1;
+    uint64_t lastTouchedFrame = 0;
 };
 
 struct RebakeStats {
     int tilesBaked = 0;
+    int coalescedHot = 0;     // Re-edits on already-hot uncompressed tiles (wasted BC7 encodes avoided!)
+    int forcedEvictions = 0;  // Compactions triggered because the bounded raw pool was full
     double heightMs = 0.0;
     double synthMs = 0.0;
     double encMs = 0.0;
     double totalMs = 0.0;
     uint64_t totalBc7Bytes = 0;
 };
+
+struct CompactStats {
+    int tilesCompacted = 0;
+    double compactMs = 0.0;
+    uint64_t bc7BytesProduced = 0;
+    uint64_t rawBytesFreed = 0;
+};
+
+// Zero-branch identity matrix for uncompressed RGBA8 scratch tiles:
+//   decodeDirectBC7(I, y0, y1) reproduces (y0, y1) bit-for-bit with the exact same shader!
+inline procmat::PlanetMatGPU make_identity_raw_mat() {
+    procmat::PlanetMatGPU m{};
+    m.M0[0][0] = 1.0f; m.M0[1][1] = 1.0f; m.M0[2][2] = 1.0f; m.M0[3][3] = 1.0f;
+    m.M1[4][0] = 1.0f; m.M1[5][1] = 1.0f; m.M1[6][2] = 1.0f; m.M1[7][3] = 1.0f;
+    for (int c = 0; c < 4; ++c) { m.latMean0[c] = 0.5f; m.latMean1[c] = 0.5f; }
+    m.flags = 1u;
+    return m;
+}
 
 // -----------------------------------------------------------------------------
 // Planetary Quadtree Manager & GPU Tile Baker
@@ -618,6 +645,7 @@ public:
         //   Level 4: 4 inner tiles ( 256 m x  256 m around center [-256, +256])
         //   Level 5: 4 inner tiles ( 128 m x  128 m around center [-128, +128] -> 0.51 m/texel macro+meso!)
         build_cascaded_hierarchy();
+        init_raw_tile_pool(16);
 
         initialized = true;
     }
@@ -625,6 +653,7 @@ public:
     void destroy() {
         if (!initialized) return;
         vkDeviceWaitIdle(device);
+        destroy_raw_tile_pool();
         for (auto& t : tiles) {
             if (t.heightView) vkDestroyImageView(device, t.heightView, nullptr);
             if (t.heightImg)  vkDestroyImage(device, t.heightImg, nullptr);
@@ -843,6 +872,179 @@ public:
         return st;
     }
 
+    // -------------------------------------------------------------------------
+    // Opportunistic Deferred Compression Path:
+    //   1. Fast path: bake_dirty_tiles_uncompressed() writes directly into the
+    //      bounded uncompressed RGBA8 scratch pool + GPU mipmaps (~0.5 ms/tile),
+    //      coalescing repeated edits on hot tiles with ZERO wasted BC7 encodes!
+    //   2. Idle-budget path: compact_opportunistic() compresses cooled hot tiles
+    //      into JTC-Direct-BC7 when the GPU has spare frame time, freeing raw slots.
+    // -------------------------------------------------------------------------
+    static constexpr uint32_t RAW_TILE_MIPS = 7; // 256 -> 4
+
+    VkImageView tile_active_view_p0(int tid) const {
+        const auto& t = tiles[tid];
+        return (t.isUncompressed && t.rawSlot >= 0) ? rawPool[t.rawSlot].y0FullView : t.bc7P0View;
+    }
+    VkImageView tile_active_view_p1(int tid) const {
+        const auto& t = tiles[tid];
+        return (t.isUncompressed && t.rawSlot >= 0) ? rawPool[t.rawSlot].y1FullView : t.bc7P1View;
+    }
+    int active_raw_slots() const {
+        int cnt = 0;
+        for (const auto& s : rawPool) if (s.inUse) ++cnt;
+        return cnt;
+    }
+    int raw_pool_capacity() const { return int(rawPool.size()); }
+    uint64_t raw_slot_bytes() const { return rawPool.empty() ? 0ull : rawPool[0].bytes; }
+    uint64_t active_terrain_vram_bytes() const {
+        uint64_t sum = 0;
+        for (const auto& t : tiles) {
+            if (!t.isLeaf) continue;
+            if (t.isUncompressed && t.rawSlot >= 0) sum += rawPool[t.rawSlot].bytes;
+            else sum += t.bc7Bytes;
+        }
+        return sum;
+    }
+
+    // Reset all dynamic edits back to a clean state (for A/B sync vs opportunistic pacing benchmarks)
+    void clear_dynamic_edits_and_mark_all_clean_bc7() {
+        dynamicEdits.clear();
+        for (auto& s : rawPool) { s.inUse = false; s.ownerTile = -1; }
+        for (auto& t : tiles) {
+            t.isUncompressed = false;
+            t.rawSlot = -1;
+            t.lastTouchedFrame = 0;
+            t.dirty = true;
+        }
+        upload_feature_buffers();
+    }
+
+    // Mark a specific leaf tile (+ its ancestor chain if needed) dirty to simulate streaming arrival
+    void mark_tile_dirty(int tid) {
+        if (tid >= 0 && tid < int(tiles.size())) tiles[tid].dirty = true;
+    }
+
+    // Fast Sub-Millisecond Uncompressed Bake (Height + PBR Synth + GPU Blit Mips into bounded RawTilePool!)
+    RebakeStats bake_dirty_tiles_uncompressed(jtc::JtcDirectBC7GpuEncoder& enc, double rdLambda,
+                                              uint64_t curFrame, bool toksvigNormals = true) {
+        RebakeStats st{};
+        auto tAll0 = std::chrono::steady_clock::now();
+        static const float kOctFreq[6] = {0.0005f, 0.0022f, 0.0052f, 0.0115f, 0.026f, 0.062f};
+        static const float kOctAmp[6]  = {0.0f,    14.0f,   7.2f,    3.4f,    1.45f,  0.55f};
+
+        for (auto& t : tiles) {
+            if (!t.dirty) continue;
+
+            // Step 1: Cascaded GPU heightfield (identical to sync path)
+            auto th0 = std::chrono::steady_clock::now();
+            dispatch_tile_height(t, kOctFreq[std::min(t.level, 5)], kOctAmp[std::min(t.level, 5)]);
+            auto th1 = std::chrono::steady_clock::now();
+            st.heightMs += std::chrono::duration<double, std::milli>(th1 - th0).count();
+
+            if (!t.isLeaf) { t.dirty = false; continue; }
+
+            // Acquire or reuse uncompressed raw slot in bounded pool!
+            if (t.isUncompressed && t.rawSlot >= 0) {
+                // Already hot! Overwriting in-place avoids a completely wasted BC7 encode!
+                ++st.coalescedHot;
+            } else {
+                int slot = find_free_raw_slot();
+                if (slot < 0) {
+                    // Bounded VRAM enforcement: compact the single oldest hot tile to free its slot!
+                    int victim = find_oldest_hot_tile();
+                    if (victim >= 0) {
+                        double cMs = compact_single_tile(victim, enc, rdLambda, toksvigNormals);
+                        st.encMs += cMs;
+                        ++st.forcedEvictions;
+                    }
+                    slot = find_free_raw_slot();
+                }
+                t.rawSlot = slot;
+                t.isUncompressed = true;
+                rawPool[slot].inUse = true;
+                rawPool[slot].ownerTile = t.id;
+            }
+            t.lastTouchedFrame = curFrame;
+
+            // Step 2: Synthesize 8-ch PBR straight into rawPool[slot] Mip 0 + GPU Blit Mip Chain!
+            auto ts0 = std::chrono::steady_clock::now();
+            auto& rs = rawPool[t.rawSlot];
+            {
+                VkDescriptorImageInfo iH{VK_NULL_HANDLE, t.heightView, VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorImageInfo iY0{VK_NULL_HANDLE, rs.y0Mip0View, VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorImageInfo iY1{VK_NULL_HANDLE, rs.y1Mip0View, VK_IMAGE_LAYOUT_GENERAL};
+                VkDescriptorBufferInfo bF{bufFeats.buf, 0, VK_WHOLE_SIZE};
+                VkWriteDescriptorSet w[4] = {
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsSynth, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iH, nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsSynth, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0, nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsSynth, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1, nullptr, nullptr},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsSynth, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bF, nullptr},
+                };
+                vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
+
+                struct SynthPC { float ox, oz, size; uint32_t nFeats; int level, p0, p1, p2; } pc{};
+                pc.ox = t.originX; pc.oz = t.originZ; pc.size = t.size;
+                pc.nFeats = uint32_t(macroFeatures.size()); pc.level = t.level;
+
+                VkCommandBuffer cmd = begin_cmd();
+                // Transition Mip 0 -> GENERAL for compute write
+                barrier_img_mips(cmd, rs.y0Img, 0, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+                barrier_img_mips(cmd, rs.y1Img, 0, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeSynth);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plSynth, 0, 1, &dsSynth, 0, nullptr);
+                vkCmdPushConstants(cmd, plSynth, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdDispatch(cmd, TILE_TEX_RES / 16, TILE_TEX_RES / 16, 1);
+
+                // Generate full mip chain (Mips 1..6) on GPU via hardware vkCmdBlitImage!
+                generate_raw_mips_cmd(cmd, rs.y0Img);
+                generate_raw_mips_cmd(cmd, rs.y1Img);
+                end_submit_wait(cmd);
+            }
+            auto ts1 = std::chrono::steady_clock::now();
+            st.synthMs += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+
+            // Set zero-branch identity PlanetMatGPU so the existing DirectBC7 shader reads raw RGBA8 directly!
+            t.matGPU = make_identity_raw_mat();
+            t.matGPU.tex0Idx = uint32_t(t.texSlotP0);
+            t.matGPU.tex1Idx = uint32_t(t.texSlotP1);
+            ++st.tilesBaked;
+            t.dirty = false;
+        }
+        auto tAll1 = std::chrono::steady_clock::now();
+        st.totalMs = std::chrono::duration<double, std::milli>(tAll1 - tAll0).count();
+        return st;
+    }
+
+    // Opportunistic Idle-Budget Background Compactor:
+    //   Compresses cooled hot tiles (or oldest under high watermark) into JTC-Direct-BC7
+    //   strictly while spare frame-time budget remains!
+    CompactStats compact_opportunistic(jtc::JtcDirectBC7GpuEncoder& enc, double rdLambda,
+                                       double spareBudgetMs, uint64_t curFrame,
+                                       uint64_t cooldownFrames = 4, bool toksvigNormals = true,
+                                       int maxTiles = 2) {
+        CompactStats cs{};
+        double usedMs = 0.0;
+        // Require spare headroom before starting a BC7 tile compaction (unless pool > 75% full)
+        while (cs.tilesCompacted < maxTiles) {
+            bool highPressure = (active_raw_slots() * 4 >= int(rawPool.size()) * 3);
+            double minNeeded = highPressure ? 1.5 : 3.2;
+            if (spareBudgetMs - usedMs < minNeeded) break;
+
+            int cand = find_compaction_candidate(curFrame, highPressure ? 0ull : cooldownFrames);
+            if (cand < 0) break;
+
+            double cMs = compact_single_tile(cand, enc, rdLambda, toksvigNormals);
+            usedMs += cMs;
+            cs.compactMs += cMs;
+            cs.bc7BytesProduced += tiles[cand].bc7Bytes;
+            cs.rawBytesFreed += raw_slot_bytes();
+            ++cs.tilesCompacted;
+        }
+        return cs;
+    }
+
     // Readback a specific leaf tile's heightfield to CPU so ground-level props sit flush on the terrain!
     std::vector<float> readback_tile_heights(int tileId) const {
         const auto& t = tiles[tileId];
@@ -918,6 +1120,219 @@ private:
     VkPipelineLayout plHeight = VK_NULL_HANDLE, plSynth = VK_NULL_HANDLE;
     VkPipeline pipeHeight = VK_NULL_HANDLE, pipeSynth = VK_NULL_HANDLE;
     VkDescriptorSet dsHeight = VK_NULL_HANDLE, dsSynth = VK_NULL_HANDLE;
+
+    // Bounded uncompressed scratch pool for instant synthesis + deferred opportunistic BC7 compaction
+    struct RawTileSlot {
+        VkImage y0Img = VK_NULL_HANDLE, y1Img = VK_NULL_HANDLE;
+        VkDeviceMemory y0Mem = VK_NULL_HANDLE, y1Mem = VK_NULL_HANDLE;
+        VkImageView y0Mip0View = VK_NULL_HANDLE, y1Mip0View = VK_NULL_HANDLE;
+        VkImageView y0FullView = VK_NULL_HANDLE, y1FullView = VK_NULL_HANDLE;
+        uint64_t bytes = 0;
+        bool inUse = false;
+        int ownerTile = -1;
+    };
+    std::vector<RawTileSlot> rawPool;
+
+    void init_raw_tile_pool(int capacity) {
+        rawPool.resize(capacity);
+        for (auto& s : rawPool) {
+            auto makePlane = [&](VkImage& img, VkDeviceMemory& mem, VkImageView& mip0V, VkImageView& fullV) -> uint64_t {
+                VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+                ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+                ci.extent = {TILE_TEX_RES, TILE_TEX_RES, 1};
+                ci.mipLevels = RAW_TILE_MIPS; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
+                ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+                ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                VK_CHECK(vkCreateImage(device, &ci, nullptr, &img));
+                VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(device, img, &mr);
+                VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                ai.allocationSize = mr.size;
+                ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &mem));
+                VK_CHECK(vkBindImageMemory(device, img, mem, 0));
+
+                VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                vi.image = img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                VK_CHECK(vkCreateImageView(device, &vi, nullptr, &mip0V));
+                vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, RAW_TILE_MIPS, 0, 1};
+                VK_CHECK(vkCreateImageView(device, &vi, nullptr, &fullV));
+                // Exact uncompressed mip-chain byte size (256x256x4 * 4/3 = 349,504 B per plane)
+                uint64_t sz = 0;
+                for (uint32_t m = 0; m < RAW_TILE_MIPS; ++m)
+                    sz += uint64_t(TILE_TEX_RES >> m) * uint64_t(TILE_TEX_RES >> m) * 4ull;
+                return sz;
+            };
+            s.bytes = makePlane(s.y0Img, s.y0Mem, s.y0Mip0View, s.y0FullView)
+                    + makePlane(s.y1Img, s.y1Mem, s.y1Mip0View, s.y1FullView);
+        }
+    }
+
+    void destroy_raw_tile_pool() {
+        for (auto& s : rawPool) {
+            if (s.y0Mip0View) vkDestroyImageView(device, s.y0Mip0View, nullptr);
+            if (s.y0FullView) vkDestroyImageView(device, s.y0FullView, nullptr);
+            if (s.y0Img) vkDestroyImage(device, s.y0Img, nullptr);
+            if (s.y0Mem) vkFreeMemory(device, s.y0Mem, nullptr);
+            if (s.y1Mip0View) vkDestroyImageView(device, s.y1Mip0View, nullptr);
+            if (s.y1FullView) vkDestroyImageView(device, s.y1FullView, nullptr);
+            if (s.y1Img) vkDestroyImage(device, s.y1Img, nullptr);
+            if (s.y1Mem) vkFreeMemory(device, s.y1Mem, nullptr);
+        }
+        rawPool.clear();
+    }
+
+    int find_free_raw_slot() const {
+        for (size_t i = 0; i < rawPool.size(); ++i)
+            if (!rawPool[i].inUse) return int(i);
+        return -1;
+    }
+
+    int find_oldest_hot_tile() const {
+        int best = -1;
+        uint64_t bestFrame = UINT64_MAX;
+        for (const auto& t : tiles) {
+            if (t.isLeaf && t.isUncompressed && t.rawSlot >= 0 && t.lastTouchedFrame < bestFrame) {
+                bestFrame = t.lastTouchedFrame;
+                best = t.id;
+            }
+        }
+        return best;
+    }
+
+    int find_compaction_candidate(uint64_t curFrame, uint64_t cooldownFrames) const {
+        int best = -1;
+        uint64_t bestFrame = UINT64_MAX;
+        for (const auto& t : tiles) {
+            if (t.isLeaf && t.isUncompressed && t.rawSlot >= 0 &&
+                curFrame >= t.lastTouchedFrame + cooldownFrames &&
+                t.lastTouchedFrame < bestFrame) {
+                bestFrame = t.lastTouchedFrame;
+                best = t.id;
+            }
+        }
+        return best;
+    }
+
+    void dispatch_tile_height(QuadTile& t, float freq, float amp) {
+        VkImageView pView = (t.parentId >= 0) ? tiles[t.parentId].heightView : t.heightView;
+        VkDescriptorImageInfo iPar{sampNearestClamp, pView, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo iDst{VK_NULL_HANDLE, t.heightView, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo bF{bufFeats.buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo bE{bufEdits.buf, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w[4] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHeight, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iPar, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHeight, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iDst, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHeight, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bF, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHeight, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bE, nullptr},
+        };
+        vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
+
+        struct HeightPC {
+            float ox, oz, size; int level;
+            float pux, puz, pscale; uint32_t nFeats;
+            uint32_t nEdits; int hasParent; float freq, amp;
+        } pc{};
+        pc.ox = t.originX; pc.oz = t.originZ; pc.size = t.size; pc.level = t.level;
+        if (t.parentId >= 0) {
+            const auto& pt = tiles[t.parentId];
+            pc.pux = (t.originX - pt.originX) / pt.size;
+            pc.puz = (t.originZ - pt.originZ) / pt.size;
+            pc.pscale = t.size / pt.size;
+            pc.hasParent = 1;
+        }
+        pc.nFeats = uint32_t(macroFeatures.size());
+        pc.nEdits = uint32_t(dynamicEdits.size());
+        pc.freq = freq; pc.amp = amp;
+
+        VkCommandBuffer cmd = begin_cmd();
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHeight);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plHeight, 0, 1, &dsHeight, 0, nullptr);
+        vkCmdPushConstants(cmd, plHeight, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, TILE_TEX_RES / 16, TILE_TEX_RES / 16, 1);
+        end_submit_wait(cmd);
+    }
+
+    void generate_raw_mips_cmd(VkCommandBuffer cmd, VkImage img) const {
+        barrier_img_mips(cmd, img, 0, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        barrier_img_mips(cmd, img, 1, RAW_TILE_MIPS - 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        int mw = TILE_TEX_RES, mh = TILE_TEX_RES;
+        for (uint32_t m = 1; m < RAW_TILE_MIPS; ++m) {
+            int nw = std::max(1, mw >> 1), nh = std::max(1, mh >> 1);
+            VkImageBlit bl{};
+            bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 0, 1};
+            bl.srcOffsets[1] = {mw, mh, 1};
+            bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+            bl.dstOffsets[1] = {nw, nh, 1};
+            vkCmdBlitImage(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+            barrier_img_mips(cmd, img, m, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            mw = nw; mh = nh;
+        }
+        barrier_img_mips(cmd, img, 0, RAW_TILE_MIPS, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+
+    double compact_single_tile(int tid, jtc::JtcDirectBC7GpuEncoder& enc, double rdLambda, bool toksvigNormals) {
+        auto& t = tiles[tid];
+        auto& rs = rawPool[t.rawSlot];
+        auto t0 = std::chrono::steady_clock::now();
+
+        // Transition Mip 0 from SHADER_READ_ONLY_OPTIMAL -> GENERAL so encoder copies zero-copy on GPU!
+        {
+            VkCommandBuffer cmd = begin_cmd();
+            barrier_img_mips(cmd, rs.y0Img, 0, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                             VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            barrier_img_mips(cmd, rs.y1Img, 0, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                             VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            end_submit_wait(cmd);
+        }
+
+        auto allocTile = [&](int chosenDiv, int numMips0, int w1, int h1, int numMips1,
+                             VkImage& p0, VkImageView& v0, VkImage& p1, VkImageView& v1) {
+            t.chosenDiv = chosenDiv;
+            if (t.bc7P0View) vkDestroyImageView(device, t.bc7P0View, nullptr);
+            if (t.bc7P0Img)  vkDestroyImage(device, t.bc7P0Img, nullptr);
+            if (t.bc7P0Mem)  vkFreeMemory(device, t.bc7P0Mem, nullptr);
+            if (t.bc7P1View) vkDestroyImageView(device, t.bc7P1View, nullptr);
+            if (t.bc7P1Img)  vkDestroyImage(device, t.bc7P1Img, nullptr);
+            if (t.bc7P1Mem)  vkFreeMemory(device, t.bc7P1Mem, nullptr);
+            create_bc7_img(TILE_TEX_RES, TILE_TEX_RES, uint32_t(numMips0), t.bc7P0Img, t.bc7P0Mem, t.bc7P0View);
+            create_bc7_img(uint32_t(w1), uint32_t(h1), uint32_t(numMips1), t.bc7P1Img, t.bc7P1Mem, t.bc7P1View);
+            p0 = t.bc7P0Img; v0 = t.bc7P0View; p1 = t.bc7P1Img; v1 = t.bc7P1View;
+        };
+        t.bc7Bytes = enc.encode_from_gpu_images_adaptive(
+            TILE_TEX_RES, TILE_TEX_RES, /*hasCh7=*/true, rdLambda, allocTile,
+            t.matGPU.M0, t.matGPU.M1, t.matGPU.bias, &t.chosenDiv,
+            toksvigNormals, t.matGPU.latMean0, t.matGPU.latMean1, rs.y0Img, rs.y1Img);
+        t.matGPU.tex0Idx = uint32_t(t.texSlotP0);
+        t.matGPU.tex1Idx = uint32_t(t.texSlotP1);
+        t.matGPU.flags = 1u;
+
+        // Release uncompressed scratch slot immediately back to pool!
+        rs.inUse = false;
+        rs.ownerTile = -1;
+        t.rawSlot = -1;
+        t.isUncompressed = false;
+
+        auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+
+    void barrier_img_mips(VkCommandBuffer cmd, VkImage img, uint32_t baseMip, uint32_t mipCount,
+                          VkImageLayout oldL, VkImageLayout newL, VkAccessFlags srcA, VkAccessFlags dstA) const {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.srcAccessMask = srcA; b.dstAccessMask = dstA;
+        b.oldLayout = oldL; b.newLayout = newL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, baseMip, mipCount, 0, 1};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    }
 
     int add_tile(int parentId, int level, int slot, float ox, float oz, float sz) {
         QuadTile t{};
