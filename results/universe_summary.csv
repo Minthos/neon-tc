@@ -1,7 +1,7 @@
 world_idx,seed,name,subtitle,synth_ms,bc7_ms,total_bake_ms,vram_bc7_mb,vram_uncomp_mb,render_1080p_ms,opaque_tris,cutout_tris,tree_species,flower_species,plant_species
-0,0x1a2b3c4d5e6f0001,Erebusal-III,Temperate Alpine Valley & Forest,3.5558,24.7805,28.3363,3.3334,26.6667,12.6391,171193,87466,2,2,2
-1,0x7f4e2911c0de0002,Calyxux-V,Red Sandstone Canyon & Desert Oasis,2.9450,21.2047,24.1497,3.3334,26.6667,10.4940,180691,46460,2,1,2
-2,0x9c8d7e6f4b2a0003,Thalum-VI,Bioluminescent Twilight Xeno-Moon,2.8480,20.9836,23.8315,3.3334,26.6667,9.0654,210963,33904,2,2,2
-3,0x3b5e7a91f00d0004,Erebusal-I,Cryogenic Glacier & Frost-Taiga World,2.7549,21.1647,23.9196,3.3334,26.6667,8.8228,150809,44576,1,1,2
-4,0xd41e8823beef0005,Erebusor-III,Tectonic Basalt & Pyrite Lava Moon,2.6977,20.6672,23.3649,3.3334,26.6667,9.7918,165230,24932,1,1,2
-5,0x55aa1234face0006,Calyxia-III,Airless Cratered Regolith & Ore Moon,2.7708,20.3140,23.0848,3.3334,26.6667,8.4337,146072,0,0,0,1
+0,0x1a2b3c4d5e6f0001,Erebusal-III,Temperate Alpine Valley & Forest,3.7377,23.0874,26.8251,3.3334,26.6667,15.9877,238722,196972,4,3,3
+1,0x7f4e2911c0de0002,Calyxux-V,Red Sandstone Canyon & Desert Oasis,2.9882,20.7533,23.7415,3.3334,26.6667,11.3520,230932,107072,3,2,4
+2,0x9c8d7e6f4b2a0003,Thalum-VI,Bioluminescent Twilight Xeno-Moon,2.8027,20.7041,23.5069,3.3334,26.6667,11.3655,280321,72196,3,2,3
+3,0x3b5e7a91f00d0004,Erebusal-I,Cryogenic Glacier & Frost-Taiga World,2.9444,20.5489,23.4933,3.3334,26.6667,13.9346,273709,192556,3,1,2
+4,0xd41e8823beef0005,Erebusor-III,Tectonic Basalt & Pyrite Lava Moon,2.8648,20.4713,23.3361,3.3334,26.6667,9.5647,174234,58716,2,1,3
+5,0x55aa1234face0006,Calyxia-III,Airless Cratered Regolith & Ore Moon,2.7419,21.0313,23.7732,3.3334,26.6667,8.4747,149912,0,0,0,1

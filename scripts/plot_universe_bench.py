@@ -152,6 +152,59 @@ def make_worlds_gallery():
     print(f"Saved {out}")
 
 
+def make_flora_showcase():
+    csv_path = os.path.join(RESULTS_DIR, "universe_botany.csv")
+    if not os.path.exists(csv_path):
+        return
+    specs = []
+    with open(csv_path, "r") as f:
+        for r in csv.DictReader(f):
+            specs.append(r)
+
+    cols, nrows = 4, 2
+    pw, ph = 520, 310
+    pad = 22
+    gap = 16
+    cap_h = 62
+    top_h = 84
+
+    W = pad * 2 + cols * pw + (cols - 1) * gap
+    H = top_h + pad + nrows * (ph + cap_h + gap)
+
+    canvas = Image.new("RGB", (W, H), BG)
+    draw = ImageDraw.Draw(canvas)
+
+    draw.text((pad, 14), "Continuous Morphogenetic Botany — 8 Evolved 3D Species (No Fixed Archetypes)", fill=FG, font=get_font(26, True))
+    draw.text((pad, 48), "Recursive L-system branching (Depth 1-3), 3D root buttresses, V-folded keeled fronds, woody shrubs, morpho-xerophytes & individual 3D petals", fill=MUTED, font=get_font(15, False))
+
+    accents = [GREEN, CYAN, ORANGE, PURPLE, GREEN, YELLOW, CYAN, (248, 81, 73)]
+
+    for i, sp in enumerate(specs[:8]):
+        r_i = i // cols
+        c_i = i % cols
+        x0 = pad + c_i * (pw + gap)
+        y0 = top_h + r_i * (ph + cap_h + gap)
+        acc = accents[i % len(accents)]
+
+        draw.rounded_rectangle([x0 - 2, y0 - 2, x0 + pw + 2, y0 + ph + cap_h], radius=8, fill=PANEL, outline=BORDER, width=1)
+        img = Image.open(os.path.join(RESULTS_DIR, f"univ_botany_{i}.ppm")).resize((pw, ph), Image.Resampling.LANCZOS)
+        canvas.paste(img, (x0, y0))
+
+        pill = f"DNA {sp['seed']}"
+        tw = draw.textbbox((0, 0), pill, font=get_font(11, True))[2]
+        draw.rounded_rectangle([x0 + 10, y0 + 10, x0 + 22 + tw, y0 + 30], radius=4, fill=(13, 17, 23), outline=acc, width=1)
+        draw.text((x0 + 16, y0 + 13), pill, fill=acc, font=get_font(11, True))
+
+        draw.rectangle([x0 + 10, y0 + ph + 10, x0 + 14, y0 + ph + cap_h - 10], fill=acc)
+        draw.text((x0 + 22, y0 + ph + 9), f"{sp['species']}  ({int(sp['tris'])//1000}k tris)", fill=FG, font=get_font(15, True))
+        draw.text((x0 + 22, y0 + ph + 33), sp["dna_summary"], fill=MUTED, font=get_font(12, False))
+
+    out = os.path.join(RESULTS_DIR, "universe_flora_showcase.png")
+    canvas.save(out)
+    print(f"Saved {out}")
+
+
 if __name__ == "__main__":
     make_taxonomy_catalog()
     make_worlds_gallery()
+    make_flora_showcase()

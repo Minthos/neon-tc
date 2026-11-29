@@ -408,42 +408,54 @@ void main() {
     float nStr = F.surface.w;
 
     if (F.family == 0u) {
-        // FFAM_BROADLEAF_SPRAY: Lush 9-leaf botanical branchlet cluster with organic venation & depth!
-        float twigX = (uv.x - 0.5) + 0.028 * sin(uv.y * 8.0 + float(F.seed));
-        float dTwig = max(abs(twigX) - 0.014 * (1.2 - 0.7 * uv.y), max(0.03 - uv.y, uv.y - 0.86));
-        float bestA = 1.0 - smoothstep(-0.008, 0.008, dTwig);
-        float bestH = bestA * 0.42;
+        // FFAM_BROADLEAF_SPRAY: Ultra-detailed 15-leaf forked botanical twig with sunlit micro-variation!
+        float twigX = (uv.x - 0.5) + 0.025 * sin(uv.y * 9.0 + float(F.seed));
+        float dTwig = max(abs(twigX) - 0.011 * (1.2 - 0.75 * uv.y), max(0.02 - uv.y, uv.y - 0.88));
+        // Secondary forked side twigs
+        vec2 pL = vec2((uv.x - 0.48) * 0.82 + (uv.y - 0.24) * 0.57, -(uv.x - 0.48) * 0.57 + (uv.y - 0.24) * 0.82);
+        vec2 pR = vec2((uv.x - 0.52) * 0.82 - (uv.y - 0.28) * 0.57,  (uv.x - 0.52) * 0.57 + (uv.y - 0.28) * 0.82);
+        float dSubL = max(abs(pL.x) - 0.008 * (1.0 - pL.y), max(-pL.y, pL.y - 0.34));
+        float dSubR = max(abs(pR.x) - 0.008 * (1.0 - pR.y), max(-pR.y, pR.y - 0.34));
+        float bestA = 1.0 - smoothstep(-0.007, 0.007, min(dTwig, min(dSubL, dSubR)));
+        float bestH = bestA * 0.40;
         float bestT = 0.06;
-        vec3  bestC = mix(vec3(0.22, 0.15, 0.10), cBase * 0.45, 0.30);
+        vec3  bestC = mix(vec3(0.22, 0.15, 0.10), cBase * 0.42, 0.28);
         float bestR = 0.78;
 
-        const vec4 kPos[9] = vec4[9](
-            vec4(0.50, 0.50,  0.02, 0.48),
-            vec4(0.47, 0.44, -0.58, 0.44),
-            vec4(0.53, 0.45,  0.56, 0.44),
-            vec4(0.45, 0.30, -0.92, 0.44),
-            vec4(0.55, 0.31,  0.90, 0.44),
-            vec4(0.44, 0.16, -1.16, 0.40),
-            vec4(0.56, 0.17,  1.14, 0.40),
-            vec4(0.32, 0.24, -0.35, 0.36),
-            vec4(0.68, 0.26,  0.34, 0.36)
+        const vec4 kPos[15] = vec4[15](
+            vec4(0.50, 0.76,  0.02, 0.24),
+            vec4(0.46, 0.66, -0.58, 0.25),
+            vec4(0.54, 0.67,  0.56, 0.25),
+            vec4(0.46, 0.50, -0.84, 0.26),
+            vec4(0.54, 0.51,  0.82, 0.26),
+            vec4(0.47, 0.34, -1.04, 0.25),
+            vec4(0.53, 0.35,  1.02, 0.25),
+            vec4(0.30, 0.56, -0.32, 0.24),
+            vec4(0.70, 0.57,  0.30, 0.24),
+            vec4(0.24, 0.42, -0.78, 0.24),
+            vec4(0.76, 0.43,  0.76, 0.24),
+            vec4(0.32, 0.24, -1.22, 0.23),
+            vec4(0.68, 0.25,  1.20, 0.23),
+            vec4(0.38, 0.74, -0.34, 0.22),
+            vec4(0.62, 0.75,  0.32, 0.22)
         );
-        for (int i = 0; i < 9; ++i) {
+        for (int i = 0; i < 15; ++i) {
             vec2 org = kPos[i].xy;
-            float ang = kPos[i].z * clamp(F.layoutP.y, 0.70, 1.18);
-            float scl = kPos[i].w;
+            float jitterA = (hash12(vec2(float(i), 1.0), F.seed) - 0.5) * 0.24;
+            float ang = kPos[i].z * clamp(F.layoutP.y, 0.76, 1.15) + jitterA;
+            float scl = kPos[i].w * (0.90 + 0.20 * hash12(vec2(float(i), 2.0), F.seed));
             vec2 d = (uv - org) / scl;
             float ca = cos(ang), sa = sin(ang);
             vec2 lp = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
-            vec4 lf = evalParamLeaf(lp, float(i) * 0.17 + 0.11, F.shape.x, F.shape.y, F.shape.z, F.shape.w);
-            if (lf.x > 0.02 && (lf.x >= bestA * 0.75 || i == 0)) {
+            vec4 lf = evalParamLeaf(lp, float(i) * 0.19 + 0.11, F.shape.x, F.shape.y, F.shape.z, F.shape.w);
+            if (lf.x > 0.02 && (lf.x >= bestA * 0.72 || i == 0)) {
                 float bl = clamp(lf.x, 0.0, 1.0);
                 float leafVar = hash12(vec2(float(i), 3.0), F.seed);
-                vec3 lc = mix(cBase, cTip, clamp(lf.w * 0.62 + bioN * 0.26 + leafVar * 0.18, 0.0, 1.0));
-                lc *= (0.86 + 0.26 * leafVar);
-                lc = mix(lc, cVein, smoothstep(0.45, 0.85, lf.y) * 0.48);
+                vec3 lc = mix(cBase, cTip, clamp(lf.w * 0.58 + bioN * 0.24 + leafVar * 0.26, 0.0, 1.0));
+                lc *= (0.80 + 0.34 * leafVar);
+                lc = mix(lc, cVein, smoothstep(0.45, 0.85, lf.y) * 0.45);
                 bestC = mix(bestC, lc, bl);
-                bestH = mix(bestH, lf.y * (0.85 + 0.15 * float(i) / 9.0), bl);
+                bestH = mix(bestH, lf.y * (0.82 + 0.18 * float(i) / 15.0), bl);
                 bestT = mix(bestT, lf.z, bl);
                 bestR = mix(bestR, F.surface.x + 0.16 * (1.0 - lf.y), bl);
                 bestA = max(bestA, lf.x);
@@ -453,53 +465,55 @@ void main() {
         height = bestH; rough = bestR; alpha = bestA; transOrEmiss = bestT;
 
     } else if (F.family == 1u) {
-        // FFAM_CONIFER_NEEDLES: Lush multi-twig evergreen pine/spruce bough (main shoot + 4 side shoots!)
+        // FFAM_CONIFER_NEEDLES: Lush, dense 7-shoot feathered evergreen bough with overlapping needle plumes!
         float bestA = 0.0, bestH = 0.25;
         vec3 bestC = vec3(0.22, 0.15, 0.10);
 
-        // 5 sub-twigs forming a full fan-shaped evergreen bough!
-        const vec4 kTwigs[5] = vec4[5](
-            vec4(0.50, 0.06,  0.00, 0.86),
-            vec4(0.48, 0.16, -0.52, 0.64),
-            vec4(0.52, 0.18,  0.50, 0.64),
-            vec4(0.48, 0.38, -0.44, 0.50),
-            vec4(0.52, 0.40,  0.42, 0.50)
+        const vec4 kTwigs[7] = vec4[7](
+            vec4(0.50, 0.04,  0.00, 0.90),
+            vec4(0.48, 0.14, -0.58, 0.64),
+            vec4(0.52, 0.16,  0.56, 0.64),
+            vec4(0.48, 0.36, -0.50, 0.54),
+            vec4(0.52, 0.38,  0.48, 0.54),
+            vec4(0.49, 0.58, -0.40, 0.38),
+            vec4(0.51, 0.60,  0.38, 0.38)
         );
-        for (int tw = 0; tw < 5; ++tw) {
+        for (int tw = 0; tw < 7; ++tw) {
             vec2 o = kTwigs[tw].xy;
             float a = kTwigs[tw].z;
             float L = kTwigs[tw].w;
             vec2 d = (uv - o) / L;
             float ca = cos(a), sa = sin(a);
             vec2 tp = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
-            // Woody shoot axis
-            float dt = max(abs(tp.x) - 0.018 * (1.1 - 0.6 * clamp(tp.y, 0.0, 1.0)), max(-tp.y, tp.y - 0.96));
+            float dt = max(abs(tp.x) - 0.018 * (1.1 - 0.6 * clamp(tp.y, 0.0, 1.0)), max(-tp.y, tp.y - 0.94));
             float ta = 1.0 - smoothstep(-0.012, 0.012, dt);
             if (ta > bestA) { bestC = vec3(0.24, 0.16, 0.10); bestH = 0.42; bestA = ta; }
 
-            // Dense pairs of crisp pine needles along each shoot!
-            if (tp.y > -0.05 && tp.y < 1.08 && abs(tp.x) < 0.42) {
-                float yScaled = tp.y * 15.0;
+            if (tp.y > -0.04 && tp.y < 1.08 && abs(tp.x) < 0.46) {
+                const float kPairs = 16.0;
+                float yScaled = tp.y * kPairs;
                 int baseI = int(floor(yScaled));
-                for (int di = -1; di <= 1; ++di) {
+                for (int di = -2; di <= 2; ++di) {
                     int idx = baseI + di;
-                    if (idx < 0 || idx > 14) continue;
-                    float fy = (float(idx) + 0.5) / 15.0;
-                    float nLen = 0.28 * (1.0 - 0.55 * pow(fy, 1.5));
+                    if (idx < 0 || idx > 15) continue;
+                    float fy = (float(idx) + 0.45) / kPairs;
+                    float env = 0.55 + 0.45 * sin(clamp(fy, 0.0, 1.0) * 2.6 + 0.35);
+                    float nLen = 0.35 * env;
                     for (int side = -1; side <= 1; side += 2) {
-                        float j = (hash12(vec2(float(idx + tw * 17), float(side + 2)), F.seed) - 0.5) * 0.28;
-                        float na = float(side) * (0.58 + 0.22 * (1.0 - fy) + j);
-                        vec2 nd = (tp - vec2(0.0, fy)) / max(nLen, 0.06);
+                        float j = (hash12(vec2(float(idx + tw * 19), float(side + 2)), F.seed) - 0.5) * 0.24;
+                        float na = float(side) * (0.48 + 0.30 * (1.0 - fy) + j);
+                        vec2 nd = (tp - vec2(0.0, fy)) / max(nLen, 0.08);
                         float cn = cos(na), sn = sin(na);
                         vec2 np = vec2(cn * nd.x - sn * nd.y, sn * nd.x + cn * nd.y);
                         float nt = clamp(np.y, 0.0, 1.0);
-                        float hw = 0.13 * (1.0 - 0.72 * nt);
+                        float hw = 0.22 * (1.0 - 0.68 * nt);
                         float dn = max(abs(np.x) - hw, max(-np.y, np.y - 1.0));
-                        float aN = 1.0 - smoothstep(-0.024, 0.024, dn);
-                        if (aN > bestA * 0.85) {
-                            vec3 nc = mix(cBase, cTip, clamp(pow(nt, 1.05) * 0.78 + bioN * 0.22, 0.0, 1.0));
+                        float aN = 1.0 - smoothstep(-0.032, 0.032, dn);
+                        if (aN > bestA * 0.80) {
+                            float nVar = hash12(vec2(float(idx), float(tw * 3 + side)), F.seed);
+                            vec3 nc = mix(cBase, cTip, clamp(pow(nt, 0.92) * 0.72 + bioN * 0.18 + nVar * 0.18, 0.0, 1.0));
                             bestC = mix(bestC, nc, aN);
-                            bestH = mix(bestH, 0.35 + 0.55 * (1.0 - abs(np.x) / max(hw, 0.01)), aN);
+                            bestH = mix(bestH, 0.36 + 0.56 * (1.0 - abs(np.x) / max(hw, 0.01)), aN);
                             bestA = max(bestA, aN);
                         }
                     }

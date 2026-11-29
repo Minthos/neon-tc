@@ -674,19 +674,19 @@ struct UniverseApp {
     }
 
     double render_world_frame(const univ::PlanetGenome& g, univ::Vec3 eye, univ::Vec3 target,
-                              std::vector<uint8_t>* outRGBA = nullptr) {
+                              std::vector<uint8_t>* outRGBA = nullptr,
+                              univ::Vec3 shFocus = {0.0f, 3.0f, -14.0f}, float shExtent = 68.0f) {
         Mat4 view = mat4_lookat(eye, target, {0, 1, 0});
         Mat4 proj = mat4_persp_vk(52.0f, float(FB_W) / float(FB_H), 0.25f, 650.0f);
         Mat4 vp   = mat4_mul(proj, view);
         Mat4 ivp  = mat4_inv(vp);
 
-        // Directional Sun Shadow Camera (tight orthographic frustum covering foreground + mid-ground hills)
+        // Directional Sun Shadow Camera (tight orthographic frustum covering scene or close-up specimen)
         univ::Vec3 sunD = univ::norm3(univ::Vec3{g.sunDir[0], g.sunDir[1], g.sunDir[2]});
-        univ::Vec3 shFocus = {0.0f, 3.0f, -14.0f};
-        univ::Vec3 shEye = shFocus + sunD * 115.0f;
+        univ::Vec3 shEye = shFocus + sunD * (shExtent * 1.7f);
         univ::Vec3 shUp  = (std::fabs(sunD.y) > 0.92f) ? univ::Vec3{0, 0, 1} : univ::Vec3{0, 1, 0};
         Mat4 lView = mat4_lookat(shEye, shFocus, shUp);
-        Mat4 lProj = mat4_ortho_vk(-68.0f, 68.0f, -68.0f, 68.0f, 5.0f, 240.0f);
+        Mat4 lProj = mat4_ortho_vk(-shExtent, shExtent, -shExtent, shExtent, 2.0f, shExtent * 3.6f);
         Mat4 lvp   = mat4_mul(lProj, lView);
 
         univ::WorldUniformGPU u{};
@@ -987,6 +987,138 @@ int main(int argc, char** argv) {
         for (int w = 0; w < 6; ++w) {
             char fn[128]; std::snprintf(fn, sizeof(fn), "results/univ_world_%d.ppm", w);
             run_world(w, worldSeeds[w], w, fn);
+        }
+
+        // ---------------------------------------------------------------------
+        // [3/3] Morphogenetic Botanical Diversity Close-Up Showcase (8 Evolved Species!)
+        //   Demonstrates continuous non-archetypal variation & fine 3D detail!
+        // ---------------------------------------------------------------------
+        std::printf("\n[3/3] Rendering 8-Specimen Close-Up Morphogenetic Flora Showcase (1920x1080)...\n");
+        {
+            std::ofstream bcsv("results/universe_botany.csv");
+            bcsv << "idx,seed,species,dna_summary,tris\n";
+
+            struct SpecCfg {
+                uint64_t seed;
+                int worldArch;
+                int kind; // 0=tree, 1=plant, 2=flower bouquet
+                int organOrHabit;
+                univ::EcoNiche niche;
+                int matSlot;
+                float biolum;
+            };
+            const SpecCfg specs[8] = {
+                // 4 wildly different evolved tree grammars from continuous DNA!
+                {0xB07A000100001111ull, 0, 0, univ::ORGAN_TWIG_SPRAY,    {0.48f, 0.85f, 0.35f, 0.0f}, 6, 0.0f},
+                {0xB07A000200002222ull, 0, 0, univ::ORGAN_NEEDLE_BOUGH,  {0.22f, 0.60f, 0.55f, 0.0f}, 9, 0.0f},
+                {0xB07A000300003333ull, 1, 0, univ::ORGAN_ARCHING_FROND, {0.92f, 0.14f, 0.30f, 0.0f}, 9, 0.0f},
+                {0xB07A000400004444ull, 2, 0, univ::ORGAN_PLEATED_CAP,   {0.45f, 0.85f, 0.25f, 1.0f}, 6, 0.85f},
+                // 4 distinct detailed shrubs, keeled rosettes, morpho xerophytes & 3D multi-petal flowers!
+                {0xB07A000500005555ull, 0, 1, univ::HABIT_WOOD_SHRUB,    {0.50f, 0.78f, 0.30f, 0.0f}, 6, 0.0f},
+                {0xB07A000600006666ull, 1, 1, univ::HABIT_XEROPHYTE,     {0.94f, 0.10f, 0.20f, 0.0f}, 7, 0.0f},
+                {0xB07A000700007777ull, 0, 1, univ::HABIT_KEELED_ROSETTE,{0.52f, 0.82f, 0.20f, 0.0f}, 7, 0.0f},
+                {0xB07A000800008888ull, 0, 2, univ::INFL_RACEME,         {0.50f, 0.78f, 0.22f, 0.0f}, 8, 0.0f},
+            };
+
+            auto make_flat_plinth = [&](const univ::PlanetGenome& pg, univ::MeshData& m, float ext) {
+                int N = 48;
+                uint32_t b = uint32_t(m.opaqueVerts.size());
+                for (int iz = 0; iz <= N; ++iz) {
+                    float wz = -ext + (float(iz) / N) * 2.0f * ext;
+                    for (int ix = 0; ix <= N; ++ix) {
+                        float wx = -ext + (float(ix) / N) * 2.0f * ext;
+                        float r2 = wx * wx + wz * wz;
+                        float wy = -0.02f * std::min(r2, 400.0f) * 0.01f
+                                 + (univ::fbm2_cpu(wx * 0.12f, wz * 0.12f, 3, 777u) - 0.5f) * 0.22f * std::min(1.0f, r2 / 12.0f);
+                        m.add_vert(false, {wx, wy, wz}, {0, 1, 0}, wx * 0.20f, wz * 0.20f, 0.0f, 0.0f, 0.0f, wy);
+                    }
+                }
+                int st = N + 1;
+                for (int iz = 0; iz < N; ++iz)
+                    for (int ix = 0; ix < N; ++ix) {
+                        uint32_t i00 = b + uint32_t(iz * st + ix);
+                        m.add_quad(false, i00, i00 + uint32_t(st), i00 + uint32_t(st) + 1, i00 + 1);
+                    }
+            };
+
+            for (int i = 0; i < 8; ++i) {
+                const auto& sc = specs[i];
+                auto pg = univ::generate_planet_genome(worldSeeds[sc.worldArch], sc.worldArch);
+                pg.hasLiquid = false;
+                pg.fogDensity *= 0.45f;
+                if (sc.kind == 2) {
+                    // Rich vivid blossom palette for the 3D multi-petal wildflower close-up!
+                    pg.foliageMats[2] = univ::generate_foliage_genome(0x40001ull, univ::FFAM_FLOWER_BLOSSOM);
+                }
+                app.bake_world_palette(pg, 10.0);
+
+                univ::MeshData m;
+                make_flat_plinth(pg, m, 36.0f);
+                std::string spLabel, dnaSum;
+                univ::Vec3 eye, tgt, shF;
+                float shExt = 14.0f;
+
+                if (sc.kind == 0) {
+                    auto tg = univ::evolve_tree_species(sc.seed, sc.niche, sc.organOrHabit, 4, sc.matSlot, sc.biolum);
+                    // Put 2 specimens of the same evolved DNA side by side to showcase intra-species variation too!
+                    univ::build_procedural_tree(m, tg, {0.0f, 0.0f, 0.0f}, sc.seed ^ 0x111u, 2);
+                    univ::build_procedural_tree(m, tg, {tg.crownRadius * 1.45f, 0.0f, -3.5f}, sc.seed ^ 0x222u, 2);
+                    spLabel = tg.label;
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf), "depth=%d stems=%d roots=%d whorls=%d gnarl=%.2f grav=%.2f",
+                                  tg.maxDepth, tg.stemCount, tg.rootButtresses, tg.branchWhorls, tg.trunkGnarl, tg.gravitropism[0]);
+                    dnaSum = buf;
+                    float camD = std::max(11.5f, tg.height * 1.44f);
+                    eye = {tg.crownRadius * 0.35f, tg.height * 0.50f, camD};
+                    tgt = {tg.crownRadius * 0.35f, tg.height * 0.52f, -0.5f};
+                    shF = {tg.crownRadius * 0.35f, tg.height * 0.38f, -1.0f};
+                    shExt = std::max(15.0f, tg.height * 1.4f);
+                } else if (sc.kind == 1) {
+                    auto pl = univ::evolve_plant_species(sc.seed, sc.niche, sc.organOrHabit, sc.matSlot, 4, sc.biolum);
+                    univ::build_procedural_plant(m, pl, {0.0f, 0.0f, 0.0f}, sc.seed ^ 0x333u, 2);
+                    univ::build_procedural_plant(m, pl, {-pl.scale * 1.55f, 0.0f, -1.1f}, sc.seed ^ 0x444u, 2);
+                    univ::build_procedural_plant(m, pl, { pl.scale * 1.50f, 0.0f, -1.4f}, sc.seed ^ 0x555u, 2);
+                    spLabel = pl.label;
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf), "elems=%d tiers=%d ribs=%d twist=%.2f pinch=%.2f fold=%.2f",
+                                  pl.elementCount, pl.tiers, pl.ribCount, pl.twistRate, pl.segmentPinch, pl.vFold);
+                    dnaSum = buf;
+                    float hEst = std::max(1.2f, pl.scale * pl.heightRatio);
+                    eye = {0.0f, hEst * 0.72f + 0.4f, hEst * 2.15f + 1.8f};
+                    tgt = {0.0f, hEst * 0.45f, -0.4f};
+                    shF = {0.0f, hEst * 0.4f, -0.5f};
+                    shExt = std::max(5.5f, hEst * 2.6f);
+                } else {
+                    // Close-up 3D sculpted multi-petal wildflower bouquet (3 different evolved inflorescences!)
+                    auto f0 = univ::evolve_flower_species(sc.seed, sc.niche, univ::INFL_SOLITARY, 8, 6, 0.0f);
+                    auto f1 = univ::evolve_flower_species(sc.seed ^ 0x99u, sc.niche, univ::INFL_UMBEL, 8, 6, 0.0f);
+                    auto f2 = univ::evolve_flower_species(sc.seed ^ 0x77u, sc.niche, univ::INFL_RACEME, 8, 6, 0.0f);
+                    univ::build_procedural_flower(m, f0, {-0.38f, 0.0f,  0.18f}, sc.seed ^ 1u, 2);
+                    univ::build_procedural_flower(m, f1, { 0.05f, 0.0f,  0.00f}, sc.seed ^ 2u, 2);
+                    univ::build_procedural_flower(m, f2, { 0.42f, 0.0f, -0.12f}, sc.seed ^ 3u, 2);
+                    univ::build_grass_tussock(m, {-0.22f, 0.0f, -0.20f}, 0.85f, 7, sc.seed ^ 4u);
+                    univ::build_grass_tussock(m, { 0.25f, 0.0f,  0.22f}, 0.78f, 7, sc.seed ^ 5u);
+                    spLabel = "3D Multi-Petal Wildflowers";
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf), "petals=%d/%d/%d whorls=%d calyx+stamen+keeled leaves",
+                                  f0.petalCount, f1.petalCount, f2.petalCount, f0.petalWhorls);
+                    dnaSum = buf;
+                    eye = {0.0f, 0.66f, 1.85f};
+                    tgt = {0.0f, 0.42f, 0.0f};
+                    shF = {0.0f, 0.36f, 0.0f};
+                    shExt = 3.2f;
+                }
+
+                app.upload_world_mesh(m);
+                std::vector<uint8_t> rgba;
+                app.render_world_frame(pg, eye, tgt, &rgba, shF, shExt);
+                char fn[128]; std::snprintf(fn, sizeof(fn), "results/univ_botany_%d.ppm", i);
+                write_ppm_rgba(fn, UniverseApp::FB_W, UniverseApp::FB_H, rgba);
+                uint32_t tris = uint32_t((m.opaqueIdx.size() + m.cutoutIdx.size()) / 3);
+                std::printf("  [Specimen %d] %-26s | %s | tris=%u\n", i, spLabel.c_str(), dnaSum.c_str(), tris);
+                bcsv << i << ",0x" << std::hex << sc.seed << std::dec << ","
+                     << spLabel << "," << dnaSum << "," << tris << "\n";
+            }
         }
 
         if (hasCustomSeed) {
