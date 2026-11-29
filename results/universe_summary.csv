@@ -1,0 +1,7 @@
+world_idx,seed,name,subtitle,synth_ms,bc7_ms,total_bake_ms,vram_bc7_mb,vram_uncomp_mb,render_1080p_ms,opaque_tris,cutout_tris,tree_species,flower_species,plant_species
+0,0x1a2b3c4d5e6f0001,Erebusal-III,Temperate Biosphere World,3.4741,23.7548,27.2289,3.3334,26.6667,8.7843,112894,39342,2,2,2
+1,0x7f4e2911c0de0002,Calyxux-V,Red Sandstone Canyon & Desert Oasis,2.7793,20.5532,23.3325,3.3334,26.6667,6.6976,103656,5988,2,1,2
+2,0x9c8d7e6f4b2a0003,Thalum-VI,Bioluminescent Xeno-Flora Moon,2.6491,21.3465,23.9956,3.3334,26.6667,6.7886,136734,9970,2,2,2
+3,0x3b5e7a91f00d0004,Erebusal-I,Cryogenic Glacier & Frost-Taiga World,2.7094,20.3003,23.0097,3.3334,26.6667,7.1064,111578,29844,1,1,2
+4,0xd41e8823beef0005,Erebusor-III,Tectonic Basalt & Pyrite Lava Moon,2.6192,20.8570,23.4762,3.3334,26.6667,7.0536,118350,1764,1,1,2
+5,0x55aa1234face0006,Calyxia-III,Airless Cratered Regolith & Ore Moon,2.6256,20.7249,23.3505,3.3334,26.6667,6.9027,89376,0,0,0,1

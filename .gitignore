@@ -5,6 +5,7 @@ assets/
 jtc_bench
 scene_bench
 planet_bench
+universe_bench
 jtc_direct_bench
 nntc_compare
 *.o
@@ -33,3 +34,7 @@ results/*
 !results/planet_diagnostics_sheet.png
 !results/planet_benchmarks.png
 !results/planet_opportunistic_pacing.png
+!results/universe_summary.csv
+!results/universe_swatches.csv
+!results/universe_taxonomy_catalog.png
+!results/universe_worlds_gallery.png

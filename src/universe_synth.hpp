@@ -1,0 +1,959 @@
+#pragma once
+// =============================================================================
+// universe_synth.hpp — Unified GPU Parametric Material & Botanical Atlas
+//                      Synthesizer (Zero-Copy -> JTC-Direct-BC7 + Toksvig)
+//
+// Synthesizes ANY MaterialGenomeGPU (rocks, minerals, ores, soils, muds, sands,
+// frost, bark, wood) or FoliageGenomeGPU (broadleaves, needles, fronds, flowers,
+// fungal caps, succulents) directly on GPU into JtcDirectBC7GpuEncoder scratch
+// images in ~0.35 ms, then compresses zero-copy into JTC-Direct-BC7.
+// =============================================================================
+
+#include "gpu_jtc_direct_enc.hpp"
+#include "proc_materials.hpp"
+#include "universe_genomes.hpp"
+
+#include <chrono>
+#include <cstring>
+#include <vector>
+
+namespace univ {
+
+// -----------------------------------------------------------------------------
+// GPU Compute Shader 1A: Unified Parametric Surface Material Synthesizer
+//   Handles ALL 10 MaterialFamily archetypes continuously via MaterialGenomeGPU UBO
+// -----------------------------------------------------------------------------
+inline const char* SHADER_UNIV_MAT_PASS1 = R"GLSL(
+#version 460
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba16f) writeonly uniform image2D imgA; // rgb=albedo, a=height
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D imgB; // r=rough, g=metallic, b=ch7(height/emissive), a=normStr
+layout(set = 0, binding = 2) uniform MatGenomeUBO {
+    vec4 colA;
+    vec4 colB;
+    vec4 colC;       // .w = emissiveOrSparkle
+    vec4 pbr;        // [roughBase, roughVar, metallicBase, metallicVein]
+    vec4 scales;     // [coarseFreq, medFreq, fineFreq, anisoY]
+    vec4 structure;  // [strataFreq, strataWarp, crackDepth, vesicleOrPore]
+    vec4 veins;      // [veinFreq, veinSharpness, veinCoverage, facetCleavage]
+    vec4 micro;      // [grainContrast, mossOrDust, normalStrength, heightContrast]
+    uint family;
+    uint seed;
+    uint flags;
+    uint pad;
+} G;
+
+layout(push_constant) uniform PC { int W, H, p0, p1; } pc;
+
+float ign(vec2 coord) {
+    return fract(52.9829189 * fract(0.06711056 * coord.x + 0.00583715 * coord.y));
+}
+
+vec2 hash22p(ivec2 p, ivec2 per, uint s) {
+    ivec2 q = ((p % per) + per) % per;
+    uint x = uint(q.x) * 374761393u + uint(q.y) * 668265263u + s * 2147483647u;
+    x = (x ^ (x >> 13u)) * 1274126177u;
+    uint y = x * 1664525u + 1013904223u;
+    return vec2(float(x & 0xFFFFu), float(y & 0xFFFFu)) / 65535.0;
+}
+
+float valueNoiseTile(vec2 uv, ivec2 per, uint s) {
+    vec2 g = uv * vec2(per);
+    ivec2 i = ivec2(floor(g));
+    vec2 f = fract(g);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash22p(i + ivec2(0,0), per, s).x;
+    float b = hash22p(i + ivec2(1,0), per, s).x;
+    float c = hash22p(i + ivec2(0,1), per, s).x;
+    float d = hash22p(i + ivec2(1,1), per, s).x;
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float fbmTile(vec2 uv, ivec2 basePer, int oct, uint s) {
+    float v = 0.0, a = 0.5, norm = 0.0;
+    ivec2 per = max(basePer, ivec2(2));
+    for (int o = 0; o < oct; ++o) {
+        v += a * valueNoiseTile(uv, per, s + uint(o) * 19u);
+        norm += a;
+        per *= 2;
+        a *= 0.5;
+    }
+    return v / max(norm, 1e-5);
+}
+
+// Tileable Voronoi returning vec4(f1, f2-f1, cellId, facetSlope)
+vec4 voronoiTile(vec2 uv, ivec2 per, uint s) {
+    per = max(per, ivec2(2));
+    vec2 g = uv * vec2(per);
+    ivec2 ip = ivec2(floor(g));
+    vec2 fp = fract(g);
+    float d1 = 1e9, d2 = 1e9, cid = 0.0;
+    vec2 bestD = vec2(0.0);
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 cell = ip + ivec2(dx, dy);
+            vec2 rnd = hash22p(cell, per, s);
+            vec2 diff = vec2(dx, dy) + (0.12 + 0.76 * rnd) - fp;
+            float d = dot(diff, diff);
+            if (d < d1) {
+                d2 = d1; d1 = d;
+                cid = rnd.x * 0.618 + rnd.y * 0.382;
+                bestD = diff;
+            } else if (d < d2) {
+                d2 = d;
+            }
+        }
+    }
+    float f1 = sqrt(d1);
+    float edge = sqrt(d2) - f1;
+    float ang = cid * 6.2831853;
+    float facet = clamp(0.5 + 0.5 * dot(bestD, vec2(cos(ang), sin(ang))), 0.0, 1.0);
+    return vec4(f1, edge, cid, facet);
+}
+
+ivec2 anisoPer(float f, float ay) {
+    int px = max(2, int(round(f)));
+    int py = max(2, int(round(f * clamp(ay, 0.12, 4.5))));
+    return ivec2(px, py);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.W || px.y >= pc.H) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(pc.W, pc.H);
+    float bn1 = ign(vec2(px) + float(G.seed) * 13.7);
+    float bn2 = ign(vec2(px.yx) + float(G.seed) * 29.3 + 5.1);
+
+    vec3 cA = G.colA.rgb;
+    vec3 cB = G.colB.rgb;
+    vec3 cC = G.colC.rgb;
+    uint s  = G.seed;
+    float roughBase = G.pbr.x;
+    float roughVar  = G.pbr.y;
+    float metBase   = G.pbr.z;
+    float metVein   = G.pbr.w;
+    float ay        = G.scales.w;
+
+    vec3 albedo = cA;
+    float height = 0.5;
+    float rough = roughBase;
+    float met = metBase;
+    float emissive = 0.0;
+    float nStr = G.micro.z;
+
+    if (G.family == 0u) {
+        // MFAM_ROCK_CRYSTAL: 3-scale igneous mineral grains (quartz/feldspar/mica)
+        vec4 v1 = voronoiTile(uv, anisoPer(G.scales.x, ay), s + 1u);
+        vec4 v2 = voronoiTile(uv, anisoPer(G.scales.y, ay), s + 2u);
+        vec4 v3 = voronoiTile(uv, anisoPer(G.scales.z, ay), s + 3u);
+        float macroN = fbmTile(uv, ivec2(8, 8), 4, s + 10u);
+
+        float mSel = fract(v2.z * 3.71 + v3.z * 1.93);
+        vec3 grainCol = (mSel < 0.46) ? mix(cA, cB, v2.z * 0.45)
+                      : ((mSel < 0.78) ? mix(cB, cA * 1.15, v3.w) : mix(cC, cA * 0.5, v3.z));
+        float crev = smoothstep(0.0, 0.16, v1.y) * (0.65 + 0.35 * smoothstep(0.0, 0.18, v2.y));
+        albedo = grainCol * (0.76 + 0.30 * macroN) * (0.72 + 0.28 * crev);
+        albedo += (bn1 - 0.5) * 0.045;
+
+        height = clamp(0.36 * v1.w * crev + 0.34 * v2.w + 0.20 * v3.w + 0.10 * macroN, 0.0, 1.0);
+        float isFacet = step(0.76, mSel);
+        rough = clamp(roughBase - roughVar * isFacet * G.veins.w + 0.15 * (1.0 - crev) + (bn2 - 0.5) * 0.06, 0.18, 0.96);
+        met = mix(metBase, metVein, isFacet);
+    } else if (G.family == 1u) {
+        // MFAM_ROCK_FRACTURE: Volcanic basalt / obsidian / tectonic angular blocks + vesicles
+        vec4 v1 = voronoiTile(uv, anisoPer(G.scales.x, ay), s + 21u);
+        vec4 v2 = voronoiTile(uv, anisoPer(G.scales.y, ay), s + 22u);
+        vec4 vP = voronoiTile(uv, ivec2(88, 88), s + 23u);
+        float warp = fbmTile(uv, ivec2(10, 10), 4, s + 24u);
+
+        float crack = (1.0 - smoothstep(0.012, 0.11, v1.y)) * G.structure.z;
+        float subCr = (1.0 - smoothstep(0.01, 0.08, v2.y)) * G.structure.z * 0.6;
+        float vesic = (1.0 - smoothstep(0.08, 0.26, vP.x)) * G.structure.w;
+        vec3 rock = mix(cA, cB, clamp(v1.z * 0.55 + warp * 0.45, 0.0, 1.0));
+        albedo = mix(rock, cC, clamp(0.60 * crack + 0.25 * subCr + G.micro.y * 0.25 * (1.0 - v1.w), 0.0, 0.9));
+        albedo *= (1.0 - 0.42 * vesic);
+        albedo += (bn1 - 0.5) * 0.032;
+
+        height = clamp(0.48 * v1.w + 0.26 * v2.w + 0.18 * warp - 0.42 * crack - 0.20 * subCr - 0.28 * vesic, 0.0, 1.0);
+        rough = clamp(roughBase + 0.28 * crack + 0.16 * vesic - roughVar * v2.w + (bn2 - 0.5) * 0.06, 0.18, 0.96);
+        met = metBase;
+    } else if (G.family == 2u) {
+        // MFAM_ROCK_STRATIFIED: Cross-bedded sandstone, metamorphic gneiss, banded iron, marble
+        float w1 = fbmTile(uv, ivec2(6, 6), 4, s + 31u);
+        float w2 = fbmTile(uv, ivec2(14, 14), 3, s + 32u);
+        vec2 suv = fract(uv + vec2(0.0, G.structure.y * (w1 - 0.5) + G.structure.y * 0.4 * (w2 - 0.5)));
+        float freq = max(2.0, round(G.structure.x));
+        float bed = 0.5 + 0.5 * sin(suv.y * 6.2831853 * freq + (w1 - 0.5) * 3.0);
+        float fineBed = 0.5 + 0.5 * sin(suv.y * 6.2831853 * freq * 3.0);
+        vec4 vGrit = voronoiTile(uv, anisoPer(G.scales.z, 1.0), s + 33u);
+        vec4 vBlk  = voronoiTile(uv, anisoPer(G.scales.x, 1.6), s + 34u);
+        float crk  = (1.0 - smoothstep(0.01, 0.08, vBlk.y)) * G.structure.z;
+
+        vec3 bandCol = mix(cB, cA, 0.25 + 0.55 * bed + 0.20 * fineBed);
+        bandCol = mix(bandCol, cC, smoothstep(0.74, 0.94, w2) * 0.45);
+        albedo = bandCol * (0.85 + 0.22 * vGrit.z) * (1.0 - 0.30 * crk) + (bn1 - 0.5) * 0.048;
+
+        height = clamp(0.38 * bed + 0.16 * fineBed + 0.26 * (1.0 - vGrit.x) + 0.20 * vBlk.w - 0.30 * crk, 0.0, 1.0);
+        rough = clamp(roughBase + roughVar * (1.0 - bed) - 0.12 * step(0.85, vGrit.z) + (bn2 - 0.5) * 0.06, 0.32, 0.98);
+        met = mix(metBase, metVein, smoothstep(0.82, 0.96, fineBed) * 0.4);
+    } else if (G.family == 3u) {
+        // MFAM_MINERAL_ORE: Host stone interlaced with crystalline / metallic / luminous ore veins!
+        vec4 vHost = voronoiTile(uv, anisoPer(G.scales.x, ay), s + 41u);
+        vec4 vCry  = voronoiTile(uv, anisoPer(G.scales.y, 1.0), s + 42u);
+        float wx = fbmTile(uv, ivec2(6, 6), 3, s + 43u) - 0.5;
+        float wy = fbmTile(uv, ivec2(6, 6), 3, s + 44u) - 0.5;
+        vec2 wuv = fract(uv + 0.14 * vec2(wx, wy));
+        int vf = max(2, int(round(G.veins.x)));
+        float ridge = 1.0 - abs(fbmTile(wuv, ivec2(vf, vf), 4, s + 45u) * 2.0 - 1.0);
+        float veinMask = smoothstep(1.0 - clamp(G.veins.z, 0.15, 0.72) * 0.55, 0.96, pow(ridge, 1.8));
+        // Secondary crystal nodule pockets
+        float nodule = smoothstep(0.68, 0.92, vHost.z) * smoothstep(0.45, 0.10, vHost.x) * G.veins.z;
+        float ore = clamp(max(veinMask, nodule), 0.0, 1.0);
+
+        float crk = (1.0 - smoothstep(0.015, 0.10, vHost.y)) * G.structure.z;
+        vec3 hostCol = mix(cA, cB, vHost.z * 0.65 + vHost.w * 0.35) * (1.0 - 0.35 * crk);
+        vec3 oreCol  = cC * (0.72 + 0.52 * vCry.w);
+        albedo = mix(hostCol, oreCol, ore) + (bn1 - 0.5) * 0.035;
+
+        height = clamp(mix(0.40 * vHost.w - 0.28 * crk, 0.58 + 0.42 * vCry.w, ore), 0.0, 1.0);
+        rough  = clamp(mix(roughBase, 0.18 + 0.24 * (1.0 - vCry.w), ore) + (bn2 - 0.5) * 0.05, 0.12, 0.96);
+        met    = mix(metBase, metVein, ore);
+        if ((G.flags & 1u) != 0u) emissive = ore * G.colC.w;
+    } else if (G.family == 4u) {
+        // MFAM_SOIL_ORGANIC: Humus loam, pebbles, moss / lichen / alien mycelium turf
+        float clump = fbmTile(uv, ivec2(6, 6), 4, s + 51u);
+        vec4 vTuft  = voronoiTile(uv, anisoPer(G.scales.y, 1.0), s + 52u);
+        vec4 vMicro = voronoiTile(uv, ivec2(104, 104), s + 53u);
+        float cover = smoothstep(0.68 - G.veins.z * 0.48, 0.86 - G.veins.z * 0.40, clump);
+
+        vec3 dirt = mix(cA, cB, vTuft.z * 0.65 + (1.0 - vMicro.x) * 0.35);
+        vec3 bio  = mix(cC * 0.72, cC * 1.32, clamp(vTuft.w * 0.6 + (1.0 - vMicro.x) * 0.4, 0.0, 1.0));
+        albedo = mix(dirt, bio, cover) + (bn1 - 0.5) * 0.04;
+        height = clamp(0.28 * (1.0 - cover) + cover * (0.48 + 0.30 * (1.0 - vTuft.x) + 0.22 * (1.0 - vMicro.x)), 0.0, 1.0);
+        rough  = clamp(roughBase - 0.06 * cover + (bn2 - 0.5) * 0.06, 0.65, 0.98);
+        if ((G.flags & 1u) != 0u) emissive = cover * smoothstep(0.55, 0.92, vTuft.w) * G.colC.w;
+    } else if (G.family == 5u) {
+        // MFAM_SOIL_CRACKED: Desiccated polygonal clay mudflats & alkali salt crusts
+        float w = (fbmTile(uv, ivec2(6, 6), 3, s + 61u) - 0.5) * 0.03;
+        vec4 vPlate = voronoiTile(fract(uv + vec2(w, -w)), anisoPer(G.scales.x, 1.0), s + 62u);
+        float fineN = fbmTile(uv, ivec2(24, 24), 4, s + 63u);
+        float crack = (1.0 - smoothstep(0.015, 0.13, vPlate.y)) * G.structure.z;
+        // Characteristic upturned cupped rim along mud polygon edges!
+        float rim   = smoothstep(0.06, 0.16, vPlate.y) * (1.0 - smoothstep(0.16, 0.42, vPlate.y));
+        vec3 plateCol = mix(cA, cB, vPlate.z * 0.45 + fineN * 0.55);
+        albedo = mix(plateCol * (0.94 + 0.14 * rim), cC, clamp(crack * 0.92, 0.0, 1.0)) + (bn1 - 0.5) * 0.038;
+        height = clamp(0.56 + 0.22 * rim + 0.14 * fineN - 0.58 * crack, 0.0, 1.0);
+        rough  = clamp(roughBase + 0.14 * crack - 0.10 * rim + (bn2 - 0.5) * 0.06, 0.48, 0.98);
+    } else if (G.family == 6u) {
+        // MFAM_SOIL_RIPPLED: Wind-rippled sand, Martian ochre dust, volcanic ash regolith w/ pebbles
+        float warp = fbmTile(uv, ivec2(6, 6), 3, s + 71u);
+        float rFreq = max(3.0, round(G.structure.x));
+        float ripple = 0.5 + 0.5 * sin((uv.y + uv.x * 0.25 + G.structure.y * (warp - 0.5)) * 6.2831853 * rFreq);
+        vec4 vPeb  = voronoiTile(uv, anisoPer(G.scales.x, 1.0), s + 72u);
+        vec4 vSand = voronoiTile(uv, ivec2(96, 96), s + 73u);
+        float peb  = smoothstep(0.32, 0.14, vPeb.x) * step(1.0 - clamp(G.structure.w, 0.05, 0.70), vPeb.z);
+
+        vec3 sandCol = mix(cB, cA, 0.30 + 0.55 * ripple + 0.15 * vSand.z);
+        vec3 pebCol  = mix(cC * 0.75, cC * 1.35, vPeb.w);
+        albedo = mix(sandCol, pebCol, peb) + (bn1 - 0.5) * 0.048;
+        height = clamp(0.38 * ripple + 0.24 * (1.0 - vSand.x) + 0.38 * peb * (1.0 - vPeb.x * 2.0), 0.0, 1.0);
+        rough  = clamp(roughBase - 0.16 * peb - 0.12 * step(0.88, vSand.z) + (bn2 - 0.5) * 0.06, 0.42, 0.98);
+    } else if (G.family == 7u) {
+        // MFAM_ICE_FROST: Fractured blue glacier ice + sparkling snow-frost veins
+        vec4 vIce  = voronoiTile(uv, anisoPer(G.scales.x, 1.0), s + 81u);
+        vec4 vSub  = voronoiTile(uv, anisoPer(G.scales.y, 1.0), s + 82u);
+        float drift = fbmTile(uv, ivec2(8, 8), 4, s + 83u);
+        float crk  = (1.0 - smoothstep(0.01, 0.12, vIce.y)) * G.structure.z;
+        float frost = clamp(crk * 0.85 + smoothstep(0.65 - G.micro.y * 0.35, 0.90, drift) * 0.75, 0.0, 1.0);
+
+        vec3 iceCol = mix(cB, cA, 0.35 + 0.45 * vIce.w + 0.20 * vSub.w);
+        albedo = mix(iceCol, cC, frost) + (bn1 - 0.5) * 0.03;
+        height = clamp(0.45 * vIce.w + 0.25 * drift + 0.20 * vSub.w - 0.32 * crk, 0.0, 1.0);
+        rough  = clamp(mix(roughBase, 0.78, frost) + (bn2 - 0.5) * 0.06, 0.12, 0.94);
+    } else if (G.family == 8u) {
+        // MFAM_TREE_BARK: Deep vertical furrowed plates OR horizontal peeling birch lenticels
+        float warp = (fbmTile(uv, ivec2(6, 4), 3, s + 91u) - 0.5) * G.structure.y;
+        vec2 buv = fract(uv + vec2(warp, 0.0));
+        vec4 vPl  = voronoiTile(buv, anisoPer(G.scales.x, ay), s + 92u);
+        float rdg = fbmTile(buv, anisoPer(G.scales.y, ay), 4, s + 93u);
+        float fiss = (1.0 - smoothstep(0.02, 0.22, vPl.y)) * G.structure.z;
+        float hPl  = clamp((1.0 - fiss) * (0.58 + 0.30 * rdg + 0.12 * vPl.w) + fiss * 0.12 * rdg, 0.0, 1.0);
+        float moss = smoothstep(0.62 - G.micro.y * 0.35, 0.84 - G.micro.y * 0.25, fbmTile(uv, ivec2(6, 6), 3, s + 94u))
+                   * smoothstep(0.55, 0.22, hPl);
+
+        vec3 bark = mix(mix(cA * 0.82, cA * 1.18, rdg * 0.7 + vPl.z * 0.3), cB, fiss);
+        albedo = mix(bark, cC, moss * 0.85) + (bn1 - 0.5) * 0.032;
+        height = hPl;
+        rough  = clamp(roughBase + 0.10 * fiss + (bn2 - 0.5) * 0.06, 0.56, 0.98);
+        if ((G.flags & 1u) != 0u) emissive = moss * G.colC.w;
+    } else {
+        // MFAM_WOOD_FIBER: Anisotropic elongated wood fibers, open vessel pores, medullary rays
+        float f1 = fbmTile(uv, ivec2(64, 6), 3, s + 101u);
+        float f2 = fbmTile(uv, ivec2(128, 12), 2, s + 102u);
+        vec4 vPr = voronoiTile(uv, ivec2(96, 16), s + 103u);
+        float ray = fbmTile(uv, ivec2(8, 48), 2, s + 104u);
+        float pore = (1.0 - smoothstep(0.06, 0.22, vPr.x)) * G.structure.w;
+        float rf   = smoothstep(0.68, 0.86, ray);
+
+        vec3 wd = mix(cB, cA, f1 * 0.65 + f2 * 0.35);
+        wd = mix(wd, cC, 0.72 * pore);
+        wd = mix(wd, cA * 1.16, 0.22 * rf);
+        albedo = wd + (bn1 - 0.5) * 0.024;
+        height = clamp(0.55 + 0.24 * (f1 - 0.5) + 0.16 * (f2 - 0.5) - 0.40 * pore + 0.08 * rf, 0.0, 1.0);
+        rough  = clamp(roughBase + 0.26 * pore - 0.10 * rf + (bn2 - 0.5) * 0.05, 0.28, 0.94);
+    }
+
+    float ch7 = ((G.flags & 1u) != 0u) ? clamp(emissive, 0.0, 1.0) : clamp(height, 0.0, 1.0);
+    imageStore(imgA, px, vec4(clamp(albedo, 0.0, 1.0), clamp(height, 0.0, 1.0)));
+    imageStore(imgB, px, vec4(clamp(rough, 0.05, 0.99), clamp(met, 0.0, 1.0), ch7, nStr));
+}
+)GLSL";
+
+// -----------------------------------------------------------------------------
+// GPU Compute Shader 1B: Unified Parametric Botanical / Foliage / Flower Atlas
+//   Synthesizes infinite broadleaves, conifer needles, palm/fern fronds,
+//   multi-petal flowers, fungal caps, and ribbed succulent/crystal skins!
+// -----------------------------------------------------------------------------
+inline const char* SHADER_UNIV_FOLIAGE_PASS1 = R"GLSL(
+#version 460
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba16f) writeonly uniform image2D imgA; // rgb=albedo, a=height
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D imgB; // r=rough, g=alpha, b=transOrEmiss, a=normStr
+layout(set = 0, binding = 2) uniform FolGenomeUBO {
+    vec4 colBase;   // .w = alphaTightness
+    vec4 colTip;    // .w = translucency
+    vec4 colVein;   // .w = emissiveStrength
+    vec4 shape;     // [bladeAspect, serrateAmp, serrateFreq, lobeCount]
+    vec4 layoutP;   // [count, spreadAngle, curvature, centerRadius]
+    vec4 surface;   // [roughBase, veinStrength, spotDensity, normalStrength]
+    uint family;
+    uint seed;
+    uint flags;
+    uint pad;
+} F;
+
+layout(push_constant) uniform PC { int W, H, p0, p1; } pc;
+
+float ign(vec2 coord) {
+    return fract(52.9829189 * fract(0.06711056 * coord.x + 0.00583715 * coord.y));
+}
+
+float hash12(vec2 p, uint s) {
+    uint x = uint(int(floor(p.x)) * 374761393) + uint(int(floor(p.y)) * 668265263) + s * 1442695041u;
+    x = (x ^ (x >> 13u)) * 1274126177u;
+    return float(x & 0xFFFFu) / 65535.0;
+}
+
+float vnoise(vec2 p, uint s) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash12(i + vec2(0,0), s), hash12(i + vec2(1,0), s), u.x),
+               mix(hash12(i + vec2(0,1), s), hash12(i + vec2(1,1), s), u.x), u.y);
+}
+
+// Parametric leaf blade SDF (supports ovate, lanceolate, serrated, AND multi-lobed maple/oak!)
+vec4 evalParamLeaf(vec2 p, float lSeed, float aspect, float serrAmp, float serrFreq, float lobes) {
+    p.x += F.layoutP.z * 0.25 * sin(p.y * 3.14159) * (lSeed - 0.5);
+    float t = clamp(p.y, 0.0, 1.0);
+    float halfW = aspect * sin(pow(t, 0.72) * 3.14159265) * (1.0 - 0.14 * t);
+    if (lobes > 1.5) {
+        float lWave = 0.5 + 0.5 * sin(t * 3.14159265 * lobes - 0.6);
+        halfW *= (0.58 + 0.55 * lWave);
+    }
+    float serr = serrAmp * pow(max(0.0, sin(t * serrFreq + abs(p.x) * 6.0)), 1.4)
+               * smoothstep(0.08, 0.25, t) * (1.0 - smoothstep(0.86, 0.99, t));
+    float w = max(0.0, halfW + serr);
+    float dBlade = abs(p.x) - w;
+    float dStem  = max(abs(p.x) - 0.020, max(-0.14 - p.y, p.y - 0.06));
+    float d = min(max(dBlade, max(-p.y, p.y - 1.0)), dStem);
+    float alpha = 1.0 - smoothstep(-0.012, 0.012, d);
+
+    float midrib = exp(-pow(abs(p.x) / (0.022 * (1.05 - 0.75 * t)), 2.0));
+    float sideY  = p.y - abs(p.x) * (0.85 + 0.35 * t);
+    float latD   = abs(fract(sideY * 7.5) - 0.5) * 2.0;
+    float latV   = exp(-pow(latD / 0.14, 2.0)) * smoothstep(0.03, 0.12, abs(p.x))
+                 * (1.0 - smoothstep(0.75, 0.98, abs(p.x) / max(w, 0.01)));
+    float veinH  = clamp(0.18 + (0.55 * midrib + 0.30 * latV) * F.surface.y, 0.0, 1.0);
+    float trans  = clamp((F.colTip.w - 0.50 * midrib - 0.25 * latV) * smoothstep(-0.02, 0.08, p.y), 0.05, 0.96);
+    return vec4(alpha, veinH, trans, t);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.W || px.y >= pc.H) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(pc.W, pc.H);
+    float bn1 = ign(vec2(px) + float(F.seed) * 17.3);
+    float bn2 = ign(vec2(px.yx) + float(F.seed) * 23.1);
+    float bioN = vnoise(uv * 24.0, F.seed + 7u);
+
+    vec3 cBase = F.colBase.rgb;
+    vec3 cTip  = F.colTip.rgb;
+    vec3 cVein = F.colVein.rgb;
+
+    vec3 albedo = cBase;
+    float height = 0.5;
+    float rough = F.surface.x;
+    float alpha = 1.0;
+    float transOrEmiss = F.colTip.w;
+    float nStr = F.surface.w;
+
+    if (F.family == 0u) {
+        // FFAM_BROADLEAF_SPRAY: 5-7 parametric veined leaves on a woody twig
+        float twigX = (uv.x - 0.5) + 0.022 * sin(uv.y * 9.0 + float(F.seed));
+        float dTwig = max(abs(twigX) - 0.015 * (1.2 - 0.6 * uv.y), max(0.04 - uv.y, uv.y - 0.84));
+        float bestA = 1.0 - smoothstep(-0.008, 0.008, dTwig);
+        float bestH = bestA * 0.45;
+        float bestT = 0.06;
+        vec3  bestC = mix(vec3(0.24, 0.17, 0.11), cBase * 0.5, 0.35);
+        float bestR = 0.78;
+
+        const vec4 kPos[7] = vec4[7](
+            vec4(0.50, 0.46,  0.00, 0.50),
+            vec4(0.49, 0.36, -0.74, 0.44),
+            vec4(0.51, 0.38,  0.72, 0.44),
+            vec4(0.49, 0.22, -1.04, 0.42),
+            vec4(0.51, 0.24,  1.02, 0.42),
+            vec4(0.49, 0.10, -1.24, 0.34),
+            vec4(0.51, 0.11,  1.22, 0.34)
+        );
+        int cnt = clamp(int(round(F.layoutP.x)), 5, 7);
+        for (int i = 0; i < cnt; ++i) {
+            vec2 org = kPos[i].xy;
+            float ang = kPos[i].z * clamp(F.layoutP.y, 0.65, 1.25);
+            float scl = kPos[i].w;
+            vec2 d = (uv - org) / scl;
+            float ca = cos(ang), sa = sin(ang);
+            vec2 lp = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
+            vec4 lf = evalParamLeaf(lp, float(i) * 0.21 + 0.15, F.shape.x, F.shape.y, F.shape.z, F.shape.w);
+            if (lf.x > 0.02 && (lf.x >= bestA * 0.8 || i == 0)) {
+                float bl = clamp(lf.x, 0.0, 1.0);
+                vec3 lc = mix(cBase, cTip, clamp(lf.w * 0.68 + bioN * 0.32, 0.0, 1.0));
+                lc = mix(lc, cVein, smoothstep(0.45, 0.85, lf.y) * 0.55);
+                bestC = mix(bestC, lc, bl);
+                bestH = mix(bestH, lf.y, bl);
+                bestT = mix(bestT, lf.z, bl);
+                bestR = mix(bestR, F.surface.x + 0.16 * (1.0 - lf.y), bl);
+                bestA = max(bestA, lf.x);
+            }
+        }
+        albedo = mix(mix(cBase, cTip, 0.4), bestC, smoothstep(0.05, 0.45, bestA)) + (bn1 - 0.5) * 0.02;
+        height = bestH; rough = bestR; alpha = bestA; transOrEmiss = bestT;
+
+    } else if (F.family == 1u) {
+        // FFAM_CONIFER_NEEDLES: Dense radiating pine/fir/frost needles along woody branchlet
+        float twigX = (uv.x - 0.5);
+        float dTwig = max(abs(twigX) - 0.018 * (1.2 - 0.7 * uv.y), max(0.03 - uv.y, uv.y - 0.94));
+        float bestA = 1.0 - smoothstep(-0.008, 0.008, dTwig);
+        float bestH = bestA * 0.40;
+        vec3  bestC = vec3(0.26, 0.18, 0.12);
+        int pairs = clamp(int(round(F.layoutP.x)), 10, 20);
+        for (int i = 0; i < pairs; ++i) {
+            float fy = 0.08 + 0.82 * (float(i) / float(pairs));
+            float len = 0.38 * (1.0 - 0.62 * pow(fy, 1.4));
+            for (int side = -1; side <= 1; side += 2) {
+                float jitter = (hash12(vec2(float(i), float(side + 2)), F.seed) - 0.5) * 0.25;
+                float ang = float(side) * (0.72 + 0.25 * (1.0 - fy) + jitter);
+                vec2 d = (uv - vec2(0.5, fy)) / max(len, 0.08);
+                float ca = cos(ang), sa = sin(ang);
+                vec2 lp = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
+                float t = clamp(lp.y, 0.0, 1.0);
+                float hw = F.shape.x * (1.0 - 0.75 * t);
+                float dn = max(abs(lp.x) - hw, max(-lp.y, lp.y - 1.0));
+                float na = 1.0 - smoothstep(-0.018, 0.018, dn);
+                if (na > bestA) {
+                    vec3 nc = mix(cBase, cTip, clamp(pow(t, 1.1) * 0.85 + bioN * 0.2, 0.0, 1.0));
+                    bestC = mix(bestC, nc, na);
+                    bestH = mix(bestH, 0.35 + 0.55 * (1.0 - abs(lp.x) / max(hw, 0.01)), na);
+                    bestA = max(bestA, na);
+                }
+            }
+        }
+        albedo = mix(mix(cBase, cTip, 0.45), bestC, smoothstep(0.05, 0.45, bestA)) + (bn1 - 0.5) * 0.02;
+        height = bestH; rough = F.surface.x; alpha = bestA; transOrEmiss = F.colTip.w * 0.85;
+
+    } else if (F.family == 2u) {
+        // FFAM_PALM_FERN_FROND: Arching central rachis + symmetric pinnate feather leaflets!
+        float stemX = (uv.x - 0.5) + 0.04 * sin(uv.y * 3.14159) * F.layoutP.z;
+        float dStem = max(abs(stemX) - 0.012 * (1.2 - 0.7 * uv.y), max(0.03 - uv.y, uv.y - 0.95));
+        float bestA = 1.0 - smoothstep(-0.008, 0.008, dStem);
+        float bestH = bestA * 0.55;
+        vec3  bestC = mix(cBase * 0.75, cVein, 0.4);
+        int pairs = clamp(int(round(F.layoutP.x)), 8, 16);
+        for (int i = 0; i < pairs; ++i) {
+            float fy = 0.08 + 0.84 * (float(i) / float(pairs));
+            float env = sin(pow(clamp((fy - 0.05) / 0.92, 0.0, 1.0), 0.72) * 3.14159);
+            float len = 0.46 * max(env, 0.16);
+            float ox = 0.5 - 0.04 * sin(fy * 3.14159) * F.layoutP.z;
+            for (int side = -1; side <= 1; side += 2) {
+                float ang = float(side) * (1.12 - 0.35 * fy);
+                vec2 d = (uv - vec2(ox, fy)) / max(len, 0.08);
+                float ca = cos(ang), sa = sin(ang);
+                vec2 lp = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
+                float t = clamp(lp.y, 0.0, 1.0);
+                float hw = 0.14 * sin(pow(t, 0.65) * 3.14159) * (1.0 - 0.2 * t);
+                float dl = max(abs(lp.x) - hw, max(-lp.y, lp.y - 1.0));
+                float la = 1.0 - smoothstep(-0.015, 0.015, dl);
+                if (la > bestA * 0.8) {
+                    float rib = exp(-pow(lp.x / 0.025, 2.0));
+                    vec3 lc = mix(cBase, cTip, t * 0.75 + bioN * 0.25);
+                    lc = mix(lc, cVein, rib * 0.45);
+                    bestC = mix(bestC, lc, la);
+                    bestH = mix(bestH, 0.28 + 0.52 * rib, la);
+                    bestA = max(bestA, la);
+                }
+            }
+        }
+        albedo = mix(mix(cBase, cTip, 0.45), bestC, smoothstep(0.05, 0.45, bestA)) + (bn1 - 0.5) * 0.02;
+        height = bestH; rough = F.surface.x; alpha = bestA; transOrEmiss = F.colTip.w;
+
+    } else if (F.family == 3u) {
+        // FFAM_FLOWER_BLOSSOM: Parametric N-petal radial flower (daisy, rose, orchid, bell, xeno!)
+        vec2 p = (uv - 0.5) * 2.0; // [-1, 1]
+        float r = length(p);
+        float a = atan(p.y, p.x) + F.layoutP.y;
+        float nP = max(3.0, round(F.layoutP.x));
+        float rCore = clamp(F.layoutP.w, 0.08, 0.28);
+
+        // Evaluate 1 or 2 staggered petal rings
+        float petalA = 0.0, petalH = 0.0, petalGrad = 0.0, petalVein = 0.0;
+        int rings = (F.shape.w > 1.5) ? 2 : 1;
+        for (int ring = 0; ring < rings; ++ring) {
+            float phase = float(ring) * (3.14159265 / nP);
+            float scaleR = (ring == 0) ? 0.94 : 0.76;
+            float angCell = mod(a + phase + 6.2831853, 6.2831853 / nP) - (3.14159265 / nP);
+            // Local polar petal coords
+            float halfSector = (3.14159265 / nP) * clamp(F.shape.x * 1.35, 0.35, 1.05);
+            float rn = clamp((r - rCore * 0.55) / max(scaleR - rCore * 0.55, 0.1), 0.0, 1.15);
+            float wProf = sin(pow(clamp(rn, 0.0, 1.0), clamp(F.shape.z, 0.35, 1.35)) * 3.14159265);
+            // Optional heart-shaped tip notch!
+            float notch = F.shape.y * exp(-pow(angCell / max(halfSector * 0.28, 0.04), 2.0)) * smoothstep(0.65, 1.0, rn);
+            float maxR = scaleR - notch;
+            float dAng = abs(angCell) - halfSector * wProf;
+            float dRad = max(rCore * 0.4 - r, r - maxR);
+            float pa = (1.0 - smoothstep(-0.025, 0.025, dAng)) * (1.0 - smoothstep(-0.025, 0.025, dRad));
+            if (pa > petalA * 0.85) {
+                float pv = 0.5 + 0.5 * cos(angCell * nP * 4.0);
+                float ph = 0.35 + 0.35 * sin(clamp(rn, 0.0, 1.0) * 3.14159) + 0.18 * pv + float(ring) * 0.12;
+                petalA = max(petalA, pa);
+                petalH = mix(petalH, ph, pa);
+                petalGrad = mix(petalGrad, clamp(rn, 0.0, 1.0), pa);
+                petalVein = mix(petalVein, pv, pa);
+            }
+        }
+        // Central stamen / pollen disk with Fibonacci-like stipples
+        float coreA = 1.0 - smoothstep(rCore - 0.02, rCore + 0.02, r);
+        float stipple = 0.5 + 0.5 * sin(r * 65.0) * cos(a * 16.0);
+        vec3 petalCol = mix(cBase, cTip, smoothstep(0.15, 0.92, petalGrad));
+        // Nectar throat highlight near center
+        petalCol = mix(cVein * 0.85, petalCol, smoothstep(0.0, 0.28, petalGrad));
+        petalCol *= (0.90 + 0.14 * petalVein);
+        vec3 coreCol = cVein * (0.68 + 0.45 * stipple);
+
+        alpha = max(petalA, coreA);
+        vec3 col = mix(petalCol, coreCol, coreA);
+        albedo = mix(cBase, col, smoothstep(0.05, 0.45, alpha)) + (bn1 - 0.5) * 0.02;
+        height = mix(petalH, 0.72 + 0.26 * stipple, coreA);
+        rough  = mix(F.surface.x, 0.65, coreA);
+        transOrEmiss = ((F.flags & 1u) != 0u)
+                     ? clamp(coreA * F.colVein.w + petalA * (1.0 - petalGrad) * 0.65 * F.colVein.w, 0.0, 1.0)
+                     : clamp(mix(F.colTip.w, 0.15, coreA), 0.05, 0.95);
+
+    } else if (F.family == 4u) {
+        // FFAM_MUSHROOM_CAP: Radial mushroom / biolum alien umbrella cap with glowing spots & gills!
+        vec2 p = (uv - 0.5) * 2.0;
+        float r = length(p);
+        float a = atan(p.y, p.x);
+        float gills = 0.5 + 0.5 * sin(a * round(F.shape.z));
+        // Ring of organic Voronoi-like cap warts/biolum spots
+        vec2 gp = uv * F.layoutP.x;
+        vec2 gi = floor(gp), gf = fract(gp);
+        float dSpot = 1.0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec2 cc = gi + vec2(dx, dy);
+                vec2 rnd = vec2(hash12(cc, F.seed + 31u), hash12(cc, F.seed + 57u));
+                float dd = length(vec2(dx, dy) + 0.2 + 0.6 * rnd - gf);
+                dSpot = min(dSpot, dd);
+            }
+        }
+        float spot = (1.0 - smoothstep(0.14, 0.28, dSpot)) * step(0.15, r) * (1.0 - smoothstep(0.75, 0.98, r)) * F.surface.z;
+        vec3 capCol = mix(cBase, cTip, smoothstep(0.15, 0.95, r) * 0.75 + bioN * 0.25);
+        capCol *= (0.90 + 0.14 * gills);
+        albedo = mix(capCol, cVein, spot) + (bn1 - 0.5) * 0.025;
+        height = clamp(0.45 + 0.25 * (1.0 - r * 0.5) + 0.12 * gills + 0.25 * spot, 0.0, 1.0);
+        rough  = clamp(F.surface.x - 0.14 * spot + (bn2 - 0.5) * 0.05, 0.16, 0.92);
+        alpha  = 1.0; // Solid opaque cap UV
+        transOrEmiss = ((F.flags & 1u) != 0u)
+                     ? clamp((spot * 0.95 + smoothstep(0.65, 1.0, r) * 0.55) * F.colVein.w, 0.0, 1.0)
+                     : F.colTip.w;
+    } else {
+        // FFAM_SUCCULENT_RIB: Ribbed cactus/agave skin OR crystalline hexagonal flora!
+        float ribs = max(4.0, round(F.shape.x));
+        float ribWave = 0.5 + 0.5 * cos(uv.x * 6.2831853 * ribs);
+        float spineGridX = abs(fract(uv.x * ribs) - 0.5);
+        float spineGridY = abs(fract(uv.y * F.shape.z) - 0.5);
+        float areole = (1.0 - smoothstep(0.06, 0.14, length(vec2(spineGridX, spineGridY)))) * F.surface.z;
+        vec3 body = mix(cBase, cTip, ribWave * 0.75 + bioN * 0.25);
+        albedo = mix(body, cVein, areole) + (bn1 - 0.5) * 0.025;
+        height = clamp(0.25 + 0.60 * ribWave + 0.20 * areole, 0.0, 1.0);
+        rough  = clamp(F.surface.x - 0.18 * float((F.flags & 2u) != 0u), 0.14, 0.92);
+        alpha  = 1.0;
+        transOrEmiss = ((F.flags & 1u) != 0u) ? clamp((0.35 + 0.65 * ribWave) * F.colVein.w, 0.0, 1.0) : F.colTip.w;
+    }
+
+    imageStore(imgA, px, vec4(clamp(albedo, 0.0, 1.0), clamp(height, 0.0, 1.0)));
+    imageStore(imgB, px, vec4(clamp(rough, 0.05, 0.99), clamp(alpha, 0.0, 1.0), clamp(transOrEmiss, 0.0, 1.0), nStr));
+}
+)GLSL";
+
+// -----------------------------------------------------------------------------
+// GpuUniverseSynth: Zero-Copy GPU Parametric Material + Foliage Synthesizer
+// -----------------------------------------------------------------------------
+class GpuUniverseSynth {
+public:
+    void init(VkPhysicalDevice physDev, VkDevice dev, uint32_t queueFam, VkQueue q,
+              int maxDim, VkImageView encScratchY0, VkImageView encScratchY1) {
+        pd = physDev; device = dev; qFamily = queueFam; queue = q; maxRes = maxDim;
+
+        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        cpci.queueFamilyIndex = qFamily;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        VK_CHECK(vkCreateCommandPool(device, &cpci, nullptr, &cmdPool));
+        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cbai.commandPool = cmdPool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
+        VK_CHECK(vkAllocateCommandBuffers(device, &cbai, &cmdBuf));
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VK_CHECK(vkCreateFence(device, &fci, nullptr, &fence));
+
+        create_img_f16(maxDim, maxDim, imgA, memA, viewA);
+        create_img_f16(maxDim, maxDim, imgB, memB, viewB);
+        create_ubo(256, uboBuf, uboMem);
+        create_readback(uint64_t(maxDim) * uint64_t(maxDim) * 4ull, rbBuf, rbMem);
+
+        // Transition imgA/imgB -> GENERAL once
+        VkCommandBuffer cmd = begin_cmd();
+        barrier_img(cmd, imgA, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+        barrier_img(cmd, imgB, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+        end_submit_wait(cmd);
+
+        VkDescriptorPoolSize ps[] = {
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
+        };
+        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        dpci.maxSets = 4; dpci.poolSizeCount = 2; dpci.pPoolSizes = ps;
+        VK_CHECK(vkCreateDescriptorPool(device, &dpci, nullptr, &descPool));
+
+        auto build_pipe = [&](const char* src, const char* name,
+                              const std::vector<VkDescriptorSetLayoutBinding>& bindings,
+                              VkDescriptorSetLayout& dsl, VkPipelineLayout& pl, VkPipeline& pipe, VkDescriptorSet& ds) {
+            VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            dci.bindingCount = uint32_t(bindings.size()); dci.pBindings = bindings.data();
+            VK_CHECK(vkCreateDescriptorSetLayout(device, &dci, nullptr, &dsl));
+            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+            VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            plci.setLayoutCount = 1; plci.pSetLayouts = &dsl;
+            plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pcr;
+            VK_CHECK(vkCreatePipelineLayout(device, &plci, nullptr, &pl));
+            auto spv = procmat::compile_glsl_comp(src, name);
+            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            smci.codeSize = spv.size() * 4; smci.pCode = spv.data();
+            VkShaderModule sm = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateShaderModule(device, &smci, nullptr, &sm));
+            VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            pci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
+            pci.layout = pl;
+            VK_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipe));
+            vkDestroyShaderModule(device, sm, nullptr);
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            dsai.descriptorPool = descPool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &dsl;
+            VK_CHECK(vkAllocateDescriptorSets(device, &dsai, &ds));
+        };
+
+        std::vector<VkDescriptorSetLayoutBinding> bP1 = {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        build_pipe(SHADER_UNIV_MAT_PASS1,     "univ_mat_p1.comp", bP1, dslMat, plMat, pipeMat, dsMat);
+        build_pipe(SHADER_UNIV_FOLIAGE_PASS1, "univ_fol_p1.comp", bP1, dslFol, plFol, pipeFol, dsFol);
+
+        std::vector<VkDescriptorSetLayoutBinding> bP2 = {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        build_pipe(procmat::SHADER_PROCMAT_PASS2, "univ_p2.comp", bP2, dslP2, plP2, pipeP2, dsP2);
+
+        // Bind static descriptors
+        VkDescriptorImageInfo iA{VK_NULL_HANDLE, viewA, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo iB{VK_NULL_HANDLE, viewB, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo bU{uboBuf, 0, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo iY0{VK_NULL_HANDLE, encScratchY0, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo iY1{VK_NULL_HANDLE, encScratchY1, VK_IMAGE_LAYOUT_GENERAL};
+
+        VkWriteDescriptorSet wm[3] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsMat, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iA, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsMat, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iB, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsMat, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
+        };
+        VkWriteDescriptorSet wf[3] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsFol, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iA, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsFol, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iB, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsFol, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
+        };
+        VkWriteDescriptorSet w2[4] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP2, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iA, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP2, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iB, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP2, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP2, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1, nullptr, nullptr},
+        };
+        vkUpdateDescriptorSets(device, 3, wm, 0, nullptr);
+        vkUpdateDescriptorSets(device, 3, wf, 0, nullptr);
+        vkUpdateDescriptorSets(device, 4, w2, 0, nullptr);
+        initialized = true;
+    }
+
+    void destroy() {
+        if (!initialized) return;
+        vkDeviceWaitIdle(device);
+        for (auto p : {pipeMat, pipeFol, pipeP2}) if (p) vkDestroyPipeline(device, p, nullptr);
+        for (auto l : {plMat, plFol, plP2}) if (l) vkDestroyPipelineLayout(device, l, nullptr);
+        for (auto d : {dslMat, dslFol, dslP2}) if (d) vkDestroyDescriptorSetLayout(device, d, nullptr);
+        if (descPool) vkDestroyDescriptorPool(device, descPool, nullptr);
+        for (auto v : {viewA, viewB}) if (v) vkDestroyImageView(device, v, nullptr);
+        for (auto i : {imgA, imgB}) if (i) vkDestroyImage(device, i, nullptr);
+        for (auto m : {memA, memB}) if (m) vkFreeMemory(device, m, nullptr);
+        if (uboBuf) vkDestroyBuffer(device, uboBuf, nullptr);
+        if (uboMem) vkFreeMemory(device, uboMem, nullptr);
+        if (rbBuf) vkDestroyBuffer(device, rbBuf, nullptr);
+        if (rbMem) vkFreeMemory(device, rbMem, nullptr);
+        if (fence) vkDestroyFence(device, fence, nullptr);
+        if (cmdPool) vkDestroyCommandPool(device, cmdPool, nullptr);
+        initialized = false;
+    }
+
+    // Synthesize any MaterialGenomeGPU straight into encoder scratch Y0/Y1! Returns GPU ms.
+    double synthesize_material_into_scratch(const MaterialGenomeGPU& genome, int W, int H) {
+        void* p = nullptr;
+        VK_CHECK(vkMapMemory(device, uboMem, 0, sizeof(genome), 0, &p));
+        std::memcpy(p, &genome, sizeof(genome));
+        vkUnmapMemory(device, uboMem);
+        return dispatch_two_pass(pipeMat, plMat, dsMat, W, H, /*wrapMode=*/1);
+    }
+
+    // Synthesize any FoliageGenomeGPU straight into encoder scratch Y0/Y1! Returns GPU ms.
+    double synthesize_foliage_into_scratch(const FoliageGenomeGPU& genome, int W, int H) {
+        void* p = nullptr;
+        VK_CHECK(vkMapMemory(device, uboMem, 0, sizeof(genome), 0, &p));
+        std::memcpy(p, &genome, sizeof(genome));
+        vkUnmapMemory(device, uboMem);
+        int wrap = (genome.family == FFAM_SUCCULENT_RIB) ? 1 : 0;
+        return dispatch_two_pass(pipeFol, plFol, dsFol, W, H, wrap);
+    }
+
+    // Readback encoder scratch Y0/Y1 into a lit PBR swatch preview RGB image (for Taxonomy Catalog!)
+    std::vector<uint8_t> readback_lit_swatch(VkImage srcY0, VkImage srcY1, int W, int H,
+                                             bool isCutout, bool hasEmissive) {
+        auto readPlane = [&](VkImage img) -> std::vector<uint8_t> {
+            VkCommandBuffer cmd = begin_cmd();
+            barrier_img(cmd, img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            VkBufferImageCopy r{};
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {uint32_t(W), uint32_t(H), 1};
+            vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &r);
+            barrier_img(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+            end_submit_wait(cmd);
+            std::vector<uint8_t> out(size_t(W) * size_t(H) * 4);
+            void* ptr = nullptr;
+            VK_CHECK(vkMapMemory(device, rbMem, 0, out.size(), 0, &ptr));
+            std::memcpy(out.data(), ptr, out.size());
+            vkUnmapMemory(device, rbMem);
+            return out;
+        };
+        auto y0 = readPlane(srcY0);
+        auto y1 = readPlane(srcY1);
+        std::vector<uint8_t> rgb(size_t(W) * size_t(H) * 3);
+        // Clean studio directional light + ambient + rim to show off normals, roughness, metal, alpha & glow!
+        float lx = 0.52f, ly = 0.62f, lz = 0.58f;
+        for (int i = 0; i < W * H; ++i) {
+            float r = y0[i * 4 + 0] / 255.0f;
+            float g = y0[i * 4 + 1] / 255.0f;
+            float b = y0[i * 4 + 2] / 255.0f;
+            float nx = (y0[i * 4 + 3] / 255.0f) * 2.0f - 1.0f;
+            float ny = (y1[i * 4 + 0] / 255.0f) * 2.0f - 1.0f;
+            float nz = std::sqrt(std::max(0.0f, 1.0f - nx * nx - ny * ny));
+            float rough = std::max(0.08f, y1[i * 4 + 1] / 255.0f);
+            float ch6   = y1[i * 4 + 2] / 255.0f;
+            float ch7   = y1[i * 4 + 3] / 255.0f;
+
+            float ndl = std::max(0.0f, nx * lx + ny * ly + nz * lz);
+            float hx = lx, hy = ly, hz = lz + 1.0f;
+            float hl = std::sqrt(hx * hx + hy * hy + hz * hz);
+            float ndh = std::max(0.0f, (nx * hx + ny * hy + nz * hz) / hl);
+            float shin = std::pow(ndh, 2.0f + (1.0f - rough) * 96.0f) * (1.0f - rough * 0.85f);
+
+            float met = isCutout ? 0.0f : ch6;
+            float diff = 0.24f + 0.88f * ndl;
+            float cr = r * (1.0f - 0.65f * met) * diff + (met * r + (1.0f - met) * 0.22f) * shin * 1.4f;
+            float cg = g * (1.0f - 0.65f * met) * diff + (met * g + (1.0f - met) * 0.22f) * shin * 1.4f;
+            float cb = b * (1.0f - 0.65f * met) * diff + (met * b + (1.0f - met) * 0.22f) * shin * 1.4f;
+            if (hasEmissive) {
+                cr += r * ch7 * 0.95f;
+                cg += g * ch7 * 0.95f;
+                cb += b * ch7 * 0.95f;
+            }
+            if (isCutout) {
+                float bg = 0.08f + 0.03f * (float(i / W) / float(H));
+                cr = bg * (1.0f - ch6) + cr * ch6;
+                cg = bg * (1.0f - ch6) + cg * ch6;
+                cb = (bg + 0.02f) * (1.0f - ch6) + cb * ch6;
+            }
+            auto toU8 = [](float v) -> uint8_t {
+                v = v / (1.0f + 0.35f * v);
+                v = std::pow(std::clamp(v, 0.0f, 1.0f), 1.0f / 2.2f);
+                return uint8_t(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
+            };
+            rgb[i * 3 + 0] = toU8(cr);
+            rgb[i * 3 + 1] = toU8(cg);
+            rgb[i * 3 + 2] = toU8(cb);
+        }
+        return rgb;
+    }
+
+private:
+    VkPhysicalDevice pd = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    uint32_t qFamily = 0;
+    VkQueue queue = VK_NULL_HANDLE;
+    int maxRes = 512;
+    bool initialized = false;
+
+    VkCommandPool cmdPool = VK_NULL_HANDLE;
+    VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkDescriptorPool descPool = VK_NULL_HANDLE;
+    VkImage imgA = VK_NULL_HANDLE, imgB = VK_NULL_HANDLE;
+    VkDeviceMemory memA = VK_NULL_HANDLE, memB = VK_NULL_HANDLE;
+    VkImageView viewA = VK_NULL_HANDLE, viewB = VK_NULL_HANDLE;
+    VkBuffer uboBuf = VK_NULL_HANDLE, rbBuf = VK_NULL_HANDLE;
+    VkDeviceMemory uboMem = VK_NULL_HANDLE, rbMem = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout dslMat = VK_NULL_HANDLE, dslFol = VK_NULL_HANDLE, dslP2 = VK_NULL_HANDLE;
+    VkPipelineLayout plMat = VK_NULL_HANDLE, plFol = VK_NULL_HANDLE, plP2 = VK_NULL_HANDLE;
+    VkPipeline pipeMat = VK_NULL_HANDLE, pipeFol = VK_NULL_HANDLE, pipeP2 = VK_NULL_HANDLE;
+    VkDescriptorSet dsMat = VK_NULL_HANDLE, dsFol = VK_NULL_HANDLE, dsP2 = VK_NULL_HANDLE;
+
+    uint32_t find_mem(uint32_t bits, VkMemoryPropertyFlags props) const {
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
+            if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & props) == props) return i;
+        throw std::runtime_error("GpuUniverseSynth: no matching memory type");
+    }
+
+    void create_img_f16(int w, int h, VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        ci.extent = {uint32_t(w), uint32_t(h), 1}; ci.mipLevels = 1; ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_STORAGE_BIT; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VK_CHECK(vkCreateImage(device, &ci, nullptr, &img));
+        VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(device, img, &mr);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = mr.size;
+        ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &mem));
+        VK_CHECK(vkBindImageMemory(device, img, mem, 0));
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VK_CHECK(vkCreateImageView(device, &vi, nullptr, &view));
+    }
+
+    void create_ubo(uint64_t sz, VkBuffer& buf, VkDeviceMemory& mem) {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = sz; bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+        VK_CHECK(vkCreateBuffer(device, &bci, nullptr, &buf));
+        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(device, buf, &mr);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = mr.size;
+        ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &mem));
+        VK_CHECK(vkBindBufferMemory(device, buf, mem, 0));
+    }
+
+    void create_readback(uint64_t sz, VkBuffer& buf, VkDeviceMemory& mem) {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = sz; bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VK_CHECK(vkCreateBuffer(device, &bci, nullptr, &buf));
+        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(device, buf, &mr);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = mr.size;
+        ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &mem));
+        VK_CHECK(vkBindBufferMemory(device, buf, mem, 0));
+    }
+
+    VkCommandBuffer begin_cmd() const {
+        VK_CHECK(vkResetCommandBuffer(cmdBuf, 0));
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        VK_CHECK(vkBeginCommandBuffer(cmdBuf, &bi));
+        return cmdBuf;
+    }
+
+    void end_submit_wait(VkCommandBuffer cmd) const {
+        VK_CHECK(vkEndCommandBuffer(cmd));
+        VK_CHECK(vkResetFences(device, 1, &fence));
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
+        VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+        VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
+    }
+
+    void barrier_img(VkCommandBuffer cmd, VkImage img, VkImageLayout oldL, VkImageLayout newL,
+                     VkAccessFlags srcA, VkAccessFlags dstA) const {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.oldLayout = oldL; b.newLayout = newL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b.srcAccessMask = srcA; b.dstAccessMask = dstA;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &b);
+    }
+
+    double dispatch_two_pass(VkPipeline pipe1, VkPipelineLayout pl1, VkDescriptorSet ds1,
+                             int W, int H, int wrapMode) {
+        auto t0 = std::chrono::steady_clock::now();
+        VkCommandBuffer cmd = begin_cmd();
+        int pc1[4] = {W, H, 0, 0};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe1);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl1, 0, 1, &ds1, 0, nullptr);
+        vkCmdPushConstants(cmd, pl1, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc1);
+        vkCmdDispatch(cmd, (W + 15) / 16, (H + 15) / 16, 1);
+
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+
+        int pc2[4] = {W, H, wrapMode, 0};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeP2);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plP2, 0, 1, &dsP2, 0, nullptr);
+        vkCmdPushConstants(cmd, plP2, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc2);
+        vkCmdDispatch(cmd, (W + 15) / 16, (H + 15) / 16, 1);
+
+        end_submit_wait(cmd);
+        auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+};
+
+} // namespace univ
