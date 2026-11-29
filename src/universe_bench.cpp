@@ -704,7 +704,7 @@ struct UniverseApp {
         u.ringParams[3]=g.hasRings ? g.ringTilt : 0.0f;
         u.compDir[0]=g.companionDir[0]; u.compDir[1]=g.companionDir[1]; u.compDir[2]=g.companionDir[2];
         u.compDir[3]=g.hasCompanion ? g.companionRadius : 0.0f;
-        u.compColor[0]=g.companionColor[0]; u.compColor[1]=g.companionColor[1]; u.compColor[2]=g.companionColor[2]; u.compColor[3]=g.liquidLevel;
+        u.compColor[0]=g.companionColor[0]; u.compColor[1]=g.companionColor[1]; u.compColor[2]=g.companionColor[2]; u.compColor[3]=g.hasLiquid ? g.liquidLevel : -999.0f;
         upload_buf(uboWorld, &u, sizeof(u));
 
         VK_CHECK(vkResetCommandBuffer(cmdBuf, 0));
@@ -1120,7 +1120,8 @@ int main(int argc, char** argv) {
                         float hL = plinth_y(wx - 0.3f, wz, seed), hR = plinth_y(wx + 0.3f, wz, seed);
                         float hD = plinth_y(wx, wz - 0.3f, seed), hU = plinth_y(wx, wz + 0.3f, seed);
                         univ::Vec3 n = univ::norm3({hL - hR, 0.6f, hD - hU});
-                        m.add_vert(false, {wx, wy, wz}, n, wx * 0.22f, wz * 0.22f, 0.0f, 0.0f, 0.0f, wy);
+                        float curv = std::clamp(0.5f + (wy - 0.25f * (hL + hR + hD + hU)) * 2.5f, 0.0f, 1.0f);
+                        m.add_vert(false, {wx, wy, wz}, n, wx * 0.12f, wz * 0.12f, 0.0f, 0.0f, 0.0f, curv);
                     }
                 }
                 int st = N + 1;

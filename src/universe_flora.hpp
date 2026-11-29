@@ -118,20 +118,21 @@ inline float smoothstep_cpu(float e0, float e1, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-// Analytical Voronoi distance (f1) + cell random height for Guilin karst towers & sea-stacks
-inline void voronoi2_cpu(float x, float z, uint32_t seed, float& outF1, float& outCellRand) {
+// Analytical Voronoi distance (f1, f2-f1 edge) + cell random height for craggy karst monoliths
+inline void voronoi2_cpu(float x, float z, uint32_t seed, float& outF1, float& outEdge, float& outCellRand) {
     int ix = int(std::floor(x)), iz = int(std::floor(z));
-    float f1 = 1e9f, cellR = 0.5f;
+    float f1 = 1e9f, f2 = 1e9f, cellR = 0.5f;
     for (int dz = -1; dz <= 1; ++dz) {
         for (int dx = -1; dx <= 1; ++dx) {
             int cx = ix + dx, cz = iz + dz;
-            float rx = float(cx) + 0.15f + 0.70f * hash21_cpu(cx, cz, seed + 11u);
-            float rz = float(cz) + 0.15f + 0.70f * hash21_cpu(cx, cz, seed + 53u);
+            float rx = float(cx) + 0.14f + 0.72f * hash21_cpu(cx, cz, seed + 11u);
+            float rz = float(cz) + 0.14f + 0.72f * hash21_cpu(cx, cz, seed + 53u);
             float d = std::sqrt((x - rx) * (x - rx) + (z - rz) * (z - rz));
-            if (d < f1) { f1 = d; cellR = hash21_cpu(cx, cz, seed + 97u); }
+            if (d < f1) { f2 = f1; f1 = d; cellR = hash21_cpu(cx, cz, seed + 97u); }
+            else if (d < f2) { f2 = d; }
         }
     }
-    outF1 = f1; outCellRand = cellR;
+    outF1 = f1; outEdge = f2 - f1; outCellRand = cellR;
 }
 
 inline float crater_field_cpu(float x, float z, uint32_t seed, float cellSize) {
@@ -146,10 +147,12 @@ inline float crater_field_cpu(float x, float z, uint32_t seed, float cellSize) {
             float oz = float(cz) + 0.2f + 0.6f * hash21_cpu(cx, cz, seed + 37u);
             float rad = 0.22f + 0.30f * hash21_cpu(cx, cz, seed + 61u);
             float d = std::sqrt((gx - ox) * (gx - ox) + (gz - oz) * (gz - oz)) / rad;
-            if (d < 1.55f) {
-                float bowl = (d < 1.0f) ? (d * d - 1.0f) * 0.44f : 0.0f;
-                float rim  = std::exp(-std::pow((d - 1.02f) / 0.20f, 2.0f)) * 0.20f;
-                out += (bowl + rim) * rad * cellSize * 0.40f;
+            if (d < 1.65f) {
+                float bowl = (d < 1.0f) ? (d * d - 1.0f) * 0.48f : 0.0f;
+                // Crisp terraced crater inner wall + ejecta rim apron
+                float rim  = std::exp(-std::pow((d - 1.02f) / 0.19f, 2.0f)) * 0.24f;
+                float ring = (d < 0.88f && d > 0.45f) ? 0.045f * std::sin(d * 18.0f) : 0.0f;
+                out += (bowl + rim + ring) * rad * cellSize * 0.42f;
             }
         }
     }
@@ -160,12 +163,23 @@ inline float eval_terrain_height(const TerrainDNA& td, float x, float z) {
     uint32_t s = uint32_t(td.seed ^ (td.seed >> 32));
     float fx = x * td.baseFreq, fz = z * td.baseFreq;
 
-    // 1. Domain-warped tectonic folding + ridged multifractal alpine relief
+    // 1. Domain-warped tectonic folding + ridged multifractal alpine arêtes
     float wx = fbm2_cpu(fx * 0.65f + 13.7f, fz * 0.65f - 8.2f, s + 101u, 3) * td.warpAmp;
     float wz = fbm2_cpu(fx * 0.65f - 5.1f,  fz * 0.65f + 19.4f, s + 211u, 3) * td.warpAmp;
     float base  = fbm2_cpu(fx + wx, fz + wz, s, 5);
-    float ridge = ridged2_cpu(fx * 1.18f + wx * 0.7f, fz * 1.18f + wz * 0.7f, s + 313u, 4) * 2.0f - 0.85f;
+    float ridge = ridged2_cpu(fx * 1.18f + wx * 0.72f, fz * 1.18f + wz * 0.72f, s + 313u, 5) * 2.0f - 0.85f;
     float h = (base * (1.0f - td.ridgeWeight) + ridge * td.ridgeWeight) * td.upliftAmp;
+
+    // 1B. Analytical hydraulic erosion gullies & dendritic drainage chutes on uplifted mountains!
+    if (td.duneAmp < 2.0f && td.craterWeight < 0.55f && td.upliftAmp > 10.0f) {
+        float ex = x * 0.038f + wx * 1.65f, ez = z * 0.038f + wz * 1.65f;
+        float rill1 = ridged2_cpu(ex, ez, s + 359u, 4);
+        float rill2 = ridged2_cpu(ex * 2.15f + 4.3f, ez * 2.15f - 7.1f, s + 389u, 3);
+        float elevMask = smoothstep_cpu(-1.5f, td.upliftAmp * 0.45f, h);
+        // Carve sharp V-gullies downward while keeping rocky arête ribs proud!
+        float gully = (1.0f - rill1) * 0.72f + (1.0f - rill2) * 0.28f;
+        h -= gully * elevMask * td.upliftAmp * (0.14f + 0.14f * td.ridgeWeight);
+    }
 
     // 2. Fluvial meandering valleys, V-canyons & U-shaped glacial fjords
     if (td.riverDepth > 0.01f) {
@@ -176,40 +190,59 @@ inline float eval_terrain_height(const TerrainDNA& td, float x, float z) {
         h -= carve * td.riverDepth * td.upliftAmp * 0.85f;
     }
 
-    // 3. Stratigraphic sedimentary terracing (Grand Canyon / Utah mesas / basalt steps)
+    // 3. Stratigraphic sedimentary caprock mesas + concave talus aprons (Monument Valley / Utah!)
     if (td.strataSteps > 0.5f) {
-        float stepH = std::max(1.8f, td.upliftAmp / td.strataSteps);
+        float stepH = std::max(2.0f, td.upliftAmp / td.strataSteps);
         float u = h / stepH;
         float fl = std::floor(u), fr = u - fl;
-        float sh = 0.05f + 0.42f * (1.0f - std::clamp(td.strataSharpness, 0.0f, 1.0f));
-        float stepped = fl + smoothstep_cpu(0.5f - sh, 0.5f + sh, fr);
-        h = (stepped * 0.78f + u * 0.22f) * stepH;
+        // Asymmetric mesa profile: gentle talus ramp (0..0.62) -> sheer vertical sandstone caprock cliff (0.62..0.84) -> flat bench!
+        float sh = 0.04f + 0.24f * (1.0f - std::clamp(td.strataSharpness, 0.0f, 1.0f));
+        float cliff = smoothstep_cpu(0.58f - sh, 0.76f + sh, fr);
+        float talus = fr * fr * 0.28f;
+        float stepped = fl + talus * (1.0f - cliff) + cliff;
+        // Subtle vertical canyon chimney flutes along cliff faces
+        float flute = (ridged2_cpu(x * 0.09f + wx, z * 0.09f + wz, s + 577u, 3) - 0.5f) * 0.18f;
+        h = (stepped * 0.84f + u * 0.16f + flute * cliff * (1.0f - cliff) * 3.0f) * stepH;
     }
 
-    // 4. Analytical Voronoi karst limestone towers & coastal sea-stacks (Guilin / Ha Long)
+    // 4. Sculpted asymmetric craggy Voronoi karst limestone monoliths (Guilin / Ha Long — NOT smooth cones!)
     if (td.karstWeight > 0.01f) {
-        float f1 = 0.0f, cellR = 0.5f;
-        voronoi2_cpu(x * td.karstScale + wx * 0.42f, z * td.karstScale + wz * 0.42f, s + 641u, f1, cellR);
-        float crag = 0.78f + 0.44f * ridged2_cpu(x * 0.045f, z * 0.045f, s + 683u, 3);
-        float spire = 1.0f - smoothstep_cpu(0.06f, 0.46f, f1);
-        float karstH = std::pow(spire, 0.78f) * crag * (0.50f + 1.05f * cellR) * td.upliftAmp * 1.28f;
-        // Flat alluvial river plain between steep karst monoliths so emerald river & bamboo groves thrive!
-        float valleyFloor = base * 2.2f - 1.6f;
-        h = valleyFloor * (1.0f - 0.12f * td.karstWeight) + karstH * td.karstWeight;
+        // Strong multi-scale horizontal domain warp breaks radial symmetry into rugged rocky buttresses!
+        float kwx = fbm2_cpu(x * 0.032f + 4.1f, z * 0.032f - 6.7f, s + 613u, 4) * 0.55f
+                  + fbm2_cpu(x * 0.085f, z * 0.085f, s + 619u, 3) * 0.16f;
+        float kwz = fbm2_cpu(x * 0.032f - 9.2f, z * 0.032f + 3.4f, s + 631u, 4) * 0.55f
+                  + fbm2_cpu(x * 0.085f + 5.0f, z * 0.085f - 2.0f, s + 643u, 3) * 0.16f;
+        float f1 = 0.0f, edge = 0.0f, cellR = 0.5f;
+        voronoi2_cpu(x * td.karstScale + kwx, z * td.karstScale + kwz, s + 641u, f1, edge, cellR);
+
+        // Combine steep buttressed cliff walls + jagged limestone summit crags + stepped horizontal benches!
+        float spireCore = 1.0f - smoothstep_cpu(0.05f, 0.44f, f1);
+        float shoulder  = smoothstep_cpu(0.06f, 0.34f, edge) * (1.0f - smoothstep_cpu(0.24f, 0.58f, f1));
+        float cragRidge = ridged2_cpu(x * 0.052f + kwx * 0.9f, z * 0.052f + kwz * 0.9f, s + 683u, 4);
+        float rawKarst  = (std::pow(spireCore, 0.62f) * 0.80f + shoulder * 0.34f)
+                        * (0.68f + 0.62f * cragRidge) * (0.48f + 1.08f * cellR) * td.upliftAmp * 1.24f;
+        // Subtle horizontal karst dissolution benches on the limestone towers
+        float benchU = rawKarst / 4.2f;
+        float benchF = benchU - std::floor(benchU);
+        float karstH = (std::floor(benchU) + smoothstep_cpu(0.18f, 0.82f, benchF) * 0.72f + benchF * 0.28f) * 4.2f;
+
+        float valleyFloor = base * 2.0f - 1.6f;
+        h = valleyFloor * (1.0f - 0.10f * td.karstWeight) + karstH * td.karstWeight;
     }
 
-    // 5. Anisotropic asymmetric aeolian sand dunes / glacial sastrugi (Sahara barchan!)
+    // 5. Razor-crested sinuous asymmetric aeolian barchan sand dunes / glacial sastrugi!
     if (td.duneAmp > 0.05f) {
         float ca = std::cos(td.duneAngle), sa = std::sin(td.duneAngle);
         float along  = (x * ca + z * sa) * td.duneFreq;
-        float across = (-x * sa + z * ca) * td.duneFreq * 0.30f;
-        float warpD  = 2.6f * fbm2_cpu(across + 3.1f, along * 0.24f, s + 751u, 3);
+        float across = (-x * sa + z * ca) * td.duneFreq * 0.28f;
+        float warpD  = 2.8f * fbm2_cpu(across + 3.1f, along * 0.22f, s + 751u, 3);
         float phase  = along * 6.283185f + warpD;
-        // Asymmetric windward slope + razor-crisp leeward slip-face!
-        float wave   = std::sin(phase + 0.48f * std::sin(phase));
-        float crest  = 0.5f + 0.5f * wave;
-        float sub    = 0.14f * std::sin(phase * 2.15f + 0.9f);
-        h += (crest - 0.38f + sub) * td.duneAmp;
+        // Asymmetric windward swell + razor-crisp knife-edge barchan crest + steep leeward slip face!
+        float asymWave = std::sin(phase + 0.56f * std::sin(phase));
+        float sharpRidge = 1.0f - std::fabs(std::sin((phase + 0.35f * std::sin(phase)) * 0.5f));
+        float duneProf = (0.5f + 0.5f * asymWave) * 0.58f + std::pow(sharpRidge, 1.35f) * 0.42f;
+        float sub = 0.11f * std::sin(phase * 2.2f + 0.8f);
+        h += (duneProf - 0.42f + sub) * td.duneAmp;
         // Natural sunken desert oasis hollow nestled smoothly in midground when dunes dominate!
         if (td.duneAmp > 4.0f) {
             float ox = (x + 4.0f) * 0.052f, oz = (z + 6.0f) * 0.044f;
@@ -219,21 +252,21 @@ inline float eval_terrain_height(const TerrainDNA& td, float x, float z) {
         }
     }
 
-    // 6. Analytical impact craters & central volcanic caldera rim + basin
+    // 6. Analytical multi-scale impact craters & central volcanic caldera rim + basin
     if (td.craterWeight > 0.01f) {
-        h += (crater_field_cpu(x, z, s + 821u, 52.0f) + 0.45f * crater_field_cpu(x, z, s + 911u, 18.0f)
-            + 0.22f * crater_field_cpu(x, z, s + 977u, 7.5f)) * td.craterWeight;
+        h += (crater_field_cpu(x, z, s + 821u, 52.0f) + 0.48f * crater_field_cpu(x, z, s + 911u, 18.0f)
+            + 0.24f * crater_field_cpu(x, z, s + 977u, 7.5f)) * td.craterWeight;
     }
     if (td.calderaRadius > 4.0f) {
         float d = std::sqrt((x - 10.0f) * (x - 10.0f) + (z + 8.0f) * (z + 8.0f)) / td.calderaRadius;
         float basin = (1.0f - smoothstep_cpu(0.25f, 0.95f, d)) * (td.upliftAmp * 0.65f);
-        float rim   = std::exp(-std::pow((d - 1.05f) / 0.24f, 2.0f)) * (td.upliftAmp * 0.65f);
+        float rim   = std::exp(-std::pow((d - 1.05f) / 0.24f, 2.0f)) * (td.upliftAmp * 0.68f);
         h += rim - basin;
     }
 
     // 7. Fine geological micro-relief (crisp alpine rock crags, talus ribs & erosion rills)
-    float microAmp = (td.duneAmp > 4.0f) ? 0.14f : (0.42f + 0.55f * td.ridgeWeight);
-    h += (ridged2_cpu(x * 0.085f, z * 0.085f, s + 1091u, 3) - 0.45f) * microAmp;
+    float microAmp = (td.duneAmp > 4.0f) ? 0.08f : (0.48f + 0.65f * td.ridgeWeight);
+    h += (ridged2_cpu(x * 0.095f, z * 0.095f, s + 1091u, 3) - 0.46f) * microAmp;
 
     // Gentle valley framing so hero showcase cameras always enjoy foreground + scenic vistas
     float rDist = std::sqrt(x * x + z * z);
@@ -246,28 +279,56 @@ inline float eval_terrain_height(const PlanetGenome& p, float x, float z) {
 }
 
 inline Vec3 eval_terrain_normal(const PlanetGenome& p, float x, float z) {
-    const float e = 0.32f;
+    const float e = 0.28f;
     float hL = eval_terrain_height(p, x - e, z), hR = eval_terrain_height(p, x + e, z);
     float hD = eval_terrain_height(p, x, z - e), hU = eval_terrain_height(p, x, z + e);
     return norm3({hL - hR, 2.0f * e, hD - hU});
 }
 
 // =============================================================================
-// 2. Terrain Mesh, Liquid Surface & Fractured Mineral Boulders
+// 2. High-Detail Terrain Mesh (320x320 w/ Baked Curvature & Erosion Flow!),
+//    Liquid Surface & Fractured Mineral Boulders
 // =============================================================================
-inline void build_terrain_mesh(MeshData& mesh, const PlanetGenome& p, float halfExtent = 135.0f, int gridN = 256) {
+inline void build_terrain_mesh(MeshData& mesh, const PlanetGenome& p, float halfExtent = 135.0f, int gridN = 320) {
     uint32_t baseV = uint32_t(mesh.opaqueVerts.size());
     float step = (2.0f * halfExtent) / float(gridN);
+    int stride = gridN + 1;
+    std::vector<float> H(size_t(stride) * size_t(stride));
     for (int iz = 0; iz <= gridN; ++iz) {
         float z = -halfExtent + float(iz) * step;
         for (int ix = 0; ix <= gridN; ++ix) {
             float x = -halfExtent + float(ix) * step;
-            float y = eval_terrain_height(p, x, z);
-            Vec3 n = eval_terrain_normal(p, x, z);
-            mesh.add_vert(false, {x, y, z}, n, x * 0.08f, z * 0.08f, 0.0f, 0.0f, 0.0f, y);
+            H[size_t(iz * stride + ix)] = eval_terrain_height(p, x, z);
         }
     }
-    int stride = gridN + 1;
+    auto sampleH = [&](int ix, int iz) -> float {
+        ix = std::clamp(ix, 0, gridN);
+        iz = std::clamp(iz, 0, gridN);
+        return H[size_t(iz * stride + ix)];
+    };
+    for (int iz = 0; iz <= gridN; ++iz) {
+        float z = -halfExtent + float(iz) * step;
+        for (int ix = 0; ix <= gridN; ++ix) {
+            float x = -halfExtent + float(ix) * step;
+            float y = sampleH(ix, iz);
+            // Fast, exact normal directly from the cached 320x320 height grid!
+            float hL = sampleH(ix - 1, iz), hR = sampleH(ix + 1, iz);
+            float hD = sampleH(ix, iz - 1), hU = sampleH(ix, iz + 1);
+            Vec3 n = norm3({hL - hR, 2.0f * step, hD - hU});
+            // Multi-radius geometric Laplacian curvature:
+            //   < 0.5 = concave gully / crevice / talus foot (cavity AO + sediment/moss/snow traps!)
+            //   = 0.5 = flat plane
+            //   > 0.5 = convex ridge crest / cliff edge (weathered bright rock edge / wind scour!)
+            float avg1 = 0.25f * (hL + hR + hD + hU);
+            float avg3 = 0.25f * (sampleH(ix - 3, iz) + sampleH(ix + 3, iz) + sampleH(ix, iz - 3) + sampleH(ix, iz + 3));
+            float lap  = (y - avg1) * 1.45f + (y - avg3) * 0.42f;
+            float curv = std::clamp(0.5f + lap * 0.34f, 0.0f, 1.0f);
+            // Alluvial sediment / talus flow deposition mask (strongest in concave hollows & sloped gullies)
+            float slope = 1.0f - n.y;
+            float sediment = std::clamp((0.52f - curv) * 2.2f * (0.35f + 1.25f * slope), 0.0f, 1.0f);
+            mesh.add_vert(false, {x, y, z}, n, x * 0.08f, z * 0.08f, 0.0f, 0.0f, sediment, curv);
+        }
+    }
     for (int iz = 0; iz < gridN; ++iz) {
         for (int ix = 0; ix < gridN; ++ix) {
             uint32_t i00 = baseV + uint32_t(iz * stride + ix);

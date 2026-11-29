@@ -82,6 +82,22 @@ float fbmTile(vec2 uv, ivec2 basePer, int oct, uint s) {
     return v / max(norm, 1e-5);
 }
 
+// Tileable ridged multifractal fBM for sharp rock fractures, cliff strata, ice shear & bark fibers
+float ridgedTile(vec2 uv, ivec2 basePer, int oct, uint s) {
+    float v = 0.0, a = 0.5, norm = 0.0, w = 1.0;
+    ivec2 per = max(basePer, ivec2(2));
+    for (int o = 0; o < oct; ++o) {
+        float n = 1.0 - abs(valueNoiseTile(uv, per, s + uint(o) * 31u) * 2.0 - 1.0);
+        n = n * n * w;
+        w = clamp(n * 1.7, 0.25, 1.0);
+        v += a * n;
+        norm += a;
+        per *= 2;
+        a *= 0.5;
+    }
+    return v / max(norm, 1e-5);
+}
+
 // Tileable Voronoi returning vec4(f1, f2-f1, cellId, facetSlope)
 vec4 voronoiTile(vec2 uv, ivec2 per, uint s) {
     per = max(per, ivec2(2));
@@ -143,158 +159,248 @@ void main() {
     float nStr = G.micro.z;
 
     if (G.family == 0u) {
-        // MFAM_ROCK_CRYSTAL: 3-scale igneous mineral grains (quartz/feldspar/mica)
-        vec4 v1 = voronoiTile(uv, anisoPer(G.scales.x, ay), s + 1u);
-        vec4 v2 = voronoiTile(uv, anisoPer(G.scales.y, ay), s + 2u);
-        vec4 v3 = voronoiTile(uv, anisoPer(G.scales.z, ay), s + 3u);
-        float macroN = fbmTile(uv, ivec2(8, 8), 4, s + 10u);
+        // MFAM_ROCK_CRYSTAL: Monolithic fractured alpine granite / diorite / gneiss
+        // Directional tectonic ridge planes + sparse natural shear fissures (NO uniform polygon cobbles!)
+        vec2 wOff = vec2(fbmTile(uv, ivec2(4, 4), 4, s + 9u) - 0.5,
+                         fbmTile(uv, ivec2(4, 4), 4, s + 13u) - 0.5) * 0.12;
+        vec2 wuv  = fract(uv + wOff);
+        float rdg1 = ridgedTile(wuv, ivec2(4, 5), 4, s + 7u);
+        float rdg2 = ridgedTile(fract(uv - wOff * 0.65), ivec2(9, 7), 4, s + 8u);
+        float mac  = fbmTile(uv, ivec2(5, 5), 4, s + 10u);
+        float med  = fbmTile(wuv, ivec2(14, 14), 4, s + 11u);
+        vec4 vBlk  = voronoiTile(wuv, anisoPer(max(3.0, G.scales.x * 0.42), clamp(ay, 0.5, 1.8)), s + 1u);
+        vec4 vMin  = voronoiTile(uv, anisoPer(G.scales.z * 0.80, 1.0), s + 3u);
 
-        float mSel = fract(v2.z * 3.71 + v3.z * 1.93);
-        vec3 grainCol = (mSel < 0.46) ? mix(cA, cB, v2.z * 0.45)
-                      : ((mSel < 0.78) ? mix(cB, cA * 1.15, v3.w) : mix(cC, cA * 0.5, v3.z));
-        float crev = smoothstep(0.0, 0.16, v1.y) * (0.65 + 0.35 * smoothstep(0.0, 0.18, v2.y));
-        albedo = grainCol * (0.76 + 0.30 * macroN) * (0.72 + 0.28 * crev);
-        albedo += (bn1 - 0.5) * 0.045;
+        // Sparse shear fractures ONLY where tectonic stress mask is high (natural jagged rock splits!)
+        float stress  = smoothstep(0.42, 0.72, mac);
+        float crack1  = (1.0 - smoothstep(0.005, 0.048, vBlk.y)) * stress;
+        float shear   = smoothstep(0.76, 0.96, 1.0 - rdg1) * 0.75;
+        float crev    = clamp(max(crack1, shear), 0.0, 1.0);
+        float facet   = clamp(0.45 * rdg1 + 0.35 * rdg2 + 0.20 * vBlk.w, 0.0, 1.0);
+        float edgeWear = smoothstep(0.68, 0.92, rdg1) * (1.0 - crev);
 
-        height = clamp(0.36 * v1.w * crev + 0.34 * v2.w + 0.20 * v3.w + 0.10 * macroN, 0.0, 1.0);
-        float isFacet = step(0.76, mSel);
-        rough = clamp(roughBase - roughVar * isFacet * G.veins.w + 0.15 * (1.0 - crev) + (bn2 - 0.5) * 0.06, 0.18, 0.96);
-        met = mix(metBase, metVein, isFacet);
+        // Natural coarse-to-fine granite/gneiss mineral composition (quartz, feldspar, dark biotite)
+        float mSel = fract(vMin.z * 3.71 + med * 1.45);
+        vec3 rockBase = mix(cA, cB, clamp(mac * 0.48 + rdg1 * 0.34 + vBlk.z * 0.18, 0.0, 1.0));
+        vec3 grainCol = (mSel < 0.62) ? rockBase
+                      : ((mSel < 0.84) ? mix(rockBase, cB * 1.20, 0.40) : mix(rockBase, cC * 0.82, 0.45));
+        albedo = grainCol * (0.72 + 0.46 * facet);
+        albedo = mix(albedo, albedo * 1.18 + vec3(0.03), edgeWear * 0.42);
+        albedo = mix(albedo, cC * 0.34, crev * 0.68);
+        albedo += (bn1 - 0.5) * 0.025;
+
+        height = clamp(0.18 + 0.40 * rdg1 + 0.24 * rdg2 + 0.14 * med + 0.06 * vMin.w
+                       - 0.32 * crack1 - 0.24 * shear, 0.0, 1.0);
+        float isMica = step(0.86, mSel) * (1.0 - crev);
+        rough = clamp(roughBase - roughVar * isMica * G.veins.w + 0.20 * crev - 0.08 * edgeWear + (bn2 - 0.5) * 0.05, 0.24, 0.97);
+        met = mix(metBase, metVein, isMica);
+        nStr *= 1.45;
     } else if (G.family == 1u) {
-        // MFAM_ROCK_FRACTURE: Volcanic basalt / obsidian / tectonic angular blocks + vesicles
-        vec4 v1 = voronoiTile(uv, anisoPer(G.scales.x, ay), s + 21u);
-        vec4 v2 = voronoiTile(uv, anisoPer(G.scales.y, ay), s + 22u);
-        vec4 vP = voronoiTile(uv, ivec2(88, 88), s + 23u);
-        float warp = fbmTile(uv, ivec2(10, 10), 4, s + 24u);
+        // MFAM_ROCK_FRACTURE: Angular columnar volcanic basalt / stepped dark cliff blocks + vesicles
+        vec2 wOff = vec2(fbmTile(uv, ivec2(5, 5), 4, s + 24u) - 0.5,
+                         fbmTile(uv, ivec2(5, 5), 4, s + 25u) - 0.5) * 0.09;
+        vec2 wuv  = fract(uv + wOff);
+        vec4 v1 = voronoiTile(wuv, anisoPer(max(3.0, G.scales.x * 0.52), ay), s + 21u);
+        vec4 v2 = voronoiTile(fract(uv + wOff * 0.4), anisoPer(G.scales.y * 0.70, ay), s + 22u);
+        vec4 vP = voronoiTile(uv, ivec2(76, 76), s + 23u);
+        float rdg = ridgedTile(wuv, ivec2(5, 5), 4, s + 26u);
+        float mac = fbmTile(uv, ivec2(4, 4), 3, s + 27u);
+        float stepFace = floor(v1.z * 4.0) / 4.0;
 
-        float crack = (1.0 - smoothstep(0.012, 0.11, v1.y)) * G.structure.z;
-        float subCr = (1.0 - smoothstep(0.01, 0.08, v2.y)) * G.structure.z * 0.6;
-        float vesic = (1.0 - smoothstep(0.08, 0.26, vP.x)) * G.structure.w;
-        vec3 rock = mix(cA, cB, clamp(v1.z * 0.55 + warp * 0.45, 0.0, 1.0));
-        albedo = mix(rock, cC, clamp(0.60 * crack + 0.25 * subCr + G.micro.y * 0.25 * (1.0 - v1.w), 0.0, 0.9));
-        albedo *= (1.0 - 0.42 * vesic);
-        albedo += (bn1 - 0.5) * 0.032;
+        // Clustered fracture joints instead of uniform cobble grid!
+        float fMask = smoothstep(0.28, 0.68, mac);
+        float crack = (1.0 - smoothstep(0.006, 0.062, v1.y)) * G.structure.z * (0.45 + 0.55 * fMask);
+        float subCr = (1.0 - smoothstep(0.005, 0.042, v2.y)) * G.structure.z * 0.45 * fMask;
+        float bevel = smoothstep(0.04, 0.12, v1.y) * (1.0 - smoothstep(0.12, 0.24, v1.y)) * (0.45 + 0.55 * fMask);
+        float vesic = (1.0 - smoothstep(0.07, 0.21, vP.x)) * G.structure.w * 0.72;
 
-        height = clamp(0.48 * v1.w + 0.26 * v2.w + 0.18 * warp - 0.42 * crack - 0.20 * subCr - 0.28 * vesic, 0.0, 1.0);
-        rough = clamp(roughBase + 0.28 * crack + 0.16 * vesic - roughVar * v2.w + (bn2 - 0.5) * 0.06, 0.18, 0.96);
+        vec3 rock = mix(cA, cB, clamp(stepFace * 0.48 + rdg * 0.40 + mac * 0.12, 0.0, 1.0));
+        rock *= (0.76 + 0.42 * (0.55 * rdg + 0.45 * v1.w));
+        rock = mix(rock, rock * 1.26 + vec3(0.025), bevel * 0.48);
+        albedo = mix(rock, cC * 0.38, clamp(0.75 * crack + 0.28 * subCr, 0.0, 0.90));
+        albedo *= (1.0 - 0.36 * vesic);
+        albedo += (bn1 - 0.5) * 0.024;
+
+        height = clamp(0.16 + 0.32 * (0.4 + 0.6 * stepFace) * smoothstep(0.0, 0.08, v1.y)
+                       + 0.28 * rdg + 0.16 * v1.w + 0.08 * v2.w
+                       - 0.44 * crack - 0.18 * subCr - 0.20 * vesic, 0.0, 1.0);
+        rough = clamp(roughBase + 0.24 * crack + 0.14 * vesic - roughVar * bevel - 0.08 * rdg + (bn2 - 0.5) * 0.05, 0.24, 0.97);
         met = metBase;
+        nStr *= 1.45;
     } else if (G.family == 2u) {
-        // MFAM_ROCK_STRATIFIED: Cross-bedded sandstone, metamorphic gneiss, banded iron, marble
-        float w1 = fbmTile(uv, ivec2(6, 6), 4, s + 31u);
-        float w2 = fbmTile(uv, ivec2(14, 14), 3, s + 32u);
-        vec2 suv = fract(uv + vec2(0.0, G.structure.y * (w1 - 0.5) + G.structure.y * 0.4 * (w2 - 0.5)));
-        float freq = max(2.0, round(G.structure.x));
-        float bed = 0.5 + 0.5 * sin(suv.y * 6.2831853 * freq + (w1 - 0.5) * 3.0);
-        float fineBed = 0.5 + 0.5 * sin(suv.y * 6.2831853 * freq * 3.0);
-        vec4 vGrit = voronoiTile(uv, anisoPer(G.scales.z, 1.0), s + 33u);
-        vec4 vBlk  = voronoiTile(uv, anisoPer(G.scales.x, 1.6), s + 34u);
-        float crk  = (1.0 - smoothstep(0.01, 0.08, vBlk.y)) * G.structure.z;
+        // MFAM_ROCK_STRATIFIED: Chiseled cross-bedded sandstone, weathered limestone & fractured slate!
+        float w1 = fbmTile(uv, ivec2(4, 4), 4, s + 31u);
+        float w2 = fbmTile(uv, ivec2(12, 12), 4, s + 32u);
+        float warpY = G.structure.y * 0.70 * (w1 - 0.5) + G.structure.y * 0.25 * (w2 - 0.5);
+        float yS = fract(uv.y + warpY);
+        float freq = max(3.0, round(G.structure.x * 1.1));
 
-        vec3 bandCol = mix(cB, cA, 0.25 + 0.55 * bed + 0.20 * fineBed);
-        bandCol = mix(bandCol, cC, smoothstep(0.74, 0.94, w2) * 0.45);
-        albedo = bandCol * (0.85 + 0.22 * vGrit.z) * (1.0 - 0.30 * crk) + (bn1 - 0.5) * 0.048;
+        // Asymmetric terraced rock beds: crisp overhanging cap-lips + deeply recessed shale seams!
+        float phase1 = yS * 6.2831853 * freq + (w1 - 0.5) * 2.2;
+        float bedA   = 0.5 + 0.5 * sin(phase1 + 0.45 * sin(phase1));
+        float bedLip = smoothstep(0.20, 0.85, bedA);
+        float seam   = exp(-pow((bedA - 0.08) / 0.11, 2.0));
+        float fineBed = 0.5 + 0.5 * sin(yS * 6.2831853 * freq * 3.0 + w2 * 3.0);
+        float bandId  = valueNoiseTile(vec2(0.35, yS), ivec2(2, max(6, int(freq * 2.0))), s + 35u);
 
-        height = clamp(0.38 * bed + 0.16 * fineBed + 0.26 * (1.0 - vGrit.x) + 0.20 * vBlk.w - 0.30 * crk, 0.0, 1.0);
-        rough = clamp(roughBase + roughVar * (1.0 - bed) - 0.12 * step(0.85, vGrit.z) + (bn2 - 0.5) * 0.06, 0.32, 0.98);
-        met = mix(metBase, metVein, smoothstep(0.82, 0.96, fineBed) * 0.4);
+        // Jagged vertical & diagonal tectonic fracture joints breaking up the horizontal beds!
+        vec2 jUV = fract(uv + vec2((w2 - 0.5) * 0.05, warpY * 0.6));
+        vec4 vBlk = voronoiTile(jUV, ivec2(max(3, int(round(G.scales.x * 0.55))), max(4, int(round(freq * 0.85)))), s + 34u);
+        float joint = (1.0 - smoothstep(0.008, 0.075, vBlk.y)) * max(0.45, G.structure.z);
+        float chiseled = ridgedTile(jUV, ivec2(8, 12), 4, s + 36u);
+        float grit = fbmTile(uv, ivec2(48, 48), 3, s + 37u);
+
+        // Realistic sedimentary mineral banding (ochre, iron oxide, weathered shale)
+        vec3 bandCol = mix(cB, cA, clamp(0.20 + 0.52 * bedLip + 0.28 * bandId, 0.0, 1.0));
+        bandCol = mix(bandCol, cC, smoothstep(0.62, 0.92, bandId * 0.65 + fineBed * 0.35) * 0.55);
+        bandCol *= (0.76 + 0.34 * vBlk.w) * (0.86 + 0.24 * grit);
+        bandCol *= (1.0 - 0.48 * seam - 0.42 * joint);
+        albedo = bandCol + (bn1 - 0.5) * 0.032;
+
+        height = clamp(0.22 + 0.34 * bedLip + 0.12 * fineBed + 0.18 * chiseled + 0.14 * vBlk.w
+                       - 0.34 * seam - 0.34 * joint + 0.06 * grit, 0.0, 1.0);
+        rough = clamp(roughBase + 0.16 * seam + 0.18 * joint - 0.10 * bedLip + (bn2 - 0.5) * 0.05, 0.38, 0.98);
+        met = mix(metBase, metVein, smoothstep(0.84, 0.96, fineBed) * 0.35);
+        nStr *= 1.45;
     } else if (G.family == 3u) {
-        // MFAM_MINERAL_ORE: Host stone interlaced with crystalline / metallic / luminous ore veins!
-        vec4 vHost = voronoiTile(uv, anisoPer(G.scales.x, ay), s + 41u);
-        vec4 vCry  = voronoiTile(uv, anisoPer(G.scales.y, 1.0), s + 42u);
-        float wx = fbmTile(uv, ivec2(6, 6), 3, s + 43u) - 0.5;
-        float wy = fbmTile(uv, ivec2(6, 6), 3, s + 44u) - 0.5;
-        vec2 wuv = fract(uv + 0.14 * vec2(wx, wy));
-        int vf = max(2, int(round(G.veins.x)));
-        float ridge = 1.0 - abs(fbmTile(wuv, ivec2(vf, vf), 4, s + 45u) * 2.0 - 1.0);
-        float veinMask = smoothstep(1.0 - clamp(G.veins.z, 0.15, 0.72) * 0.55, 0.96, pow(ridge, 1.8));
-        // Secondary crystal nodule pockets
-        float nodule = smoothstep(0.68, 0.92, vHost.z) * smoothstep(0.45, 0.10, vHost.x) * G.veins.z;
-        float ore = clamp(max(veinMask, nodule), 0.0, 1.0);
+        // MFAM_MINERAL_ORE: Monolithic fractured bedrock split by blazing branching mineral veins!
+        vec2 wOff = vec2(fbmTile(uv, ivec2(4, 4), 4, s + 43u) - 0.5,
+                         fbmTile(uv, ivec2(4, 4), 4, s + 44u) - 0.5) * 0.13;
+        vec2 wuv = fract(uv + wOff);
+        float hostRdg = ridgedTile(wuv, ivec2(5, 5), 4, s + 41u);
+        vec4  vCry    = voronoiTile(uv, anisoPer(max(12.0, G.scales.y * 0.95), 1.0), s + 42u);
+        float rdgV1   = ridgedTile(wuv, ivec2(max(3, int(round(G.veins.x))), max(3, int(round(G.veins.x)))), 4, s + 45u);
+        float rdgV2   = ridgedTile(fract(uv - wOff * 0.7), ivec2(max(5, int(round(G.veins.x * 1.6))), max(5, int(round(G.veins.x * 1.6)))), 3, s + 46u);
+        float veinThr = 0.72 - clamp(G.veins.z, 0.15, 0.65) * 0.26;
+        float veinCore = max(smoothstep(veinThr, 0.94, rdgV1), smoothstep(veinThr + 0.08, 0.96, rdgV2) * 0.85);
+        float veinHalo = smoothstep(veinThr - 0.14, veinThr + 0.04, rdgV1) * (1.0 - veinCore);
+        float ore = clamp(veinCore, 0.0, 1.0);
 
-        float crk = (1.0 - smoothstep(0.015, 0.10, vHost.y)) * G.structure.z;
-        vec3 hostCol = mix(cA, cB, vHost.z * 0.65 + vHost.w * 0.35) * (1.0 - 0.35 * crk);
-        vec3 oreCol  = cC * (0.72 + 0.52 * vCry.w);
-        albedo = mix(hostCol, oreCol, ore) + (bn1 - 0.5) * 0.035;
+        float mac = fbmTile(uv, ivec2(6, 6), 4, s + 47u);
+        vec3 hostCol = mix(cA, cB, mac * 0.55 + hostRdg * 0.45) * (0.72 + 0.42 * hostRdg);
+        hostCol = mix(hostCol, hostCol * 0.55, veinHalo * 0.70);
+        vec3 oreCol  = cC * (0.78 + 0.62 * vCry.w);
+        albedo = mix(hostCol, oreCol, ore) + (bn1 - 0.5) * 0.026;
 
-        height = clamp(mix(0.40 * vHost.w - 0.28 * crk, 0.58 + 0.42 * vCry.w, ore), 0.0, 1.0);
-        rough  = clamp(mix(roughBase, 0.18 + 0.24 * (1.0 - vCry.w), ore) + (bn2 - 0.5) * 0.05, 0.12, 0.96);
+        height = clamp(mix(0.24 + 0.42 * hostRdg, 0.64 + 0.36 * vCry.w, ore), 0.0, 1.0);
+        rough  = clamp(mix(roughBase, 0.12 + 0.18 * (1.0 - vCry.w), ore) + (bn2 - 0.5) * 0.04, 0.10, 0.96);
         met    = mix(metBase, metVein, ore);
         if ((G.flags & 1u) != 0u) emissive = ore * G.colC.w;
+        nStr *= 1.35;
     } else if (G.family == 4u) {
-        // MFAM_SOIL_ORGANIC: Rich multi-scale forest loam, soil crumbs, pebbles & velvety moss/mycelium tufts
-        float macro = fbmTile(uv, ivec2(6, 6), 4, s + 51u);
-        float midN  = fbmTile(uv, ivec2(18, 18), 4, s + 54u);
-        float fineN = fbmTile(uv, ivec2(52, 52), 3, s + 55u);
-        vec4 vTuft  = voronoiTile(uv, anisoPer(G.scales.y, 1.0), s + 52u);
-        vec4 vMicro = voronoiTile(uv, ivec2(112, 112), s + 53u);
-        // Natural feathered organic moss boundary broken up by high-frequency tufts!
-        float clump = macro * 0.56 + midN * 0.30 + fineN * 0.14;
-        float cover = smoothstep(0.64 - G.veins.z * 0.44, 0.80 - G.veins.z * 0.38, clump);
+        // MFAM_SOIL_ORGANIC: Rich humus soil crumbs, weathered pebbles, pine/twig litter & plush moss!
+        float macro = fbmTile(uv, ivec2(5, 5), 4, s + 51u);
+        float midN  = fbmTile(uv, ivec2(16, 16), 4, s + 54u);
+        float fineN = fbmTile(uv, ivec2(48, 48), 4, s + 55u);
+        float rdgM  = ridgedTile(uv, ivec2(12, 12), 4, s + 56u);
+        vec4 vPeb   = voronoiTile(uv, ivec2(22, 22), s + 52u);
+        vec4 vCrumb = voronoiTile(uv, ivec2(68, 68), s + 53u);
 
-        vec3 dirt = mix(cA, cB, clamp(midN * 0.45 + vTuft.z * 0.35 + (1.0 - vMicro.x) * 0.20, 0.0, 1.0));
-        // Subtle scattered dark organic twigs / dry humus flecks
-        float fleck = smoothstep(0.76, 0.90, fineN) * (1.0 - cover * 0.5);
-        dirt = mix(dirt, cA * 0.55, fleck * 0.55);
-        vec3 bio  = mix(cC * 0.62, cC * 1.28, clamp(fineN * 0.48 + vTuft.w * 0.32 + (1.0 - vMicro.x) * 0.20, 0.0, 1.0));
-        albedo = mix(dirt, bio, cover) + (bn1 - 0.5) * 0.036;
-        height = clamp(0.24 * (1.0 - cover) + 0.14 * midN + cover * (0.42 + 0.26 * fineN + 0.18 * (1.0 - vMicro.x)), 0.0, 1.0);
-        rough  = clamp(roughBase - 0.05 * cover + (bn2 - 0.5) * 0.06, 0.68, 0.98);
-        if ((G.flags & 1u) != 0u) emissive = cover * smoothstep(0.55, 0.92, vTuft.w) * G.colC.w;
+        float clump = macro * 0.48 + midN * 0.32 + rdgM * 0.20;
+        float cover = smoothstep(0.60 - G.veins.z * 0.42, 0.78 - G.veins.z * 0.34, clump);
+        float peb   = smoothstep(0.28, 0.12, vPeb.x) * step(0.80, vPeb.z) * (1.0 - cover * 0.85);
+        // Subtle fine fallen organic twigs / grass-blade micro-fibers
+        float fiber = smoothstep(0.76, 0.92, ridgedTile(uv, ivec2(18, 54), 2, s + 57u)) * 0.38;
+
+        vec3 dirt = mix(cA * 0.78, cB * 1.05, clamp(midN * 0.45 + vCrumb.w * 0.35 + fineN * 0.20, 0.0, 1.0));
+        dirt = mix(dirt, cB * 1.25 + vec3(0.05), peb * 0.72);
+        dirt = mix(dirt, cA * 0.52, fiber * (1.0 - cover * 0.5));
+        // Plush multi-depth moss tufts (dark root cavities + bright velvety sunlit moss crowns!)
+        float mossDepth = clamp(fineN * 0.42 + rdgM * 0.36 + (1.0 - vCrumb.x) * 0.22, 0.0, 1.0);
+        vec3 bio = mix(cC * 0.48, cC * 1.32, smoothstep(0.15, 0.88, mossDepth));
+        albedo = mix(dirt, bio, cover) + (bn1 - 0.5) * 0.028;
+
+        height = clamp(0.18 + 0.16 * midN + 0.14 * vCrumb.w + 0.28 * peb
+                       + cover * (0.24 + 0.24 * rdgM + 0.14 * fineN), 0.0, 1.0);
+        rough  = clamp(roughBase - 0.14 * peb - 0.04 * cover + (bn2 - 0.5) * 0.05, 0.62, 0.98);
+        if ((G.flags & 1u) != 0u) emissive = cover * smoothstep(0.55, 0.92, rdgM) * G.colC.w;
+        nStr *= 1.35;
     } else if (G.family == 5u) {
-        // MFAM_SOIL_CRACKED: Domain-warped desiccated polygonal clay mudflats & alkali crusts
-        float w1 = (fbmTile(uv, ivec2(5, 5), 4, s + 61u) - 0.5) * 0.065;
-        float w2 = (fbmTile(uv, ivec2(9, 9), 3, s + 64u) - 0.5) * 0.045;
-        vec4 vPlate = voronoiTile(fract(uv + vec2(w1, w2)), anisoPer(G.scales.x, 1.0), s + 62u);
-        float fineN = fbmTile(uv, ivec2(24, 24), 4, s + 63u);
+        // MFAM_SOIL_CRACKED: Hierarchical primary + secondary polygonal desiccation clay & salt crust!
+        vec2 w1 = vec2(fbmTile(uv, ivec2(4, 4), 4, s + 61u) - 0.5,
+                       fbmTile(uv, ivec2(4, 4), 4, s + 64u) - 0.5) * 0.085;
+        vec2 wuv = fract(uv + w1);
+        vec4 vPri = voronoiTile(wuv, anisoPer(max(4.0, G.scales.x * 0.60), 1.0), s + 62u);
+        vec4 vSec = voronoiTile(fract(uv + w1 * 0.5), anisoPer(max(8.0, G.scales.x * 1.35), 1.0), s + 66u);
+        float fineN = fbmTile(uv, ivec2(22, 22), 4, s + 63u);
         float grit  = fbmTile(uv, ivec2(64, 64), 3, s + 65u);
-        float crack = (1.0 - smoothstep(0.012, 0.11, vPlate.y)) * G.structure.z;
-        float rim   = smoothstep(0.05, 0.16, vPlate.y) * (1.0 - smoothstep(0.16, 0.42, vPlate.y));
-        vec3 plateCol = mix(cA, cB, clamp(vPlate.z * 0.40 + fineN * 0.45 + grit * 0.15, 0.0, 1.0));
-        albedo = mix(plateCol * (0.92 + 0.14 * rim), cC, clamp(crack * 0.94, 0.0, 1.0)) + (bn1 - 0.5) * 0.036;
-        height = clamp(0.56 + 0.22 * rim + 0.14 * fineN + 0.06 * grit - 0.62 * crack, 0.0, 1.0);
-        rough  = clamp(roughBase + 0.14 * crack - 0.10 * rim + (bn2 - 0.5) * 0.06, 0.48, 0.98);
+
+        float crk1 = (1.0 - smoothstep(0.008, 0.075, vPri.y)) * G.structure.z;
+        float crk2 = (1.0 - smoothstep(0.005, 0.048, vSec.y)) * G.structure.z * 0.55 * step(0.35, vPri.z);
+        float crack = clamp(max(crk1, crk2), 0.0, 1.0);
+        // Realistic concave upturned dry clay plate rims!
+        float rim = smoothstep(0.04, 0.14, vPri.y) * (1.0 - smoothstep(0.14, 0.42, vPri.y));
+        vec3 plateCol = mix(cA, cB, clamp(vPri.z * 0.38 + fineN * 0.44 + grit * 0.18, 0.0, 1.0));
+        plateCol = mix(plateCol, plateCol * 1.18 + vec3(0.04), rim * 0.65);
+        albedo = mix(plateCol, cC * 0.48, clamp(crack * 0.92, 0.0, 1.0)) + (bn1 - 0.5) * 0.026;
+        height = clamp(0.48 + 0.26 * rim + 0.14 * fineN + 0.06 * grit - 0.58 * crk1 - 0.26 * crk2, 0.0, 1.0);
+        rough  = clamp(roughBase + 0.16 * crack - 0.12 * rim + (bn2 - 0.5) * 0.05, 0.46, 0.98);
+        nStr *= 1.35;
     } else if (G.family == 6u) {
-        // MFAM_SOIL_RIPPLED: Wind-rippled sand, Martian ochre dust, volcanic ash regolith w/ pebbles
-        float warp = fbmTile(uv, ivec2(6, 6), 3, s + 71u);
-        float rFreq = max(3.0, round(G.structure.x));
-        float ripple = 0.5 + 0.5 * sin((uv.y + uv.x * 0.25 + G.structure.y * (warp - 0.5)) * 6.2831853 * rFreq);
-        vec4 vPeb  = voronoiTile(uv, anisoPer(G.scales.x, 1.0), s + 72u);
-        vec4 vSand = voronoiTile(uv, ivec2(96, 96), s + 73u);
-        float peb  = smoothstep(0.32, 0.14, vPeb.x) * step(1.0 - clamp(G.structure.w, 0.05, 0.70), vPeb.z);
+        // MFAM_SOIL_RIPPLED: Silky wind-rippled Sahara sand / volcanic tephra / lunar regolith!
+        float warp1 = fbmTile(uv, ivec2(3, 6), 4, s + 71u);
+        float warp2 = fbmTile(uv, ivec2(7, 14), 3, s + 74u);
+        float rFreq = max(6.0, round(G.structure.x * 1.45));
+        // Interfering bifurcating wind-ripples (natural soft silky crests, zero zebra striping!)
+        float phA = (uv.y + uv.x * 0.16 + G.structure.y * 0.48 * (warp1 - 0.5)) * 6.2831853 * rFreq;
+        float phB = (uv.y - uv.x * 0.10 + G.structure.y * 0.42 * (warp2 - 0.5)) * 6.2831853 * (rFreq + 2.0);
+        float ripA = 0.5 + 0.5 * sin(phA + 0.42 * sin(phA));
+        float ripB = 0.5 + 0.5 * sin(phB + 0.36 * sin(phB));
+        float crest = pow(mix(ripA, ripB, smoothstep(0.30, 0.72, warp1) * 0.45), 0.85);
+        float microSand = fbmTile(uv, ivec2(76, 76), 3, s + 73u);
+        float glint = step(0.955, valueNoiseTile(uv, ivec2(128, 128), s + 75u));
 
-        vec3 sandCol = mix(cB, cA, 0.30 + 0.55 * ripple + 0.15 * vSand.z);
-        vec3 pebCol  = mix(cC * 0.75, cC * 1.35, vPeb.w);
-        albedo = mix(sandCol, pebCol, peb) + (bn1 - 0.5) * 0.048;
-        height = clamp(0.38 * ripple + 0.24 * (1.0 - vSand.x) + 0.38 * peb * (1.0 - vPeb.x * 2.0), 0.0, 1.0);
-        rough  = clamp(roughBase - 0.16 * peb - 0.12 * step(0.88, vSand.z) + (bn2 - 0.5) * 0.06, 0.42, 0.98);
+        vec4 vPeb = voronoiTile(uv, anisoPer(max(14.0, G.scales.x * 1.15), 1.0), s + 72u);
+        float pebProb = clamp((G.structure.w - 0.18) * 0.40, 0.0, 0.18);
+        float peb = smoothstep(0.22, 0.10, vPeb.x) * step(1.0 - pebProb, vPeb.z) * (1.0 - crest * 0.65);
+
+        vec3 sandCol = mix(cB * 0.95, cA * 1.03, clamp(0.26 + 0.58 * crest + 0.16 * microSand, 0.0, 1.0));
+        vec3 pebCol  = mix(cC * 0.68, cC * 1.12, vPeb.w);
+        albedo = mix(sandCol, pebCol, peb) + vec3(0.07) * glint * (1.0 - peb) + (bn1 - 0.5) * 0.020;
+        height = clamp(0.32 + 0.42 * crest + 0.14 * microSand + 0.18 * peb * (1.0 - vPeb.x * 2.2), 0.0, 1.0);
+        rough  = clamp(roughBase - 0.06 * crest - 0.16 * peb - 0.28 * glint + (bn2 - 0.5) * 0.04, 0.36, 0.96);
+        nStr *= 0.85;
     } else if (G.family == 7u) {
-        // MFAM_ICE_FROST: Fractured blue glacier ice + sparkling snow-frost veins
-        vec4 vIce  = voronoiTile(uv, anisoPer(G.scales.x, 1.0), s + 81u);
-        vec4 vSub  = voronoiTile(uv, anisoPer(G.scales.y, 1.0), s + 82u);
-        float drift = fbmTile(uv, ivec2(8, 8), 4, s + 83u);
-        float crk  = (1.0 - smoothstep(0.01, 0.12, vIce.y)) * G.structure.z;
-        float frost = clamp(crk * 0.85 + smoothstep(0.65 - G.micro.y * 0.35, 0.90, drift) * 0.75, 0.0, 1.0);
+        // MFAM_ICE_FROST: Translucent glacial blue ice with conchoidal shear fractures & windswept sastrugi!
+        vec2 wOff = vec2(fbmTile(uv, ivec2(4, 4), 4, s + 83u) - 0.5,
+                         fbmTile(uv, ivec2(4, 4), 4, s + 84u) - 0.5) * 0.12;
+        vec2 wuv = fract(uv + wOff);
+        // Sweeping wind-carved sastrugi snow/ice ridges (anisotropic, zero cobblestone grid!)
+        float sastrugi = ridgedTile(wuv, ivec2(3, 8), 4, s + 81u);
+        float shear    = ridgedTile(fract(uv - wOff * 0.8), ivec2(5, 5), 4, s + 82u);
+        float drift    = fbmTile(uv, ivec2(6, 10), 4, s + 85u);
+        float sparkle  = step(0.94, valueNoiseTile(uv, ivec2(112, 112), s + 86u));
 
-        vec3 iceCol = mix(cB, cA, 0.35 + 0.45 * vIce.w + 0.20 * vSub.w);
-        albedo = mix(iceCol, cC, frost) + (bn1 - 0.5) * 0.03;
-        height = clamp(0.45 * vIce.w + 0.25 * drift + 0.20 * vSub.w - 0.32 * crk, 0.0, 1.0);
-        rough  = clamp(mix(roughBase, 0.78, frost) + (bn2 - 0.5) * 0.06, 0.12, 0.94);
+        float crevasse = smoothstep(0.78, 0.96, shear) * G.structure.z;
+        float snowCrust = smoothstep(0.32, 0.78, sastrugi * 0.55 + drift * 0.45);
+        vec3 deepIce  = mix(cB * 0.78, cA, 0.35 + 0.65 * drift);
+        vec3 iceCol   = mix(deepIce, cC, snowCrust * (0.55 + 0.35 * G.micro.y));
+        iceCol = mix(iceCol, cB * 0.52, crevasse * 0.72); // deep sapphire glacial fracture shadow!
+        albedo = iceCol + vec3(0.14) * sparkle + (bn1 - 0.5) * 0.020;
+
+        height = clamp(0.26 + 0.44 * sastrugi + 0.22 * drift - 0.42 * crevasse, 0.0, 1.0);
+        rough  = clamp(mix(roughBase * 0.75, 0.62, snowCrust) + 0.15 * crevasse - 0.35 * sparkle + (bn2 - 0.5) * 0.04, 0.08, 0.90);
+        nStr *= 1.30;
     } else if (G.family == 8u) {
-        // MFAM_TREE_BARK: Deep vertical furrowed plates OR horizontal peeling birch lenticels
-        float warp = (fbmTile(uv, ivec2(6, 4), 3, s + 91u) - 0.5) * G.structure.y;
-        vec2 buv = fract(uv + vec2(warp, 0.0));
-        vec4 vPl  = voronoiTile(buv, anisoPer(G.scales.x, ay), s + 92u);
-        float rdg = fbmTile(buv, anisoPer(G.scales.y, ay), 4, s + 93u);
-        float fiss = (1.0 - smoothstep(0.02, 0.22, vPl.y)) * G.structure.z;
-        float hPl  = clamp((1.0 - fiss) * (0.58 + 0.30 * rdg + 0.12 * vPl.w) + fiss * 0.12 * rdg, 0.0, 1.0);
-        float moss = smoothstep(0.62 - G.micro.y * 0.35, 0.84 - G.micro.y * 0.25, fbmTile(uv, ivec2(6, 6), 3, s + 94u))
-                   * smoothstep(0.55, 0.22, hPl);
+        // MFAM_TREE_BARK: Long vertically braided fibrous bark plates, deep fissures & flaking ridges!
+        float warpX = (fbmTile(uv, ivec2(4, 3), 4, s + 91u) - 0.5) * max(0.08, G.structure.y);
+        vec2 buv = fract(uv + vec2(warpX, 0.0));
+        // Elongated vertical fibrous ridges + deep splitting furrows (no flat reptile scales!)
+        float rdgMain = ridgedTile(buv, ivec2(max(8, int(round(G.scales.x * 0.95))), 3), 4, s + 92u);
+        float rdgFine = ridgedTile(buv, ivec2(max(22, int(round(G.scales.y * 1.15))), 6), 3, s + 93u);
+        float flake   = fbmTile(buv, ivec2(10, 24), 3, s + 95u);
+        float fiss    = smoothstep(0.68, 0.92, 1.0 - rdgMain) * G.structure.z;
+        float hPl     = clamp(0.14 + 0.54 * rdgMain + 0.22 * rdgFine + 0.10 * flake - 0.42 * fiss, 0.0, 1.0);
+        float moss    = smoothstep(0.60 - G.micro.y * 0.35, 0.82 - G.micro.y * 0.25, fbmTile(uv, ivec2(6, 6), 3, s + 94u))
+                      * smoothstep(0.55, 0.18, hPl);
 
-        vec3 bark = mix(mix(cA * 0.82, cA * 1.18, rdg * 0.7 + vPl.z * 0.3), cB, fiss);
-        albedo = mix(bark, cC, moss * 0.85) + (bn1 - 0.5) * 0.032;
+        vec3 plateCol = mix(cA * 0.76, cA * 1.24, rdgMain * 0.60 + rdgFine * 0.28 + flake * 0.12);
+        vec3 bark = mix(plateCol, cB * 0.65, clamp(fiss * 0.95, 0.0, 1.0));
+        albedo = mix(bark, cC, moss * 0.85) + (bn1 - 0.5) * 0.026;
         height = hPl;
-        rough  = clamp(roughBase + 0.10 * fiss + (bn2 - 0.5) * 0.06, 0.56, 0.98);
+        rough  = clamp(roughBase + 0.14 * fiss - 0.06 * rdgMain + (bn2 - 0.5) * 0.05, 0.58, 0.98);
         if ((G.flags & 1u) != 0u) emissive = moss * G.colC.w;
+        nStr *= 1.40;
     } else {
         // MFAM_WOOD_FIBER: Anisotropic elongated wood fibers, open vessel pores, medullary rays
         float f1 = fbmTile(uv, ivec2(64, 6), 3, s + 101u);

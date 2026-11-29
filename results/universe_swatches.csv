@@ -1,33 +1,33 @@
 idx,category,label,seed,synth_ms
-0,Rocks & Minerals,Pink Granite,0x10001,1.2227
-1,Rocks & Minerals,Vesicular Basalt,0x11ef0,0.6539
-2,Rocks & Minerals,Red Sandstone,0x13ddf,0.6787
-3,Rocks & Minerals,Gold-Quartz Ore,0x15cce,0.8293
-4,Rocks & Minerals,Malachite Copper,0x17bbd,0.8056
-5,Rocks & Minerals,Xeno Amethyst,0x19aac,0.8016
-6,Rocks & Minerals,Banded Slate,0x1b99b,0.6600
-7,Rocks & Minerals,Emerald Gneiss,0x1d88a,0.6792
-8,Soils & Regoliths,Forest Loam+Moss,0x20001,0.6861
-9,Soils & Regoliths,Cracked Clay,0x21808,0.6574
-10,Soils & Regoliths,Alkali Salt Pan,0x2300f,0.6648
-11,Soils & Regoliths,Desert Sand Dunes,0x24816,0.5636
-12,Soils & Regoliths,Volcanic Tephra,0x2601d,0.5900
-13,Soils & Regoliths,Alien Mycelium,0x27824,0.6895
-14,Soils & Regoliths,Glacier Blue Ice,0x2902b,0.5929
-15,Soils & Regoliths,Methane Frost,0x2a832,0.6142
-16,Trees & Foliage,Oak Furrowed Bark,0x30001,0.7633
-17,Trees & Foliage,Papery Birch Bark,0x30002,0.7709
-18,Trees & Foliage,Xeno Biolum Bark,0x30003,0.7762
-19,Trees & Foliage,Heartwood Fiber,0x30004,0.4896
-20,Trees & Foliage,Lobed Maple Leaf,0x30005,0.8357
-21,Trees & Foliage,Autumn Crimson,0x30006,0.7458
-22,Trees & Foliage,Frosted Pine Needle,0x30007,0.6466
-23,Trees & Foliage,Pinnate Fern Frond,0x30008,0.5380
-24,Flowers & Plants,Crimson 5-Petal,0x40001,0.4408
-25,Flowers & Plants,Meadow 11-Daisy,0x40002,0.4506
-26,Flowers & Plants,Cobalt Star-Lily,0x40003,0.4352
-27,Flowers & Plants,Xeno Glow Orchid,0x40004,0.4391
-28,Flowers & Plants,Amanita Cap,0x40005,0.4322
-29,Flowers & Plants,Biolum Fungal Cap,0x40006,0.4312
-30,Flowers & Plants,Saguaro Cactus Rib,0x40007,0.4701
-31,Flowers & Plants,Hex Crystal Flora,0x40008,0.4945
+0,Rocks & Minerals,Pink Granite,0x10001,1.4307
+1,Rocks & Minerals,Vesicular Basalt,0x11ef0,1.3457
+2,Rocks & Minerals,Red Sandstone,0x13ddf,1.2258
+3,Rocks & Minerals,Gold-Quartz Ore,0x15cce,1.5324
+4,Rocks & Minerals,Malachite Copper,0x17bbd,1.5236
+5,Rocks & Minerals,Xeno Amethyst,0x19aac,1.5166
+6,Rocks & Minerals,Banded Slate,0x1b99b,1.2487
+7,Rocks & Minerals,Emerald Gneiss,0x1d88a,1.4616
+8,Soils & Regoliths,Forest Loam+Moss,0x20001,1.3332
+9,Soils & Regoliths,Cracked Clay,0x21808,1.2528
+10,Soils & Regoliths,Alkali Salt Pan,0x2300f,1.2822
+11,Soils & Regoliths,Desert Sand Dunes,0x24816,1.2002
+12,Soils & Regoliths,Volcanic Tephra,0x2601d,1.2261
+13,Soils & Regoliths,Alien Mycelium,0x27824,1.2603
+14,Soils & Regoliths,Glacier Blue Ice,0x2902b,1.3073
+15,Soils & Regoliths,Methane Frost,0x2a832,1.2618
+16,Trees & Foliage,Oak Furrowed Bark,0x30001,1.3032
+17,Trees & Foliage,Papery Birch Bark,0x30002,1.2911
+18,Trees & Foliage,Xeno Biolum Bark,0x30003,1.2966
+19,Trees & Foliage,Heartwood Fiber,0x30004,1.0989
+20,Trees & Foliage,Lobed Maple Leaf,0x30005,1.4081
+21,Trees & Foliage,Autumn Crimson,0x30006,1.3606
+22,Trees & Foliage,Frosted Pine Needle,0x30007,1.1487
+23,Trees & Foliage,Pinnate Fern Frond,0x30008,1.1172
+24,Flowers & Plants,Crimson 5-Petal,0x40001,1.0701
+25,Flowers & Plants,Meadow 11-Daisy,0x40002,0.9910
+26,Flowers & Plants,Cobalt Star-Lily,0x40003,1.0681
+27,Flowers & Plants,Xeno Glow Orchid,0x40004,0.9844
+28,Flowers & Plants,Amanita Cap,0x40005,0.9907
+29,Flowers & Plants,Biolum Fungal Cap,0x40006,0.9805
+30,Flowers & Plants,Saguaro Cactus Rib,0x40007,1.0121
+31,Flowers & Plants,Hex Crystal Flora,0x40008,1.0105

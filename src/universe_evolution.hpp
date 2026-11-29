@@ -589,41 +589,56 @@ inline PlanetGenome generate_planet_from_physics(uint64_t seed,
 
     // 5. All 10 GPU PBR Material & Foliage Genomes driven continuously by PlanetPhysics + TerrainDNA!
     bool exotic = (xeno > 0.45f);
-    int rockFam = (p.terrain.strataSteps > 1.5f) ? MFAM_ROCK_STRATIFIED
+    int rockFam = (heat < 0.22f) ? MFAM_ICE_FROST
+                : ((p.terrain.strataSteps > 1.5f) ? MFAM_ROCK_STRATIFIED
                 : ((magma > 0.45f || airless) ? MFAM_ROCK_FRACTURE
-                : (p.terrain.karstWeight > 0.30f ? MFAM_ROCK_STRATIFIED : MFAM_ROCK_CRYSTAL));
-    p.surfaceMats[0] = generate_rock_mineral_genome(rng.next_u64(), rockFam, &p.matLabels[0]);
+                : (p.terrain.karstWeight > 0.30f ? MFAM_ROCK_STRATIFIED : MFAM_ROCK_CRYSTAL)));
+    p.surfaceMats[0] = (rockFam == MFAM_ICE_FROST)
+                     ? generate_soil_dirt_genome(rng.next_u64(), MFAM_ICE_FROST, &p.matLabels[0])
+                     : generate_rock_mineral_genome(rng.next_u64(), rockFam, &p.matLabels[0]);
     p.surfaceMats[1] = generate_rock_mineral_genome(rng.next_u64(), MFAM_MINERAL_ORE, &p.matLabels[1]);
 
-    // Continuous geological rock tinting
+    // Continuous geological rock tinting (physically grounded linear PBR albedos!)
     if (p.terrain.strataSteps > 1.5f && heat > 0.55f) {
-        // Rich Navajo Red-Rock sandstone & iron-oxide strata bands
-        p.surfaceMats[0].colA[0]=0.62f; p.surfaceMats[0].colA[1]=0.23f; p.surfaceMats[0].colA[2]=0.11f;
-        p.surfaceMats[0].colB[0]=0.38f; p.surfaceMats[0].colB[1]=0.14f; p.surfaceMats[0].colB[2]=0.07f;
-        p.surfaceMats[0].colC[0]=0.82f; p.surfaceMats[0].colC[1]=0.48f; p.surfaceMats[0].colC[2]=0.24f;
+        // Rich Sedona / Navajo Red-Rock sandstone & iron-oxide strata bands
+        p.surfaceMats[0].colA[0]=0.56f; p.surfaceMats[0].colA[1]=0.19f; p.surfaceMats[0].colA[2]=0.08f;
+        p.surfaceMats[0].colB[0]=0.30f; p.surfaceMats[0].colB[1]=0.10f; p.surfaceMats[0].colB[2]=0.05f;
+        p.surfaceMats[0].colC[0]=0.78f; p.surfaceMats[0].colC[1]=0.45f; p.surfaceMats[0].colC[2]=0.20f;
+        p.surfaceMats[0].structure[0] = 8.0f; p.surfaceMats[0].structure[2] = 0.78f;
     } else if (p.terrain.karstWeight > 0.30f && !exotic) {
-        // Deep weathered Guilin limestone karst with mossy ledges
-        p.surfaceMats[0].colA[0]=0.44f; p.surfaceMats[0].colA[1]=0.46f; p.surfaceMats[0].colA[2]=0.42f;
-        p.surfaceMats[0].colB[0]=0.26f; p.surfaceMats[0].colB[1]=0.29f; p.surfaceMats[0].colB[2]=0.25f;
+        // Weathered Guilin limestone karst (warm cream-gray rock + deep dark fracture crevices)
+        p.surfaceMats[0].colA[0]=0.42f; p.surfaceMats[0].colA[1]=0.43f; p.surfaceMats[0].colA[2]=0.38f;
+        p.surfaceMats[0].colB[0]=0.22f; p.surfaceMats[0].colB[1]=0.24f; p.surfaceMats[0].colB[2]=0.21f;
+        p.surfaceMats[0].colC[0]=0.14f; p.surfaceMats[0].colC[1]=0.20f; p.surfaceMats[0].colC[2]=0.13f;
+        p.surfaceMats[0].structure[0] = 7.0f; p.surfaceMats[0].structure[2] = 0.85f;
     } else if (magma > 0.45f) {
-        // Dark Icelandic basalt + sulfur/pyrite ore
-        p.surfaceMats[0].colA[0]=0.13f; p.surfaceMats[0].colA[1]=0.13f; p.surfaceMats[0].colA[2]=0.15f;
-        p.surfaceMats[0].colB[0]=0.22f; p.surfaceMats[0].colB[1]=0.21f; p.surfaceMats[0].colB[2]=0.22f;
+        // Deep charcoal Icelandic columnar basalt + sulfur/pyrite ore
+        p.surfaceMats[0].colA[0]=0.10f; p.surfaceMats[0].colA[1]=0.10f; p.surfaceMats[0].colA[2]=0.11f;
+        p.surfaceMats[0].colB[0]=0.18f; p.surfaceMats[0].colB[1]=0.17f; p.surfaceMats[0].colB[2]=0.18f;
+        p.surfaceMats[0].structure[2] = 0.90f;
         p.surfaceMats[1].colC[0]=0.88f; p.surfaceMats[1].colC[1]=0.74f; p.surfaceMats[1].colC[2]=0.18f;
     } else if (exotic) {
         // Indigo-slate xeno bedrock + glowing cyan/violet veins
-        p.surfaceMats[0].colA[0]=0.16f; p.surfaceMats[0].colA[1]=0.14f; p.surfaceMats[0].colA[2]=0.26f;
-        p.surfaceMats[0].colB[0]=0.26f; p.surfaceMats[0].colB[1]=0.20f; p.surfaceMats[0].colB[2]=0.38f;
+        p.surfaceMats[0].colA[0]=0.15f; p.surfaceMats[0].colA[1]=0.12f; p.surfaceMats[0].colA[2]=0.24f;
+        p.surfaceMats[0].colB[0]=0.25f; p.surfaceMats[0].colB[1]=0.18f; p.surfaceMats[0].colB[2]=0.38f;
         p.surfaceMats[1].colC[0]=0.24f; p.surfaceMats[1].colC[1]=0.88f; p.surfaceMats[1].colC[2]=0.94f;
         p.surfaceMats[1].colC[3]=0.72f; p.surfaceMats[1].flags = 3u;
     } else if (airless) {
-        p.surfaceMats[0].colA[0]=0.30f; p.surfaceMats[0].colA[1]=0.30f; p.surfaceMats[0].colA[2]=0.31f;
-        p.surfaceMats[0].colB[0]=0.44f; p.surfaceMats[0].colB[1]=0.43f; p.surfaceMats[0].colB[2]=0.42f;
+        p.surfaceMats[0].colA[0]=0.24f; p.surfaceMats[0].colA[1]=0.24f; p.surfaceMats[0].colA[2]=0.25f;
+        p.surfaceMats[0].colB[0]=0.40f; p.surfaceMats[0].colB[1]=0.39f; p.surfaceMats[0].colB[2]=0.38f;
         p.surfaceMats[1].colC[0]=0.84f; p.surfaceMats[1].colC[1]=0.76f; p.surfaceMats[1].colC[2]=0.58f;
         p.surfaceMats[1].pbr[3]=0.94f;
     } else if (heat < 0.24f) {
-        p.surfaceMats[0].colA[0]=0.28f; p.surfaceMats[0].colA[1]=0.34f; p.surfaceMats[0].colA[2]=0.42f;
-        p.surfaceMats[0].colB[0]=0.44f; p.surfaceMats[0].colB[1]=0.52f; p.surfaceMats[0].colB[2]=0.62f;
+        // Radiant glacial sapphire-blue crystalline ice walls + deep cobalt crevasses + snow drifts
+        p.surfaceMats[0].colA[0]=0.42f; p.surfaceMats[0].colA[1]=0.68f; p.surfaceMats[0].colA[2]=0.88f;
+        p.surfaceMats[0].colB[0]=0.14f; p.surfaceMats[0].colB[1]=0.36f; p.surfaceMats[0].colB[2]=0.66f;
+        p.surfaceMats[0].colC[0]=0.88f; p.surfaceMats[0].colC[1]=0.94f; p.surfaceMats[0].colC[2]=1.00f;
+        p.surfaceMats[0].pbr[0] = 0.22f; p.surfaceMats[0].structure[2] = 0.85f;
+    } else {
+        // Rich Alpine granite / slate crags (never chalky pale gray)
+        p.surfaceMats[0].colA[0]=0.25f; p.surfaceMats[0].colA[1]=0.26f; p.surfaceMats[0].colA[2]=0.28f;
+        p.surfaceMats[0].colB[0]=0.38f; p.surfaceMats[0].colB[1]=0.37f; p.surfaceMats[0].colB[2]=0.36f;
+        p.surfaceMats[0].colC[0]=0.15f; p.surfaceMats[0].colC[1]=0.14f; p.surfaceMats[0].colC[2]=0.13f;
     }
 
     // Lowland soil/sand/turf (slot 2) & highland alpine snow/frost/ash/sand (slot 3)
@@ -637,36 +652,41 @@ inline PlanetGenome generate_planet_from_physics(uint64_t seed,
 
     if (lowSoilFam == MFAM_SOIL_ORGANIC && !exotic) {
         float lush = std::clamp(phys.hydrosphere, 0.2f, 1.0f);
-        p.surfaceMats[2].colA[0]=0.18f; p.surfaceMats[2].colA[1]=0.26f; p.surfaceMats[2].colA[2]=0.11f;
-        p.surfaceMats[2].colB[0]=0.24f; p.surfaceMats[2].colB[1]=0.19f; p.surfaceMats[2].colB[2]=0.11f;
-        p.surfaceMats[2].colC[0]=0.14f; p.surfaceMats[2].colC[1]=0.30f + 0.14f * lush; p.surfaceMats[2].colC[2]=0.12f;
-        p.surfaceMats[2].veins[2]=0.74f;
+        p.surfaceMats[2].colA[0]=0.13f; p.surfaceMats[2].colA[1]=0.19f; p.surfaceMats[2].colA[2]=0.08f;
+        p.surfaceMats[2].colB[0]=0.21f; p.surfaceMats[2].colB[1]=0.16f; p.surfaceMats[2].colB[2]=0.09f;
+        p.surfaceMats[2].colC[0]=0.10f; p.surfaceMats[2].colC[1]=0.24f + 0.14f * lush; p.surfaceMats[2].colC[2]=0.08f;
+        p.surfaceMats[2].veins[2]=0.78f;
     } else if (p.terrain.duneAmp > 2.0f) {
-        // Golden silky Sahara silica dunes (wind-rippled, minimal pebbles)!
-        p.surfaceMats[2].colA[0]=0.86f; p.surfaceMats[2].colA[1]=0.68f; p.surfaceMats[2].colA[2]=0.42f;
-        p.surfaceMats[2].colB[0]=0.74f; p.surfaceMats[2].colB[1]=0.55f; p.surfaceMats[2].colB[2]=0.32f;
-        p.surfaceMats[2].structure[3] = 0.03f; p.surfaceMats[2].micro[2] = 1.35f; p.surfaceMats[2].pbr[0] = 0.72f;
-        p.surfaceMats[3].colA[0]=0.80f; p.surfaceMats[3].colA[1]=0.60f; p.surfaceMats[3].colA[2]=0.36f;
-        p.surfaceMats[3].structure[3] = 0.03f; p.surfaceMats[3].micro[2] = 1.35f;
+        // Golden silky Sahara silica dunes (crisp wind-ripples, ZERO fake pebbles!)
+        p.surfaceMats[2].colA[0]=0.84f; p.surfaceMats[2].colA[1]=0.63f; p.surfaceMats[2].colA[2]=0.37f;
+        p.surfaceMats[2].colB[0]=0.68f; p.surfaceMats[2].colB[1]=0.48f; p.surfaceMats[2].colB[2]=0.26f;
+        p.surfaceMats[2].structure[0] = 9.0f; p.surfaceMats[2].structure[3] = 0.0f; p.surfaceMats[2].micro[2] = 1.65f; p.surfaceMats[2].pbr[0] = 0.70f;
+        p.surfaceMats[3].colA[0]=0.76f; p.surfaceMats[3].colA[1]=0.55f; p.surfaceMats[3].colA[2]=0.31f;
+        p.surfaceMats[3].structure[0] = 9.0f; p.surfaceMats[3].structure[3] = 0.0f; p.surfaceMats[3].micro[2] = 1.65f;
     } else if (p.terrain.strataSteps > 1.5f && heat > 0.55f) {
-        // Terracotta desert floor
-        p.surfaceMats[2].colA[0]=0.68f; p.surfaceMats[2].colA[1]=0.44f; p.surfaceMats[2].colA[2]=0.26f;
-        p.surfaceMats[2].colB[0]=0.52f; p.surfaceMats[2].colB[1]=0.32f; p.surfaceMats[2].colB[2]=0.18f;
-        p.surfaceMats[3].colA[0]=0.60f; p.surfaceMats[3].colA[1]=0.34f; p.surfaceMats[3].colA[2]=0.20f;
+        // Rich Sedona terracotta desert floor
+        p.surfaceMats[2].colA[0]=0.62f; p.surfaceMats[2].colA[1]=0.36f; p.surfaceMats[2].colA[2]=0.19f;
+        p.surfaceMats[2].colB[0]=0.44f; p.surfaceMats[2].colB[1]=0.24f; p.surfaceMats[2].colB[2]=0.12f;
+        p.surfaceMats[3].colA[0]=0.56f; p.surfaceMats[3].colA[1]=0.30f; p.surfaceMats[3].colA[2]=0.16f;
     } else if (magma > 0.45f) {
-        // Dark volcanic tephra & mossy highlands (Iceland!)
-        p.surfaceMats[2].colA[0]=0.16f; p.surfaceMats[2].colA[1]=0.15f; p.surfaceMats[2].colA[2]=0.16f;
-        p.surfaceMats[2].colB[0]=0.24f; p.surfaceMats[2].colB[1]=0.22f; p.surfaceMats[2].colB[2]=0.20f;
-        p.surfaceMats[3].colA[0]=0.22f; p.surfaceMats[3].colA[1]=0.28f; p.surfaceMats[3].colA[2]=0.15f;
-        p.surfaceMats[3].colC[0]=0.30f; p.surfaceMats[3].colC[1]=0.38f; p.surfaceMats[3].colC[2]=0.18f;
+        // Dark Icelandic volcanic tephra & vivid chartreuse-olive highland moss!
+        p.surfaceMats[2].colA[0]=0.13f; p.surfaceMats[2].colA[1]=0.12f; p.surfaceMats[2].colA[2]=0.13f;
+        p.surfaceMats[2].colB[0]=0.20f; p.surfaceMats[2].colB[1]=0.19f; p.surfaceMats[2].colB[2]=0.18f;
+        p.surfaceMats[3].colA[0]=0.18f; p.surfaceMats[3].colA[1]=0.24f; p.surfaceMats[3].colA[2]=0.10f;
+        p.surfaceMats[3].colC[0]=0.26f; p.surfaceMats[3].colC[1]=0.36f; p.surfaceMats[3].colC[2]=0.12f;
     } else if (airless) {
-        p.surfaceMats[2].colA[0]=0.40f; p.surfaceMats[2].colA[1]=0.39f; p.surfaceMats[2].colA[2]=0.38f;
-        p.surfaceMats[2].colB[0]=0.28f; p.surfaceMats[2].colB[1]=0.27f; p.surfaceMats[2].colB[2]=0.27f;
-        p.surfaceMats[3].colA[0]=0.50f; p.surfaceMats[3].colA[1]=0.49f; p.surfaceMats[3].colA[2]=0.47f;
+        p.surfaceMats[2].colA[0]=0.36f; p.surfaceMats[2].colA[1]=0.35f; p.surfaceMats[2].colA[2]=0.34f;
+        p.surfaceMats[2].colB[0]=0.22f; p.surfaceMats[2].colB[1]=0.22f; p.surfaceMats[2].colB[2]=0.22f;
+        p.surfaceMats[3].colA[0]=0.46f; p.surfaceMats[3].colA[1]=0.45f; p.surfaceMats[3].colA[2]=0.44f;
     } else if (exotic) {
-        p.surfaceMats[2].colA[0]=0.14f; p.surfaceMats[2].colA[1]=0.12f; p.surfaceMats[2].colA[2]=0.24f;
+        p.surfaceMats[2].colA[0]=0.12f; p.surfaceMats[2].colA[1]=0.10f; p.surfaceMats[2].colA[2]=0.22f;
         p.surfaceMats[2].colC[0]=0.12f; p.surfaceMats[2].colC[1]=0.52f; p.surfaceMats[2].colC[2]=0.58f;
         p.surfaceMats[2].colC[3]=0.42f; p.surfaceMats[2].flags = 1u;
+    } else if (lowSoilFam == MFAM_ICE_FROST) {
+        // Crisp glacier sapphire-blue lowland ice + white sastrugi snow
+        p.surfaceMats[2].colA[0]=0.68f; p.surfaceMats[2].colA[1]=0.82f; p.surfaceMats[2].colA[2]=0.94f;
+        p.surfaceMats[2].colB[0]=0.24f; p.surfaceMats[2].colB[1]=0.48f; p.surfaceMats[2].colB[2]=0.74f;
+        p.surfaceMats[2].colC[0]=0.92f; p.surfaceMats[2].colC[1]=0.96f; p.surfaceMats[2].colC[2]=1.00f;
     }
 
     // Crisp alpine snowline when cold/alpine

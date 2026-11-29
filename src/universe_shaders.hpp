@@ -492,85 +492,151 @@ void main() {
     shadow = mix(0.28, 1.0, sampleShadowPCF(vWorldPos, Ngeom, L));
 #else
     if (mode == 0) {
-        // Photorealistic Terrain: Height-based splatting + macro weathering + wet shoreline!
-        vertAO = 1.0;
-        float nMacro = fbm_sky(vWorldPos.xz * 0.022);
-        float nPatch = vnoise_sky(vWorldPos.xz * 0.055) * 0.65 + vnoise_sky(vWorldPos.xz * 0.16) * 0.35;
-        float slopeRaw = 1.0 - smoothstep(W.camPos.w - 0.14, W.camPos.w + 0.07, Ngeom.y);
+        // Photorealistic Terrain: Biplanar Cliff Rock (ZERO stretching!) + Dual-Scale Soil/Sand/Snow
+        //                         + Baked Curvature Cavity AO & Erosion Deposition + 3D Strata Relief!
+        float camDist  = length(W.camPos.xyz - vWorldPos);
+        float microFade = smoothstep(52.0, 7.0, camDist);
+        float curv     = clamp(vExtra.w, 0.0, 1.0);
+        float sediment = clamp(vExtra.z, 0.0, 1.0);
+        float concavity = clamp((0.50 - curv) * 2.1, 0.0, 1.0);
+        float convexity = clamp((curv - 0.50) * 2.1, 0.0, 1.0);
+
+        // True geometric cavity AO darkens gullies, canyon creases, crater bowls & boulder hollows!
+        vertAO = clamp(1.0 - 0.50 * concavity, 0.46, 1.0);
+
+        float nMacro = fbm_sky(vWorldPos.xz * 0.020);
+        float nPatch = vnoise_sky(vWorldPos.xz * 0.052) * 0.62 + vnoise_sky(vWorldPos.xz * 0.16) * 0.38;
+        // Erosion gullies collect alluvial soil/scree; exposed convex ridges reveal bare bedrock!
+        float slopeAdj = clamp(Ngeom.y + sediment * 0.08 - convexity * 0.11, 0.0, 1.0);
+        float slopeRaw = 1.0 - smoothstep(W.camPos.w - 0.16, W.camPos.w + 0.06, slopeAdj);
         float hiBase   = (W.fogColor.w < 40.0) ? W.fogColor.w : 6.0;
-        float highRaw  = smoothstep(hiBase - 4.0, hiBase + 8.0, vWorldPos.y + (nPatch - 0.5) * 5.5);
-        float oreMask  = smoothstep(0.68, 0.88, nPatch) * smoothstep(0.25, 0.78, slopeRaw + highRaw * 0.45);
+        float highRaw  = smoothstep(hiBase - 4.5, hiBase + 8.5, vWorldPos.y + (nPatch - 0.5) * 5.2 + concavity * 2.4);
+        float oreMask  = smoothstep(0.68, 0.88, nPatch) * smoothstep(0.24, 0.78, slopeRaw + highRaw * 0.45);
 
-        vec3 a0, n0, a1, n1, a2, n2, a3, n3;
-        float r0, m0, h0, r1, m1, h1, r2, m2, h2, r3, m3, h3;
-        decodeDirectBC7(0u, vUV * 0.80, true, a0, n0, r0, m0, h0);
-        decodeDirectBC7(2u, vUV * 0.92, true, a2, n2, r2, m2, h2);
-        decodeDirectBC7(3u, vUV * 0.92, true, a3, n3, r3, m3, h3);
-        decodeDirectBC7(1u, vUV * 0.72, false, a1, n1, r1, m1, h1);
+        // Dual-scale soil/sand/snow: sweeping macro hex-tiled layer + crisp close-up micro detail!
+        vec3 a2, n2, a3, n3;
+        float r2, m2, h2, r3, m3, h3;
+        decodeDirectBC7(2u, vUV * 0.48, true, a2, n2, r2, m2, h2);
+        decodeDirectBC7(3u, vUV * 0.52, true, a3, n3, r3, m3, h3);
 
-        // Height-based splat: highland scree/crust settles cleanly into lowland soil crevices
+        // Height-based splat: highland scree/snow/crust settles into lowland crevices & gullies
         float wHigh = heightBlend(h2, h3, highRaw);
         vec3  soilA = mix(a2, a3, wHigh);
         vec3  soilN = normalize(mix(n2, n3, wHigh));
         float soilR = mix(r2, r3, wHigh);
         float soilH = mix(h2, h3, wHigh);
 
-        // Height-based cliff rock protrusion through soil/snow!
-        float wRock = heightBlend(soilH, h0, slopeRaw);
-        albedo = mix(soilA, a0, wRock);
-        vec3 nTS = normalize(mix(soilN, n0, wRock));
-        rough  = mix(soilR, r0, wRock);
-        met    = mix(0.0, m0, wRock);
+        // Crisp foreground micro-detail pass for nearby ground (sand ripples, soil crumbs, pebbles, frost!)
+        if (microFade > 0.02) {
+            vec3 am, nm; float rm, mm, hm;
+            uint microSlot = (wHigh > 0.55) ? 3u : 2u;
+            decodeDirectBC7(microSlot, vUV * 2.35, false, am, nm, rm, mm, hm);
+            float microLuma = dot(am, vec3(0.333));
+            soilA *= mix(1.0, clamp(0.76 + 0.48 * microLuma, 0.72, 1.28), microFade * 0.65);
+            soilN  = normalize(vec3(soilN.xy + nm.xy * (0.68 * microFade), soilN.z));
+            soilR  = mix(soilR, rm, microFade * 0.40);
+            soilH  = mix(soilH, hm, microFade * 0.35);
+        }
 
-        albedo = mix(albedo, a1, oreMask * 0.72);
-        nTS    = normalize(mix(nTS, n1, oreMask * 0.72));
-        rough  = mix(rough, r1, oreMask * 0.72);
-        met    = mix(met, m1, oreMask * 0.72);
-        if ((mats[1].flags & 4u) != 0u) emiss = h1 * oreMask * 0.75;
+        // Convert planar soil tangent normal to world space cleanly
+        vec3 T = normalize(cross(vec3(0, 0, 1), Ngeom));
+        vec3 B = cross(Ngeom, T);
+        vec3 soilNW = normalize(T * soilN.x + B * soilN.y + Ngeom * soilN.z);
 
-        // Multi-scale macro weathering + geological cliff strata banding + crevice cavity AO!
-        float strata1 = 0.84 + 0.30 * sin(vWorldPos.y * 1.65 + nPatch * 4.2 + nMacro * 3.0);
-        float strata2 = 0.92 + 0.16 * sin(vWorldPos.y * 5.40 + nPatch * 7.5);
-        float cliffCrev = mix(1.0, 0.72 + 0.28 * h0, wRock);
-        albedo *= (0.82 + 0.36 * nMacro) * mix(1.0, strata1 * strata2, wRock * 0.82) * cliffCrev;
+        // TRUE 3D WORLD-SPACE BIPLANAR PROJECTION for cliff rock (ZERO vertical UV stretching!)
+        vec3 rockA = soilA, rockNW = soilNW;
+        float rockR = soilR, rockM = 0.0, rockH = soilH;
+        float wRock = 0.0;
+        if (slopeRaw > 0.015) {
+            decodeBiplanar(0u, vWorldPos, Ngeom, 0.145, rockA, rockNW, rockR, rockM, rockH);
+            if (microFade > 0.02) {
+                vec3 arm, nrmW; float rrm, mrm, hrm;
+                decodeBiplanar(0u, vWorldPos, Ngeom, 0.56, arm, nrmW, rrm, mrm, hrm);
+                float rLuma = dot(arm, vec3(0.333));
+                rockA *= mix(1.0, clamp(0.74 + 0.52 * rLuma, 0.68, 1.32), microFade * 0.65);
+                rockNW = normalize(mix(rockNW, nrmW, microFade * 0.42));
+                rockR  = mix(rockR, rrm, microFade * 0.35);
+            }
+            wRock = heightBlend(soilH, rockH, slopeRaw);
+        }
 
-        // Lush emerald moss & clinging jungle foliage blanketing humid karst/mountain ridges!
-        if (W.fogColor.w > 40.0 && W.liquidColor.w < 0.05 && W.liquidColor.g > 0.22) {
-            float ridgeCover = smoothstep(0.15, 0.54, Ngeom.y) * smoothstep(0.16, 0.62, nPatch) * wRock;
-            vec3 jungleMoss = mix(vec3(0.055, 0.20, 0.055), a2 * vec3(0.82, 1.18, 0.72), nMacro);
+        albedo = mix(soilA, rockA, wRock);
+        N      = normalize(mix(soilNW, rockNW, wRock));
+        rough  = mix(soilR, rockR, wRock);
+        met    = mix(0.0, rockM, wRock);
+
+        if (oreMask > 0.03) {
+            vec3 a1, n1W; float r1, m1, h1;
+            decodeBiplanar(1u, vWorldPos, Ngeom, 0.22, a1, n1W, r1, m1, h1);
+            float om = oreMask * 0.72;
+            albedo = mix(albedo, a1, om);
+            N      = normalize(mix(N, n1W, om));
+            rough  = mix(rough, r1, om);
+            met    = mix(met, m1, om);
+            if ((mats[1].flags & 4u) != 0u) emiss = h1 * oreMask * 0.75;
+        }
+
+        // 3D Geological cliff strata ledges (BOTH realistic color banding AND true 3D normal ledge tilt!)
+        float strataPhase = vWorldPos.y * 1.45 + nPatch * 3.8 + nMacro * 2.8;
+        float strata1     = 0.80 + 0.36 * sin(strataPhase);
+        float strata2     = 0.90 + 0.20 * sin(vWorldPos.y * 4.8 + nPatch * 6.5);
+        float strataGrad  = cos(strataPhase) * 0.55 + cos(vWorldPos.y * 4.8 + nPatch * 6.5) * 0.28;
+        float cliffCrev   = mix(1.0, 0.68 + 0.32 * rockH, wRock);
+        albedo *= (0.80 + 0.38 * nMacro) * mix(1.0, strata1 * strata2, wRock * 0.80) * cliffCrev;
+        // Tilt normal vertically along sedimentary rock ledges so sunlight sculpts every stratum in 3D!
+        N = normalize(N + vec3(0.0, strataGrad * wRock * 0.34, 0.0));
+
+        // Curvature-driven geological weathering:
+        //   - Convex rock ridges & cliff rims catch subtle sun-bleached edge wear
+        //   - Concave drainage chutes & talus hollows darken with damp silt/detritus
+        albedo *= (1.0 + 0.18 * convexity * wRock - 0.18 * sediment * (1.0 - 0.5 * wRock));
+        rough   = clamp(rough + 0.08 * sediment - 0.06 * convexity * wRock, 0.12, 0.98);
+
+        // Lush emerald moss & clinging jungle foliage ONLY on humid liquid-water karst/tropical worlds!
+        if (W.compColor.w > -50.0 && W.fogColor.w > 40.0 && W.liquidColor.w < 0.05 && W.liquidColor.g > 0.26) {
+            float ridgeCover = smoothstep(0.18, 0.58, Ngeom.y) * smoothstep(0.18, 0.66, nPatch + sediment * 0.35) * wRock;
+            vec3 jungleMoss = mix(vec3(0.045, 0.17, 0.045), a2 * vec3(0.78, 1.16, 0.68), nMacro);
             albedo = mix(albedo, jungleMoss, ridgeCover * 0.90);
             rough  = mix(rough, 0.88, ridgeCover * 0.78);
         }
 
-        // Physics-driven alpine snowline dusting (only when planet has a cold snowline!)
+        // Physics-driven alpine snowline + snow collecting naturally inside concave mountain gullies!
         if (W.fogColor.w < 25.0 && W.liquidColor.w < 0.05) {
-            float snowLine = smoothstep(W.fogColor.w, W.fogColor.w + 6.5, vWorldPos.y + (nPatch - 0.5) * 4.5) * smoothstep(0.45, 0.78, Ngeom.y);
-            albedo = mix(albedo, vec3(0.88, 0.92, 0.98), snowLine * 0.94);
-            rough  = mix(rough, 0.42, snowLine * 0.85);
+            float snowSlope = smoothstep(0.38, 0.74, Ngeom.y + concavity * 0.22);
+            float snowLine  = smoothstep(W.fogColor.w - 1.0, W.fogColor.w + 6.5, vWorldPos.y + (nPatch - 0.5) * 4.5 + concavity * 3.5) * snowSlope;
+            albedo = mix(albedo, vec3(0.86, 0.91, 0.98), snowLine * 0.95);
+            rough  = mix(rough, 0.40, snowLine * 0.85);
         }
 
-        // Wet darkened shoreline band right above water level (smooth specular wet shore!)
-        if (W.liquidColor.w < 0.25) {
+        // Natural coastal beach sand collar + wet darkened specular shoreline ONLY when world has liquid water!
+        if (W.compColor.w > -50.0 && W.liquidColor.w < 0.25) {
             float aboveWater = vWorldPos.y - W.compColor.w;
-            float wet = (1.0 - smoothstep(-0.15, 0.85, aboveWater)) * step(-2.5, aboveWater);
-            albedo *= (1.0 - 0.44 * wet);
-            rough = mix(rough, 0.14, wet * 0.82);
+            // Warm coral/riverbank sand fringe on tropical/emerald water worlds
+            if (W.fogColor.w > 40.0 && W.liquidColor.g > 0.35) {
+                float beach = (1.0 - smoothstep(0.05, 1.45, aboveWater)) * step(-2.5, aboveWater) * smoothstep(0.55, 0.88, Ngeom.y);
+                albedo = mix(albedo, vec3(0.68, 0.59, 0.42) * (0.88 + 0.24 * nPatch), beach * 0.78);
+                rough  = mix(rough, 0.72, beach * 0.65);
+            }
+            float wet = (1.0 - smoothstep(-0.15, 0.75, aboveWater)) * step(-2.5, aboveWater);
+            albedo *= (1.0 - 0.42 * wet);
+            rough = mix(rough, 0.12, wet * 0.85);
         }
 
-        vec3 T = normalize(cross(vec3(0, 0, 1), Ngeom));
-        vec3 B = cross(Ngeom, T);
-        N = normalize(T * nTS.x + B * nTS.y + Ngeom * nTS.z);
-        float sparkle = blueNoise3DMicro(vWorldPos, 30.0);
-        albedo = clamp(albedo + sparkle * 0.035, 0.0, 1.0);
-        rough  = clamp(rough - sparkle * 0.16, 0.08, 0.99);
+        float sparkle = blueNoise3DMicro(vWorldPos, 32.0);
+        albedo = clamp(albedo + sparkle * 0.028, 0.0, 1.0);
+        rough  = clamp(rough - sparkle * 0.14, 0.08, 0.99);
         shadow = sampleShadowPCF(vWorldPos, Ngeom, L);
     } else if (mode == 1) {
-        // 3D Biplanar Fractured Rock / Metallic Ore / Luminous Vein Boulder
+        // 3D Biplanar Fractured Rock / Metallic Ore / Luminous Vein Boulder w/ Dual-Scale Micro Detail
         float ch7;
-        decodeBiplanar(matSlot, vWorldPos, Ngeom, 0.44, albedo, N, rough, met, ch7);
+        decodeBiplanar(matSlot, vWorldPos, Ngeom, 0.38, albedo, N, rough, met, ch7);
+        vec3 am, nm; float rm, mm, hm;
+        decodeBiplanar(matSlot, vWorldPos, Ngeom, 1.35, am, nm, rm, mm, hm);
+        albedo *= clamp(0.78 + 0.44 * dot(am, vec3(0.333)), 0.72, 1.28);
+        N = normalize(mix(N, nm, 0.38));
         float spk = blueNoise3DMicro(vWorldPos, 38.0);
-        albedo = clamp(albedo + spk * 0.05, 0.0, 1.0);
-        rough  = clamp(rough - abs(spk) * 0.22, 0.10, 0.98);
+        albedo = clamp(albedo + spk * 0.04, 0.0, 1.0);
+        rough  = clamp(rough - abs(spk) * 0.18, 0.12, 0.98);
         if (emissBoost > 0.05) emiss = ch7 * emissBoost;
         shadow = sampleShadowPCF(vWorldPos, Ngeom, L);
     } else if (mode == 4) {
