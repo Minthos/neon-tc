@@ -858,6 +858,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 8; ++i) {
             uint64_t sd = 0x10001ull + uint64_t(i) * 7919ull;
             auto mg = univ::generate_rock_mineral_genome(sd, rockFams[i]);
+            if (i == 0) { mg.colA[0]=0.62f; mg.colA[1]=0.48f; mg.colA[2]=0.44f; mg.colB[0]=0.44f; mg.colB[1]=0.37f; mg.colB[2]=0.35f; mg.colC[0]=0.14f; mg.colC[1]=0.12f; mg.colC[2]=0.12f; }
+            if (i == 2) { mg.colA[0]=0.62f; mg.colA[1]=0.26f; mg.colA[2]=0.13f; mg.colB[0]=0.36f; mg.colB[1]=0.14f; mg.colB[2]=0.07f; mg.colC[0]=0.82f; mg.colC[1]=0.52f; mg.colC[2]=0.28f; }
             if (i == 3) { mg.colC[0]=0.96f; mg.colC[1]=0.78f; mg.colC[2]=0.22f; mg.pbr[3]=0.95f; mg.flags=2u; }
             if (i == 4) { mg.colC[0]=0.12f; mg.colC[1]=0.78f; mg.colC[2]=0.56f; mg.pbr[3]=0.65f; mg.flags=2u; }
             if (i == 5) { mg.colC[0]=0.72f; mg.colC[1]=0.26f; mg.colC[2]=0.98f; mg.colC[3]=0.90f; mg.flags=3u; }

@@ -20,8 +20,11 @@
 namespace univ {
 
 // -----------------------------------------------------------------------------
-// GPU Compute Shader 1A: Unified Parametric Surface Material Synthesizer
-//   Handles ALL 10 MaterialFamily archetypes continuously via MaterialGenomeGPU UBO
+// GPU Compute Shader 1A: Photogrammetry-Grade Procedural Surface Synthesizer
+//   Uses C2 quintic tileable Gradient Perlin noise, exact-edge 2-pass Voronoi,
+//   multi-layer physical micro-element scattering (pebbles, pine needles,
+//   vesicles, birch lenticels), non-periodic geological stratigraphy, and
+//   conchoidal fracture math — ZERO axis-aligned square value-noise pillows!
 // -----------------------------------------------------------------------------
 inline const char* SHADER_UNIV_MAT_PASS1 = R"GLSL(
 #version 460
@@ -58,74 +61,143 @@ vec2 hash22p(ivec2 p, ivec2 per, uint s) {
     return vec2(float(x & 0xFFFFu), float(y & 0xFFFFu)) / 65535.0;
 }
 
-float valueNoiseTile(vec2 uv, ivec2 per, uint s) {
+vec4 hash42p(ivec2 p, ivec2 per, uint s) {
+    vec2 a = hash22p(p, per, s);
+    vec2 b = hash22p(p, per, s ^ 0x9E3779B9u);
+    return vec4(a, b);
+}
+
+// True C2 Quintic Tileable 2D Gradient Perlin Noise in [0, 1] — ZERO square grid pillows!
+float gradNoiseTile(vec2 uv, ivec2 per, uint s) {
+    per = max(per, ivec2(2));
     vec2 g = uv * vec2(per);
     ivec2 i = ivec2(floor(g));
     vec2 f = fract(g);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    float a = hash22p(i + ivec2(0,0), per, s).x;
-    float b = hash22p(i + ivec2(1,0), per, s).x;
-    float c = hash22p(i + ivec2(0,1), per, s).x;
-    float d = hash22p(i + ivec2(1,1), per, s).x;
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+    vec2 g00 = hash22p(i + ivec2(0,0), per, s);
+    vec2 g10 = hash22p(i + ivec2(1,0), per, s);
+    vec2 g01 = hash22p(i + ivec2(0,1), per, s);
+    vec2 g11 = hash22p(i + ivec2(1,1), per, s);
+    float a00 = g00.x * 6.2831853, a10 = g10.x * 6.2831853;
+    float a01 = g01.x * 6.2831853, a11 = g11.x * 6.2831853;
+    float d00 = dot(vec2(cos(a00), sin(a00)), f - vec2(0.0, 0.0));
+    float d10 = dot(vec2(cos(a10), sin(a10)), f - vec2(1.0, 0.0));
+    float d01 = dot(vec2(cos(a01), sin(a01)), f - vec2(0.0, 1.0));
+    float d11 = dot(vec2(cos(a11), sin(a11)), f - vec2(1.0, 1.0));
+    float v = mix(mix(d00, d10, u.x), mix(d01, d11, u.x), u.y);
+    return clamp(v * 0.72 + 0.5, 0.0, 1.0);
 }
 
 float fbmTile(vec2 uv, ivec2 basePer, int oct, uint s) {
     float v = 0.0, a = 0.5, norm = 0.0;
     ivec2 per = max(basePer, ivec2(2));
     for (int o = 0; o < oct; ++o) {
-        v += a * valueNoiseTile(uv, per, s + uint(o) * 19u);
+        vec2 sh = vec2(float(o) * 0.173, float(o) * 0.319);
+        v += a * gradNoiseTile(fract(uv + sh), per, s + uint(o) * 29u);
         norm += a;
         per *= 2;
-        a *= 0.5;
+        a *= 0.52;
     }
     return v / max(norm, 1e-5);
 }
 
-// Tileable ridged multifractal fBM for sharp rock fractures, cliff strata, ice shear & bark fibers
+// Sharp gradient-based multifractal ridges for real angular rock cleavage & ice shear
 float ridgedTile(vec2 uv, ivec2 basePer, int oct, uint s) {
     float v = 0.0, a = 0.5, norm = 0.0, w = 1.0;
     ivec2 per = max(basePer, ivec2(2));
     for (int o = 0; o < oct; ++o) {
-        float n = 1.0 - abs(valueNoiseTile(uv, per, s + uint(o) * 31u) * 2.0 - 1.0);
+        vec2 sh = vec2(float(o) * 0.231, float(o) * 0.147);
+        float n = 1.0 - abs(gradNoiseTile(fract(uv + sh), per, s + uint(o) * 37u) * 2.0 - 1.0);
         n = n * n * w;
-        w = clamp(n * 1.7, 0.25, 1.0);
+        w = clamp(n * 1.85, 0.22, 1.0);
         v += a * n;
         norm += a;
         per *= 2;
-        a *= 0.5;
+        a *= 0.50;
     }
     return v / max(norm, 1e-5);
 }
 
-// Tileable Voronoi returning vec4(f1, f2-f1, cellId, facetSlope)
-vec4 voronoiTile(vec2 uv, ivec2 per, uint s) {
+// True 2-pass Inigo Quilez Exact-Edge Distance Voronoi (uniform physical crack width!)
+// Returns vec4(f1, exactEdgeDist, cellId, tiltedFacetHeight)
+vec4 voronoiExactTile(vec2 uv, ivec2 per, uint s) {
     per = max(per, ivec2(2));
     vec2 g = uv * vec2(per);
     ivec2 ip = ivec2(floor(g));
     vec2 fp = fract(g);
-    float d1 = 1e9, d2 = 1e9, cid = 0.0;
-    vec2 bestD = vec2(0.0);
+
+    ivec2 mb = ivec2(0);
+    vec2 mr = vec2(0.0);
+    float md = 1e9;
+    float cid = 0.0;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
-            ivec2 cell = ip + ivec2(dx, dy);
-            vec2 rnd = hash22p(cell, per, s);
-            vec2 diff = vec2(dx, dy) + (0.12 + 0.76 * rnd) - fp;
-            float d = dot(diff, diff);
-            if (d < d1) {
-                d2 = d1; d1 = d;
-                cid = rnd.x * 0.618 + rnd.y * 0.382;
-                bestD = diff;
-            } else if (d < d2) {
-                d2 = d;
+            ivec2 b = ivec2(dx, dy);
+            vec2 rnd = hash22p(ip + b, per, s);
+            vec2 r = vec2(b) + (0.10 + 0.80 * rnd) - fp;
+            float d = dot(r, r);
+            if (d < md) {
+                md = d; mr = r; mb = b;
+                cid = rnd.x * 0.61803 + rnd.y * 0.38197;
             }
         }
     }
-    float f1 = sqrt(d1);
-    float edge = sqrt(d2) - f1;
+    float edgeD = 1e9;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 b = mb + ivec2(dx, dy);
+            vec2 rnd = hash22p(ip + b, per, s);
+            vec2 r = vec2(b) + (0.10 + 0.80 * rnd) - fp;
+            vec2 diff = r - mr;
+            float l2 = dot(diff, diff);
+            if (l2 > 1e-5) {
+                edgeD = min(edgeD, dot(0.5 * (mr + r), normalize(diff)));
+            }
+        }
+    }
     float ang = cid * 6.2831853;
-    float facet = clamp(0.5 + 0.5 * dot(bestD, vec2(cos(ang), sin(ang))), 0.0, 1.0);
-    return vec4(f1, edge, cid, facet);
+    float tilt = clamp(0.5 + 0.48 * dot(mr, vec2(cos(ang), sin(ang))), 0.0, 1.0);
+    return vec4(sqrt(md), max(0.0, edgeD), cid, tilt);
+}
+
+// Tileable Physical Element Scatterer (3D rounded pebbles, pine needles, twigs, birch lenticels, crystals!)
+// Returns vec4(height, mask, elemRand, localU)
+vec4 scatterShapesTile(vec2 uv, ivec2 per, float prob, float radX, float radY, float rotSpan, uint s) {
+    per = max(per, ivec2(2));
+    vec2 g = uv * vec2(per);
+    ivec2 ip = ivec2(floor(g));
+    vec2 fp = fract(g);
+    float bestH = 0.0, bestM = 0.0, bestId = 0.0, bestU = 0.5;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec2 cell = ip + ivec2(dx, dy);
+            vec4 h1 = hash42p(cell, per, s);
+            vec4 h2 = hash42p(cell, per, s + 771u);
+            if (h1.z > prob) continue;
+            vec2 ctr = vec2(dx, dy) + 0.15 + 0.70 * h1.xy;
+            vec2 d = fp - ctr;
+            float ang = (h1.w - 0.5) * rotSpan;
+            float ca = cos(ang), sa = sin(ang);
+            vec2 lp = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
+            float scl = 0.65 + 0.60 * h2.x;
+            vec2 q = lp / (vec2(radX, radY) * scl);
+            // Slight organic asymmetry so pebbles/flakes aren't perfect geometric ovals
+            q.x *= (1.0 + 0.18 * sin(q.y * 3.1 + h2.y * 6.28));
+            float r2 = dot(q, q);
+            if (r2 < 1.0) {
+                float dom = sqrt(max(0.0, 1.0 - r2));
+                float h = dom * (0.65 + 0.35 * h2.z);
+                if (h > bestH) {
+                    bestH = h;
+                    bestM = smoothstep(1.0, 0.72, sqrt(r2));
+                    bestId = h2.w;
+                    bestU = clamp(q.x * 0.5 + 0.5, 0.0, 1.0);
+                }
+            }
+        }
+    }
+    return vec4(bestH, bestM, bestId, bestU);
 }
 
 ivec2 anisoPer(float f, float ay) {
@@ -159,268 +231,456 @@ void main() {
     float nStr = G.micro.z;
 
     if (G.family == 0u) {
-        // MFAM_ROCK_CRYSTAL: Monolithic fractured alpine granite / diorite / gneiss
-        // Directional tectonic ridge planes + sparse natural shear fissures (NO uniform polygon cobbles!)
-        vec2 wOff = vec2(fbmTile(uv, ivec2(4, 4), 4, s + 9u) - 0.5,
-                         fbmTile(uv, ivec2(4, 4), 4, s + 13u) - 0.5) * 0.12;
-        vec2 wuv  = fract(uv + wOff);
-        float rdg1 = ridgedTile(wuv, ivec2(4, 5), 4, s + 7u);
-        float rdg2 = ridgedTile(fract(uv - wOff * 0.65), ivec2(9, 7), 4, s + 8u);
-        float mac  = fbmTile(uv, ivec2(5, 5), 4, s + 10u);
-        float med  = fbmTile(wuv, ivec2(14, 14), 4, s + 11u);
-        vec4 vBlk  = voronoiTile(wuv, anisoPer(max(3.0, G.scales.x * 0.42), clamp(ay, 0.5, 1.8)), s + 1u);
-        vec4 vMin  = voronoiTile(uv, anisoPer(G.scales.z * 0.80, 1.0), s + 3u);
+        // MFAM_ROCK_CRYSTAL: Bold Chiseled Quarry Granite / Alpine Gneiss (ZERO flat plaster look!)
+        // Strong multi-scale angular rock facets + coarse interlocking feldspar/quartz/biotite crystals!
+        vec2 w1 = vec2(fbmTile(uv, ivec2(3, 3), 4, s + 9u) - 0.5,
+                       fbmTile(uv, ivec2(3, 3), 4, s + 13u) - 0.5) * 0.16;
+        vec2 w2 = vec2(fbmTile(fract(uv + w1), ivec2(7, 7), 3, s + 15u) - 0.5,
+                       fbmTile(fract(uv + w1), ivec2(7, 7), 3, s + 17u) - 0.5) * 0.05;
+        vec2 wuv = fract(uv + w1 + w2);
 
-        // Sparse shear fractures ONLY where tectonic stress mask is high (natural jagged rock splits!)
-        float stress  = smoothstep(0.42, 0.72, mac);
-        float crack1  = (1.0 - smoothstep(0.005, 0.048, vBlk.y)) * stress;
-        float shear   = smoothstep(0.76, 0.96, 1.0 - rdg1) * 0.75;
-        float crev    = clamp(max(crack1, shear), 0.0, 1.0);
-        float facet   = clamp(0.45 * rdg1 + 0.35 * rdg2 + 0.20 * vBlk.w, 0.0, 1.0);
-        float edgeWear = smoothstep(0.68, 0.92, rdg1) * (1.0 - crev);
+        // Dramatic chiseled angular rock planes (sharp fractured cliffs, NOT smooth stucco!)
+        float rdgA = ridgedTile(wuv, ivec2(4, 3), 5, s + 7u);
+        float rdgB = ridgedTile(fract(uv - w1 * 0.7), ivec2(8, 10), 4, s + 8u);
+        vec4 vChip = voronoiExactTile(wuv, ivec2(6, 6), s + 2u);
+        float mac  = fbmTile(uv, ivec2(4, 4), 4, s + 10u);
+        float grit = fbmTile(uv, ivec2(48, 48), 3, s + 11u);
 
-        // Natural coarse-to-fine granite/gneiss mineral composition (quartz, feldspar, dark biotite)
-        float mSel = fract(vMin.z * 3.71 + med * 1.45);
-        vec3 rockBase = mix(cA, cB, clamp(mac * 0.48 + rdg1 * 0.34 + vBlk.z * 0.18, 0.0, 1.0));
-        vec3 grainCol = (mSel < 0.62) ? rockBase
-                      : ((mSel < 0.84) ? mix(rockBase, cB * 1.20, 0.40) : mix(rockBase, cC * 0.82, 0.45));
-        albedo = grainCol * (0.72 + 0.46 * facet);
-        albedo = mix(albedo, albedo * 1.18 + vec3(0.03), edgeWear * 0.42);
-        albedo = mix(albedo, cC * 0.34, crev * 0.68);
-        albedo += (bn1 - 0.5) * 0.025;
+        // Chiseled fracture steps + ragged deep rock seams (only along steep ridge valleys!)
+        float chiseled = clamp(0.46 * rdgA + 0.30 * rdgB + 0.24 * vChip.w, 0.0, 1.0);
+        float seam = smoothstep(0.74, 0.96, 1.0 - rdgA) * smoothstep(0.35, 0.72, mac);
 
-        height = clamp(0.18 + 0.40 * rdg1 + 0.24 * rdg2 + 0.14 * med + 0.06 * vMin.w
-                       - 0.32 * crack1 - 0.24 * shear, 0.0, 1.0);
-        float isMica = step(0.86, mSel) * (1.0 - crev);
-        rough = clamp(roughBase - roughVar * isMica * G.veins.w + 0.20 * crev - 0.08 * edgeWear + (bn2 - 0.5) * 0.05, 0.24, 0.97);
-        met = mix(metBase, metVein, isMica);
-        nStr *= 1.45;
+        // Clearly readable coarse 3-mineral granite/gneiss crystalline matrix:
+        //   pink/warm feldspar + bright translucent quartz + dark reflective biotite mica flecks!
+        vec4 vCrys1 = voronoiExactTile(uv, ivec2(28, 28), s + 3u);
+        vec4 vCrys2 = voronoiExactTile(uv, ivec2(54, 54), s + 4u);
+        float isFeldspar = smoothstep(0.42, 0.76, vCrys1.z);
+        float isQuartz   = step(0.76, vCrys1.z);
+        float isBiotite  = step(0.74, vCrys2.z) * smoothstep(0.48, 0.14, vCrys2.x);
+        float ironStain  = smoothstep(0.58, 0.88, fbmTile(fract(uv + w1 * 0.5), ivec2(5, 5), 3, s + 19u));
+
+        vec3 baseRock = mix(cB * 0.82, cA * 1.08, clamp(mac * 0.45 + isFeldspar * 0.40 + rdgA * 0.15, 0.0, 1.0));
+        vec3 col = mix(baseRock, mix(cA, vec3(0.84, 0.82, 0.78), 0.52), isQuartz * 0.62);
+        col = mix(col, cC * 0.42, isBiotite * 0.85);
+        col = mix(col, col * vec3(1.14, 0.95, 0.82), ironStain * 0.38);
+        col *= (0.76 + 0.42 * chiseled) * (0.88 + 0.24 * grit);
+        col = mix(col, cC * 0.26, seam * 0.75);
+        albedo = col + (bn1 - 0.5) * 0.018;
+
+        height = clamp(0.14 + 0.42 * rdgA + 0.24 * rdgB + 0.14 * vChip.w + 0.06 * grit
+                       + 0.04 * (1.0 - isBiotite) - 0.36 * seam, 0.0, 1.0);
+        rough = clamp(roughBase - roughVar * isQuartz * 0.60 - 0.30 * isBiotite + 0.22 * seam
+                      + 0.08 * (1.0 - grit) + (bn2 - 0.5) * 0.04, 0.14, 0.96);
+        met = mix(metBase, metVein, isBiotite * 0.78);
+        nStr *= 1.85;
     } else if (G.family == 1u) {
-        // MFAM_ROCK_FRACTURE: Angular columnar volcanic basalt / stepped dark cliff blocks + vesicles
-        vec2 wOff = vec2(fbmTile(uv, ivec2(5, 5), 4, s + 24u) - 0.5,
-                         fbmTile(uv, ivec2(5, 5), 4, s + 25u) - 0.5) * 0.09;
-        vec2 wuv  = fract(uv + wOff);
-        vec4 v1 = voronoiTile(wuv, anisoPer(max(3.0, G.scales.x * 0.52), ay), s + 21u);
-        vec4 v2 = voronoiTile(fract(uv + wOff * 0.4), anisoPer(G.scales.y * 0.70, ay), s + 22u);
-        vec4 vP = voronoiTile(uv, ivec2(76, 76), s + 23u);
-        float rdg = ridgedTile(wuv, ivec2(5, 5), 4, s + 26u);
-        float mac = fbmTile(uv, ivec2(4, 4), 3, s + 27u);
-        float stepFace = floor(v1.z * 4.0) / 4.0;
+        // MFAM_ROCK_FRACTURE: Rugged Volcanic Basalt / Fractured Dark Cliff Rock + Lava Vesicles!
+        // Dominated by angular ridged volcanic cleavage & spalled rock steps (NO cobblestone net!)
+        vec2 w1 = vec2(fbmTile(uv, ivec2(3, 3), 4, s + 24u) - 0.5,
+                       fbmTile(uv, ivec2(3, 3), 4, s + 25u) - 0.5) * 0.14;
+        vec2 wuv = fract(uv + w1);
+        float rdg1 = ridgedTile(wuv, ivec2(4, 5), 5, s + 26u);
+        float rdg2 = ridgedTile(fract(uv - w1 * 0.65), ivec2(9, 8), 4, s + 21u);
+        vec4 vFault = voronoiExactTile(wuv, ivec2(4, 4), s + 22u);
+        float mac = fbmTile(uv, ivec2(4, 4), 4, s + 27u);
+        float fine = fbmTile(uv, ivec2(52, 52), 3, s + 28u);
 
-        // Clustered fracture joints instead of uniform cobble grid!
-        float fMask = smoothstep(0.28, 0.68, mac);
-        float crack = (1.0 - smoothstep(0.006, 0.062, v1.y)) * G.structure.z * (0.45 + 0.55 * fMask);
-        float subCr = (1.0 - smoothstep(0.005, 0.042, v2.y)) * G.structure.z * 0.45 * fMask;
-        float bevel = smoothstep(0.04, 0.12, v1.y) * (1.0 - smoothstep(0.12, 0.24, v1.y)) * (0.45 + 0.55 * fMask);
-        float vesic = (1.0 - smoothstep(0.07, 0.21, vP.x)) * G.structure.w * 0.72;
+        // Authentic volcanic gas vesicles (crisp dark bubble pits of varying diameters!)
+        vec4 ves1 = scatterShapesTile(uv, ivec2(18, 18), 0.42 * max(0.35, G.structure.w), 0.20, 0.17, 6.28, s + 23u);
+        vec4 ves2 = scatterShapesTile(uv, ivec2(38, 38), 0.48 * max(0.35, G.structure.w), 0.18, 0.16, 6.28, s + 29u);
+        float vesPit = clamp(max(ves1.x, ves2.x * 0.80), 0.0, 1.0) * max(0.45, G.structure.w);
 
-        vec3 rock = mix(cA, cB, clamp(stepFace * 0.48 + rdg * 0.40 + mac * 0.12, 0.0, 1.0));
-        rock *= (0.76 + 0.42 * (0.55 * rdg + 0.45 * v1.w));
-        rock = mix(rock, rock * 1.26 + vec3(0.025), bevel * 0.48);
-        albedo = mix(rock, cC * 0.38, clamp(0.75 * crack + 0.28 * subCr, 0.0, 0.90));
-        albedo *= (1.0 - 0.36 * vesic);
-        albedo += (bn1 - 0.5) * 0.024;
+        // Stepped angular basalt fractures (ONLY sparse fault cracks where mac > 0.56!)
+        float faultMask = smoothstep(0.52, 0.82, mac);
+        float crack = (1.0 - smoothstep(0.004, 0.030, vFault.y)) * G.structure.z * faultMask;
+        float shear = smoothstep(0.78, 0.97, 1.0 - rdg1) * 0.80;
+        float crev  = clamp(max(crack, shear), 0.0, 1.0);
+        float stepFace = floor(clamp(0.6 * rdg1 + 0.4 * vFault.z, 0.0, 0.99) * 5.0) / 5.0;
 
-        height = clamp(0.16 + 0.32 * (0.4 + 0.6 * stepFace) * smoothstep(0.0, 0.08, v1.y)
-                       + 0.28 * rdg + 0.16 * v1.w + 0.08 * v2.w
-                       - 0.44 * crack - 0.18 * subCr - 0.20 * vesic, 0.0, 1.0);
-        rough = clamp(roughBase + 0.24 * crack + 0.14 * vesic - roughVar * bevel - 0.08 * rdg + (bn2 - 0.5) * 0.05, 0.24, 0.97);
+        vec3 rock = mix(cA * 0.82, cB * 1.05, clamp(stepFace * 0.45 + rdg1 * 0.35 + fine * 0.20, 0.0, 1.0));
+        rock *= (0.76 + 0.42 * (0.60 * rdg1 + 0.40 * rdg2));
+        // Subtle warm volcanic ash/dust settled inside fractures
+        rock = mix(rock, mix(cC * 0.55, vec3(0.24, 0.22, 0.20), 0.42), crev * 0.72);
+        rock *= (1.0 - 0.62 * vesPit);
+        albedo = rock + (bn1 - 0.5) * 0.016;
+
+        height = clamp(0.16 + 0.40 * rdg1 + 0.24 * rdg2 + 0.12 * stepFace + 0.08 * fine
+                       - 0.40 * crack - 0.24 * shear - 0.36 * vesPit, 0.0, 1.0);
+        rough = clamp(roughBase + 0.20 * crev + 0.18 * vesPit - 0.10 * rdg1 + (bn2 - 0.5) * 0.04, 0.24, 0.97);
         met = metBase;
-        nStr *= 1.45;
+        nStr *= 1.85;
     } else if (G.family == 2u) {
-        // MFAM_ROCK_STRATIFIED: Chiseled cross-bedded sandstone, weathered limestone & fractured slate!
-        float w1 = fbmTile(uv, ivec2(4, 4), 4, s + 31u);
-        float w2 = fbmTile(uv, ivec2(12, 12), 4, s + 32u);
-        float warpY = G.structure.y * 0.70 * (w1 - 0.5) + G.structure.y * 0.25 * (w2 - 0.5);
-        float yS = fract(uv.y + warpY);
-        float freq = max(3.0, round(G.structure.x * 1.1));
+        // MFAM_ROCK_STRATIFIED: Real Non-Periodic Sedimentary Sandstone / Limestone / Banded Slate!
+        // Uses a multi-scale warped 1D geological stratigraphy profile (NOT periodic sine zebra stripes!)
+        float wMacro = fbmTile(uv, ivec2(3, 3), 4, s + 31u);
+        float wMed   = fbmTile(uv, ivec2(9, 9), 4, s + 32u);
+        float wX     = fbmTile(uv, ivec2(6, 4), 3, s + 39u);
+        float warpY  = G.structure.y * 0.48 * (wMacro - 0.5) + G.structure.y * 0.18 * (wMed - 0.5);
+        float yS     = fract(uv.y + warpY);
 
-        // Asymmetric terraced rock beds: crisp overhanging cap-lips + deeply recessed shale seams!
-        float phase1 = yS * 6.2831853 * freq + (w1 - 0.5) * 2.2;
-        float bedA   = 0.5 + 0.5 * sin(phase1 + 0.45 * sin(phase1));
-        float bedLip = smoothstep(0.20, 0.85, bedA);
-        float seam   = exp(-pow((bedA - 0.08) / 0.11, 2.0));
-        float fineBed = 0.5 + 0.5 * sin(yS * 6.2831853 * freq * 3.0 + w2 * 3.0);
-        float bandId  = valueNoiseTile(vec2(0.35, yS), ivec2(2, max(6, int(freq * 2.0))), s + 35u);
+        // Non-periodic multi-thickness sedimentary bedding strata (thick sandstone cap beds + thin recessed shale!)
+        int nBeds = max(8, int(round(G.structure.x * 2.2)));
+        float strataMacro = fbmTile(vec2(0.17, yS), ivec2(2, nBeds), 4, s + 35u);
+        float strataFine  = fbmTile(vec2(0.63, yS), ivec2(2, nBeds * 3), 3, s + 36u);
+        // Cross-bedding diagonal aeolian laminations inside thick sandstone beds
+        float crossBed = gradNoiseTile(vec2(uv.x * 0.35 + yS * 1.4, yS), ivec2(4, nBeds * 2), s + 38u);
+        // Crisp recessed horizontal bedding partings (sharp dark shale seams where strataMacro crosses thresholds)
+        float bedQuant = floor(strataMacro * 5.0) / 5.0;
+        float bedFrac  = fract(strataMacro * 5.0);
+        float parting  = exp(-pow(min(bedFrac, 1.0 - bedFrac) / 0.065, 2.0));
+        float ledgeH   = smoothstep(0.05, 0.22, bedFrac) * (0.45 + 0.55 * bedQuant);
 
-        // Jagged vertical & diagonal tectonic fracture joints breaking up the horizontal beds!
-        vec2 jUV = fract(uv + vec2((w2 - 0.5) * 0.05, warpY * 0.6));
-        vec4 vBlk = voronoiTile(jUV, ivec2(max(3, int(round(G.scales.x * 0.55))), max(4, int(round(freq * 0.85)))), s + 34u);
-        float joint = (1.0 - smoothstep(0.008, 0.075, vBlk.y)) * max(0.45, G.structure.z);
-        float chiseled = ridgedTile(jUV, ivec2(8, 12), 4, s + 36u);
-        float grit = fbmTile(uv, ivec2(48, 48), 3, s + 37u);
+        // Jagged vertical & stepped tectonic joint fractures breaking the beds into real rock blocks!
+        vec2 jUV = fract(uv + vec2((wX - 0.5) * 0.055, warpY * 0.55));
+        vec4 vJoint = voronoiExactTile(jUV, ivec2(max(3, int(round(G.scales.x * 0.48))), max(4, nBeds / 3)), s + 34u);
+        float joint = (1.0 - smoothstep(0.004, 0.032, vJoint.y)) * max(0.45, G.structure.z) * smoothstep(0.28, 0.72, wMacro);
+        float spall = ridgedTile(jUV, ivec2(7, 14), 4, s + 37u);
+        float sandGrit = fbmTile(uv, ivec2(52, 52), 3, s + 40u);
 
-        // Realistic sedimentary mineral banding (ochre, iron oxide, weathered shale)
-        vec3 bandCol = mix(cB, cA, clamp(0.20 + 0.52 * bedLip + 0.28 * bandId, 0.0, 1.0));
-        bandCol = mix(bandCol, cC, smoothstep(0.62, 0.92, bandId * 0.65 + fineBed * 0.35) * 0.55);
-        bandCol *= (0.76 + 0.34 * vBlk.w) * (0.86 + 0.24 * grit);
-        bandCol *= (1.0 - 0.48 * seam - 0.42 * joint);
-        albedo = bandCol + (bn1 - 0.5) * 0.032;
+        // Rich sedimentary mineral color variation (iron-oxide bands, warm ochre beds, dark shale seams)
+        vec3 bedCol = mix(cB, cA, clamp(0.15 + 0.62 * bedQuant + 0.23 * strataFine, 0.0, 1.0));
+        bedCol = mix(bedCol, cC, smoothstep(0.58, 0.88, strataFine * 0.55 + crossBed * 0.45) * 0.55);
+        bedCol *= (0.82 + 0.28 * vJoint.w) * (0.88 + 0.22 * sandGrit);
+        bedCol *= (1.0 - 0.52 * parting - 0.45 * joint);
+        albedo = bedCol + (bn1 - 0.5) * 0.022;
 
-        height = clamp(0.22 + 0.34 * bedLip + 0.12 * fineBed + 0.18 * chiseled + 0.14 * vBlk.w
-                       - 0.34 * seam - 0.34 * joint + 0.06 * grit, 0.0, 1.0);
-        rough = clamp(roughBase + 0.16 * seam + 0.18 * joint - 0.10 * bedLip + (bn2 - 0.5) * 0.05, 0.38, 0.98);
-        met = mix(metBase, metVein, smoothstep(0.84, 0.96, fineBed) * 0.35);
-        nStr *= 1.45;
+        height = clamp(0.18 + 0.34 * ledgeH + 0.14 * strataFine + 0.16 * spall + 0.12 * vJoint.w
+                       + 0.06 * sandGrit - 0.38 * parting - 0.36 * joint, 0.0, 1.0);
+        rough = clamp(roughBase + 0.18 * parting + 0.20 * joint - 0.08 * ledgeH + (bn2 - 0.5) * 0.04, 0.38, 0.98);
+        met = mix(metBase, metVein, smoothstep(0.84, 0.96, strataFine) * 0.35);
+        nStr *= 1.15;
     } else if (G.family == 3u) {
-        // MFAM_MINERAL_ORE: Monolithic fractured bedrock split by blazing branching mineral veins!
-        vec2 wOff = vec2(fbmTile(uv, ivec2(4, 4), 4, s + 43u) - 0.5,
-                         fbmTile(uv, ivec2(4, 4), 4, s + 44u) - 0.5) * 0.13;
-        vec2 wuv = fract(uv + wOff);
-        float hostRdg = ridgedTile(wuv, ivec2(5, 5), 4, s + 41u);
-        vec4  vCry    = voronoiTile(uv, anisoPer(max(12.0, G.scales.y * 0.95), 1.0), s + 42u);
-        float rdgV1   = ridgedTile(wuv, ivec2(max(3, int(round(G.veins.x))), max(3, int(round(G.veins.x)))), 4, s + 45u);
-        float rdgV2   = ridgedTile(fract(uv - wOff * 0.7), ivec2(max(5, int(round(G.veins.x * 1.6))), max(5, int(round(G.veins.x * 1.6)))), 3, s + 46u);
-        float veinThr = 0.72 - clamp(G.veins.z, 0.15, 0.65) * 0.26;
-        float veinCore = max(smoothstep(veinThr, 0.94, rdgV1), smoothstep(veinThr + 0.08, 0.96, rdgV2) * 0.85);
-        float veinHalo = smoothstep(veinThr - 0.14, veinThr + 0.04, rdgV1) * (1.0 - veinCore);
-        float ore = clamp(veinCore, 0.0, 1.0);
+        // MFAM_MINERAL_ORE: Dark Fractured Host Stone Cut by Sharp Crystalline / Metallic Ore Veins!
+        vec2 w1 = vec2(fbmTile(uv, ivec2(4, 4), 4, s + 43u) - 0.5,
+                       fbmTile(uv, ivec2(4, 4), 4, s + 44u) - 0.5) * 0.14;
+        vec2 wuv = fract(uv + w1);
+        vec4 vHost = voronoiExactTile(wuv, ivec2(5, 5), s + 41u);
+        float hostRdg = ridgedTile(wuv, ivec2(6, 6), 4, s + 47u);
+        float fineR   = fbmTile(uv, ivec2(40, 40), 3, s + 48u);
 
-        float mac = fbmTile(uv, ivec2(6, 6), 4, s + 47u);
-        vec3 hostCol = mix(cA, cB, mac * 0.55 + hostRdg * 0.45) * (0.72 + 0.42 * hostRdg);
-        hostCol = mix(hostCol, hostCol * 0.55, veinHalo * 0.70);
-        vec3 oreCol  = cC * (0.78 + 0.62 * vCry.w);
-        albedo = mix(hostCol, oreCol, ore) + (bn1 - 0.5) * 0.026;
+        // Crisp branching hydrothermal quartz/ore fissures + embedded faceted crystal clusters!
+        int vf = max(3, int(round(G.veins.x)));
+        float vPath1 = ridgedTile(wuv, ivec2(vf, vf), 4, s + 45u);
+        float vPath2 = ridgedTile(fract(uv - w1 * 0.65), ivec2(vf * 2, vf * 2), 3, s + 46u);
+        float vEdge  = 1.0 - smoothstep(0.005, 0.045, vHost.y);
+        float thr    = 0.78 - clamp(G.veins.z, 0.15, 0.65) * 0.22;
+        float oreVein = max(smoothstep(thr, 0.94, vPath1), max(smoothstep(thr + 0.06, 0.96, vPath2) * 0.80, vEdge * smoothstep(0.55, 0.85, vHost.z)));
+        float selvage = smoothstep(thr - 0.14, thr + 0.02, vPath1) * (1.0 - oreVein);
 
-        height = clamp(mix(0.24 + 0.42 * hostRdg, 0.64 + 0.36 * vCry.w, ore), 0.0, 1.0);
-        rough  = clamp(mix(roughBase, 0.12 + 0.18 * (1.0 - vCry.w), ore) + (bn2 - 0.5) * 0.04, 0.10, 0.96);
+        vec4 vCry = voronoiExactTile(uv, ivec2(24, 24), s + 42u);
+        float ore = clamp(oreVein, 0.0, 1.0);
+
+        vec3 hostCol = mix(cA, cB, clamp(vHost.z * 0.45 + hostRdg * 0.40 + fineR * 0.15, 0.0, 1.0)) * (0.76 + 0.36 * vHost.w);
+        hostCol = mix(hostCol, hostCol * 0.48, selvage * 0.75);
+        vec3 oreCol  = cC * (0.65 + 0.72 * vCry.w);
+        albedo = mix(hostCol, oreCol, ore) + (bn1 - 0.5) * 0.020;
+
+        height = clamp(mix(0.20 + 0.34 * hostRdg + 0.16 * vHost.w + 0.06 * fineR,
+                           0.62 + 0.38 * vCry.w, ore), 0.0, 1.0);
+        rough  = clamp(mix(roughBase, 0.10 + 0.18 * (1.0 - vCry.w), ore) + (bn2 - 0.5) * 0.04, 0.08, 0.96);
         met    = mix(metBase, metVein, ore);
         if ((G.flags & 1u) != 0u) emissive = ore * G.colC.w;
-        nStr *= 1.35;
+        nStr *= 1.15;
     } else if (G.family == 4u) {
-        // MFAM_SOIL_ORGANIC: Rich humus soil crumbs, weathered pebbles, pine/twig litter & plush moss!
-        float macro = fbmTile(uv, ivec2(5, 5), 4, s + 51u);
-        float midN  = fbmTile(uv, ivec2(16, 16), 4, s + 54u);
-        float fineN = fbmTile(uv, ivec2(48, 48), 4, s + 55u);
-        float rdgM  = ridgedTile(uv, ivec2(12, 12), 4, s + 56u);
-        vec4 vPeb   = voronoiTile(uv, ivec2(22, 22), s + 52u);
-        vec4 vCrumb = voronoiTile(uv, ivec2(68, 68), s + 53u);
+        // MFAM_SOIL_ORGANIC: Quixel-Style Forest Floor — Dark Rich Humus + 3D River Pebbles
+        //                    + Fallen Pine Needles/Twigs + Fallen Dead Leaves + Plush Cushion Moss!
+        float macro = fbmTile(uv, ivec2(3, 3), 4, s + 51u);
+        float midN  = fbmTile(uv, ivec2(12, 12), 4, s + 54u);
+        float fineN = fbmTile(uv, ivec2(44, 44), 3, s + 55u);
+        float dirtGran = fbmTile(uv, ivec2(88, 88), 2, s + 58u);
 
-        float clump = macro * 0.48 + midN * 0.32 + rdgM * 0.20;
-        float cover = smoothstep(0.60 - G.veins.z * 0.42, 0.78 - G.veins.z * 0.34, clump);
-        float peb   = smoothstep(0.28, 0.12, vPeb.x) * step(0.80, vPeb.z) * (1.0 - cover * 0.85);
-        // Subtle fine fallen organic twigs / grass-blade micro-fibers
-        float fiber = smoothstep(0.76, 0.92, ridgedTile(uv, ivec2(18, 54), 2, s + 57u)) * 0.38;
+        // Layer 1: Scattered 3D rounded river pebbles & weathered stones
+        vec4 peb1 = scatterShapesTile(uv, ivec2(9, 9),  0.54, 0.26, 0.19, 6.28, s + 52u);
+        vec4 peb2 = scatterShapesTile(uv, ivec2(20, 20), 0.58, 0.23, 0.17, 6.28, s + 53u);
+        float pebH = max(peb1.x * 0.95, peb2.x * 0.58);
+        float pebM = max(peb1.y, peb2.y * 0.88);
+        float pebId = (peb1.x >= peb2.x * 0.6) ? peb1.z : peb2.z;
 
-        vec3 dirt = mix(cA * 0.78, cB * 1.05, clamp(midN * 0.45 + vCrumb.w * 0.35 + fineN * 0.20, 0.0, 1.0));
-        dirt = mix(dirt, cB * 1.25 + vec3(0.05), peb * 0.72);
-        dirt = mix(dirt, cA * 0.52, fiber * (1.0 - cover * 0.5));
-        // Plush multi-depth moss tufts (dark root cavities + bright velvety sunlit moss crowns!)
-        float mossDepth = clamp(fineN * 0.42 + rdgM * 0.36 + (1.0 - vCrumb.x) * 0.22, 0.0, 1.0);
-        vec3 bio = mix(cC * 0.48, cC * 1.32, smoothstep(0.15, 0.88, mossDepth));
-        albedo = mix(dirt, bio, cover) + (bn1 - 0.5) * 0.028;
+        // Layer 2: Scattered fallen dead forest leaves (warm chestnut, sienna, russet ochre!)
+        vec4 leaf1 = scatterShapesTile(uv, ivec2(11, 11), 0.52, 0.27, 0.13, 6.28, s + 60u);
+        // Layer 3: Scattered criss-crossing fallen pine needles & fine woody twigs!
+        vec4 ndl1 = scatterShapesTile(uv, ivec2(18, 18), 0.70, 0.44, 0.052, 6.28, s + 56u);
+        vec4 ndl2 = scatterShapesTile(uv, ivec2(28, 28), 0.62, 0.38, 0.044, 6.28, s + 57u);
+        float ndlM = max(ndl1.y, ndl2.y * 0.85);
+        float ndlH = max(ndl1.x, ndl2.x * 0.8);
 
-        height = clamp(0.18 + 0.16 * midN + 0.14 * vCrumb.w + 0.28 * peb
-                       + cover * (0.24 + 0.24 * rdgM + 0.14 * fineN), 0.0, 1.0);
-        rough  = clamp(roughBase - 0.14 * peb - 0.04 * cover + (bn2 - 0.5) * 0.05, 0.62, 0.98);
-        if ((G.flags & 1u) != 0u) emissive = cover * smoothstep(0.55, 0.92, rdgM) * G.colC.w;
+        // Layer 4: Plush velvety cushion moss patches (balanced ~50% so soil/stones/leaves stay clearly visible!)
+        float mossNoise = macro * 0.56 + midN * 0.28 + fineN * 0.16;
+        float mossCov   = smoothstep(0.68 - G.veins.z * 0.32, 0.80 - G.veins.z * 0.26, mossNoise);
+        vec4 mossTuft   = voronoiExactTile(uv, ivec2(52, 52), s + 59u);
+        float tuftTip   = clamp(0.45 * (1.0 - mossTuft.x) + 0.35 * fineN + 0.20 * dirtGran, 0.0, 1.0);
+
+        // Compose rich layered forest floor: humus -> pebbles -> twigs -> fallen leaves -> cushion moss!
+        vec3 humus = mix(cA * 0.58, cB * 0.90, clamp(midN * 0.45 + fineN * 0.35 + dirtGran * 0.20, 0.0, 1.0));
+        vec3 pebCol = mix(vec3(0.28, 0.26, 0.23), vec3(0.56, 0.52, 0.45), pebId) * (0.72 + 0.45 * pebH);
+        vec3 floorCol = mix(humus, pebCol, pebM * (1.0 - mossCov * 0.88));
+        vec3 twigCol  = mix(vec3(0.22, 0.14, 0.08), vec3(0.38, 0.25, 0.12), ndl1.z);
+        floorCol = mix(floorCol, twigCol, ndlM * 0.78 * (1.0 - mossCov * 0.52));
+        vec3 deadLeaf = mix(vec3(0.32, 0.16, 0.06), vec3(0.54, 0.32, 0.11), leaf1.z) * (0.80 + 0.35 * leaf1.w);
+        floorCol = mix(floorCol, deadLeaf, leaf1.y * 0.82 * (1.0 - mossCov * 0.58));
+        vec3 mossCol = mix(cC * 0.38, cC * 1.24, smoothstep(0.16, 0.86, tuftTip));
+        mossCol *= mix(vec3(0.88, 0.94, 0.86), vec3(1.16, 1.10, 0.80), smoothstep(0.62, 0.94, tuftTip));
+
+        albedo = mix(floorCol, mossCol, mossCov) + (bn1 - 0.5) * 0.018;
+        float soilH = 0.14 + 0.12 * midN + 0.10 * fineN + 0.38 * pebH * (1.0 - mossCov * 0.7)
+                    + 0.12 * ndlH + 0.10 * leaf1.x * (1.0 - mossCov * 0.6);
+        float mossH = 0.38 + 0.24 * macro + 0.22 * tuftTip + 0.12 * (1.0 - mossTuft.x);
+        height = clamp(mix(soilH, mossH, mossCov), 0.0, 1.0);
+        rough  = clamp(roughBase - 0.22 * pebM * (1.0 - mossCov) - 0.14 * leaf1.y + 0.04 * mossCov + (bn2 - 0.5) * 0.04, 0.48, 0.98);
+        if ((G.flags & 1u) != 0u) emissive = mossCov * smoothstep(0.52, 0.88, tuftTip) * G.colC.w;
         nStr *= 1.35;
     } else if (G.family == 5u) {
-        // MFAM_SOIL_CRACKED: Hierarchical primary + secondary polygonal desiccation clay & salt crust!
-        vec2 w1 = vec2(fbmTile(uv, ivec2(4, 4), 4, s + 61u) - 0.5,
-                       fbmTile(uv, ivec2(4, 4), 4, s + 64u) - 0.5) * 0.085;
+        // MFAM_SOIL_CRACKED: Real Mojave Dry Lakebed / Alkali Salt Flat (Multi-Scale Warped Slabs + Blown Silt!)
+        vec2 w1 = vec2(fbmTile(uv, ivec2(3, 3), 4, s + 61u) - 0.5,
+                       fbmTile(uv, ivec2(3, 3), 4, s + 64u) - 0.5) * 0.14;
         vec2 wuv = fract(uv + w1);
-        vec4 vPri = voronoiTile(wuv, anisoPer(max(4.0, G.scales.x * 0.60), 1.0), s + 62u);
-        vec4 vSec = voronoiTile(fract(uv + w1 * 0.5), anisoPer(max(8.0, G.scales.x * 1.35), 1.0), s + 66u);
-        float fineN = fbmTile(uv, ivec2(22, 22), 4, s + 63u);
+        // Wildly varied slab sizes: huge primary polygons (3..5) subdivided irregularly by fine dry hairline cracks!
+        vec4 vPri = voronoiExactTile(wuv, ivec2(4, 4), s + 62u);
+        vec4 vSec = voronoiExactTile(fract(uv + w1 * 0.6), ivec2(9, 9), s + 66u);
+        float siltMask = smoothstep(0.55, 0.86, fbmTile(uv, ivec2(4, 4), 4, s + 67u));
+        float fineN = fbmTile(uv, ivec2(24, 24), 4, s + 63u);
         float grit  = fbmTile(uv, ivec2(64, 64), 3, s + 65u);
 
-        float crk1 = (1.0 - smoothstep(0.008, 0.075, vPri.y)) * G.structure.z;
-        float crk2 = (1.0 - smoothstep(0.005, 0.048, vSec.y)) * G.structure.z * 0.55 * step(0.35, vPri.z);
+        float crk1 = (1.0 - smoothstep(0.003, 0.028, vPri.y)) * G.structure.z * (1.0 - siltMask * 0.55);
+        float crk2 = (1.0 - smoothstep(0.002, 0.018, vSec.y)) * G.structure.z * 0.62 * step(0.42, vPri.z) * (1.0 - siltMask * 0.75);
         float crack = clamp(max(crk1, crk2), 0.0, 1.0);
-        // Realistic concave upturned dry clay plate rims!
-        float rim = smoothstep(0.04, 0.14, vPri.y) * (1.0 - smoothstep(0.14, 0.42, vPri.y));
-        vec3 plateCol = mix(cA, cB, clamp(vPri.z * 0.38 + fineN * 0.44 + grit * 0.18, 0.0, 1.0));
-        plateCol = mix(plateCol, plateCol * 1.18 + vec3(0.04), rim * 0.65);
-        albedo = mix(plateCol, cC * 0.48, clamp(crack * 0.92, 0.0, 1.0)) + (bn1 - 0.5) * 0.026;
-        height = clamp(0.48 + 0.26 * rim + 0.14 * fineN + 0.06 * grit - 0.58 * crk1 - 0.26 * crk2, 0.0, 1.0);
-        rough  = clamp(roughBase + 0.16 * crack - 0.12 * rim + (bn2 - 0.5) * 0.05, 0.46, 0.98);
-        nStr *= 1.35;
+        // Realistic concave dry-curled mud edges catching grazing sunlight!
+        float curl = smoothstep(0.02, 0.12, vPri.y) * (1.0 - smoothstep(0.12, 0.42, vPri.y)) * (1.0 - siltMask * 0.5);
+
+        vec3 plateCol = mix(cA, cB, clamp(vPri.z * 0.30 + fineN * 0.48 + grit * 0.22, 0.0, 1.0));
+        plateCol = mix(plateCol, plateCol * 1.18 + vec3(0.04), curl * 0.55);
+        // Wind-blown dusty silt partially filling shallow cracks & depressions
+        vec3 siltCol = mix(cA * 0.92, cB * 1.05, grit);
+        plateCol = mix(plateCol, siltCol, siltMask * 0.52);
+        albedo = mix(plateCol, cC * 0.34, clamp(crack * 0.88, 0.0, 1.0)) + (bn1 - 0.5) * 0.018;
+        height = clamp(0.52 + 0.24 * curl + 0.10 * fineN + 0.06 * grit - 0.64 * crk1 - 0.28 * crk2, 0.0, 1.0);
+        rough  = clamp(roughBase + 0.16 * crack - 0.10 * curl + (bn2 - 0.5) * 0.04, 0.48, 0.98);
+        nStr *= 1.25;
     } else if (G.family == 6u) {
-        // MFAM_SOIL_RIPPLED: Silky wind-rippled Sahara sand / volcanic tephra / lunar regolith!
-        float warp1 = fbmTile(uv, ivec2(3, 6), 4, s + 71u);
-        float warp2 = fbmTile(uv, ivec2(7, 14), 3, s + 74u);
-        float rFreq = max(6.0, round(G.structure.x * 1.45));
-        // Interfering bifurcating wind-ripples (natural soft silky crests, zero zebra striping!)
-        float phA = (uv.y + uv.x * 0.16 + G.structure.y * 0.48 * (warp1 - 0.5)) * 6.2831853 * rFreq;
-        float phB = (uv.y - uv.x * 0.10 + G.structure.y * 0.42 * (warp2 - 0.5)) * 6.2831853 * (rFreq + 2.0);
-        float ripA = 0.5 + 0.5 * sin(phA + 0.42 * sin(phA));
-        float ripB = 0.5 + 0.5 * sin(phB + 0.36 * sin(phB));
-        float crest = pow(mix(ripA, ripB, smoothstep(0.30, 0.72, warp1) * 0.45), 0.85);
-        float microSand = fbmTile(uv, ivec2(76, 76), 3, s + 73u);
-        float glint = step(0.955, valueNoiseTile(uv, ivec2(128, 128), s + 75u));
+        // MFAM_SOIL_RIPPLED: Silky Photorealistic Sahara Wind-Rippled Sand / Volcanic Tephra!
+        // Real sand has nearly uniform warm albedo + delicate shallow asymmetric normal ripples + tiny quartz glints!
+        float warp1 = fbmTile(uv, ivec2(3, 5), 4, s + 71u);
+        float warp2 = fbmTile(uv, ivec2(6, 12), 3, s + 74u);
+        float rFreq = max(10.0, round(G.structure.x * 1.85));
+        float phA = (uv.y + uv.x * 0.14 + G.structure.y * 0.42 * (warp1 - 0.5)) * 6.2831853 * rFreq;
+        float phB = (uv.y - uv.x * 0.08 + G.structure.y * 0.36 * (warp2 - 0.5)) * 6.2831853 * (rFreq + 3.0);
+        float ripA = 0.5 + 0.5 * sin(phA + 0.44 * sin(phA));
+        float ripB = 0.5 + 0.5 * sin(phB + 0.38 * sin(phB));
+        float crest = mix(ripA, ripB, smoothstep(0.28, 0.74, warp1) * 0.48);
 
-        vec4 vPeb = voronoiTile(uv, anisoPer(max(14.0, G.scales.x * 1.15), 1.0), s + 72u);
-        float pebProb = clamp((G.structure.w - 0.18) * 0.40, 0.0, 0.18);
-        float peb = smoothstep(0.22, 0.10, vPeb.x) * step(1.0 - pebProb, vPeb.z) * (1.0 - crest * 0.65);
+        // Fine physical silica sand grain texture + wind-sorted coarser crest grains
+        float sandGrain1 = gradNoiseTile(uv, ivec2(96, 96), s + 73u);
+        float sandGrain2 = gradNoiseTile(uv, ivec2(180, 180), s + 76u);
+        float glint = step(0.952, gradNoiseTile(uv, ivec2(148, 148), s + 75u));
 
-        vec3 sandCol = mix(cB * 0.95, cA * 1.03, clamp(0.26 + 0.58 * crest + 0.16 * microSand, 0.0, 1.0));
-        vec3 pebCol  = mix(cC * 0.68, cC * 1.12, vPeb.w);
-        albedo = mix(sandCol, pebCol, peb) + vec3(0.07) * glint * (1.0 - peb) + (bn1 - 0.5) * 0.020;
-        height = clamp(0.32 + 0.42 * crest + 0.14 * microSand + 0.18 * peb * (1.0 - vPeb.x * 2.2), 0.0, 1.0);
-        rough  = clamp(roughBase - 0.06 * crest - 0.16 * peb - 0.28 * glint + (bn2 - 0.5) * 0.04, 0.36, 0.96);
-        nStr *= 0.85;
+        // Rare subtle flat wind-embedded grit pebbles ONLY on gravelly/volcanic tephra (not clean Sahara dunes!)
+        float pebProb = clamp((G.structure.w - 0.20) * 0.55, 0.0, 0.35);
+        vec4 peb = scatterShapesTile(uv, ivec2(22, 22), pebProb, 0.20, 0.15, 6.28, s + 72u);
+        float pebM = peb.y * (1.0 - crest * 0.60);
+
+        // Subtle, natural low-contrast sand albedo (lighting & shadows come from normal + AO, NOT zebra stripes!)
+        vec3 sandCol = mix(cB * 0.96, cA * 1.03, clamp(0.32 + 0.48 * crest + 0.12 * sandGrain1 + 0.08 * sandGrain2, 0.0, 1.0));
+        vec3 pebCol  = mix(cC * 0.62, cC * 1.08, peb.z);
+        albedo = mix(sandCol, pebCol, pebM) + vec3(0.08) * glint * (1.0 - pebM) + (bn1 - 0.5) * 0.014;
+        height = clamp(0.36 + 0.36 * crest + 0.12 * sandGrain1 + 0.06 * sandGrain2 + 0.22 * peb.x * pebM, 0.0, 1.0);
+        rough  = clamp(roughBase - 0.06 * crest - 0.18 * pebM - 0.38 * glint + (bn2 - 0.5) * 0.04, 0.28, 0.96);
+        nStr *= 0.72;
     } else if (G.family == 7u) {
-        // MFAM_ICE_FROST: Translucent glacial blue ice with conchoidal shear fractures & windswept sastrugi!
-        vec2 wOff = vec2(fbmTile(uv, ivec2(4, 4), 4, s + 83u) - 0.5,
-                         fbmTile(uv, ivec2(4, 4), 4, s + 84u) - 0.5) * 0.12;
-        vec2 wuv = fract(uv + wOff);
-        // Sweeping wind-carved sastrugi snow/ice ridges (anisotropic, zero cobblestone grid!)
-        float sastrugi = ridgedTile(wuv, ivec2(3, 8), 4, s + 81u);
-        float shear    = ridgedTile(fract(uv - wOff * 0.8), ivec2(5, 5), 4, s + 82u);
+        // MFAM_ICE_FROST: Glossy Conchoidal Glacier Ice Scallops + Sapphire Shear Fractures + Powder Snow!
+        vec2 w1 = vec2(fbmTile(uv, ivec2(3, 3), 4, s + 83u) - 0.5,
+                       fbmTile(uv, ivec2(3, 3), 4, s + 84u) - 0.5) * 0.14;
+        vec2 wuv = fract(uv + w1);
+        // Smooth concave conchoidal fracture scallops (Vorley f1 inverted: glass-like bowls meeting at sharp ridges!)
+        vec4 vScallop = voronoiExactTile(wuv, ivec2(5, 7), s + 81u);
+        float bowl    = clamp(vScallop.x * 1.15, 0.0, 1.0); // concave bowl rising to sharp bright ridge!
+        float sastrugi = ridgedTile(wuv, ivec2(3, 8), 4, s + 87u);
+        float shear    = ridgedTile(fract(uv - w1 * 0.75), ivec2(6, 6), 4, s + 82u);
         float drift    = fbmTile(uv, ivec2(6, 10), 4, s + 85u);
-        float sparkle  = step(0.94, valueNoiseTile(uv, ivec2(112, 112), s + 86u));
+        float micro    = fbmTile(uv, ivec2(48, 48), 3, s + 88u);
+        float sparkle  = step(0.945, gradNoiseTile(uv, ivec2(128, 128), s + 86u));
 
-        float crevasse = smoothstep(0.78, 0.96, shear) * G.structure.z;
-        float snowCrust = smoothstep(0.32, 0.78, sastrugi * 0.55 + drift * 0.45);
-        vec3 deepIce  = mix(cB * 0.78, cA, 0.35 + 0.65 * drift);
-        vec3 iceCol   = mix(deepIce, cC, snowCrust * (0.55 + 0.35 * G.micro.y));
-        iceCol = mix(iceCol, cB * 0.52, crevasse * 0.72); // deep sapphire glacial fracture shadow!
-        albedo = iceCol + vec3(0.14) * sparkle + (bn1 - 0.5) * 0.020;
+        float crevasse = smoothstep(0.80, 0.97, shear) * G.structure.z;
+        // Soft wind-blown powder snow caught in concave hollows & drifts
+        float snowCrust = smoothstep(0.38, 0.80, drift * 0.60 + (1.0 - bowl) * 0.40);
+        vec3 deepIce = mix(cB * 0.74, cA * 1.05, clamp(0.28 + 0.45 * bowl + 0.27 * drift, 0.0, 1.0));
+        vec3 iceCol  = mix(deepIce, cC, snowCrust * (0.50 + 0.38 * G.micro.y));
+        iceCol = mix(iceCol, cB * 0.44, crevasse * 0.78);
+        albedo = iceCol * (0.94 + 0.12 * micro) + vec3(0.14) * sparkle + (bn1 - 0.5) * 0.016;
 
-        height = clamp(0.26 + 0.44 * sastrugi + 0.22 * drift - 0.42 * crevasse, 0.0, 1.0);
-        rough  = clamp(mix(roughBase * 0.75, 0.62, snowCrust) + 0.15 * crevasse - 0.35 * sparkle + (bn2 - 0.5) * 0.04, 0.08, 0.90);
-        nStr *= 1.30;
+        height = clamp(0.24 + 0.30 * bowl + 0.26 * sastrugi + 0.14 * drift + 0.06 * micro - 0.40 * crevasse, 0.0, 1.0);
+        rough  = clamp(mix(roughBase * 0.62, 0.66, snowCrust) + 0.12 * crevasse - 0.36 * sparkle + (bn2 - 0.5) * 0.04, 0.06, 0.90);
+        nStr *= 0.95;
     } else if (G.family == 8u) {
-        // MFAM_TREE_BARK: Long vertically braided fibrous bark plates, deep fissures & flaking ridges!
-        float warpX = (fbmTile(uv, ivec2(4, 3), 4, s + 91u) - 0.5) * max(0.08, G.structure.y);
-        vec2 buv = fract(uv + vec2(warpX, 0.0));
-        // Elongated vertical fibrous ridges + deep splitting furrows (no flat reptile scales!)
-        float rdgMain = ridgedTile(buv, ivec2(max(8, int(round(G.scales.x * 0.95))), 3), 4, s + 92u);
-        float rdgFine = ridgedTile(buv, ivec2(max(22, int(round(G.scales.y * 1.15))), 6), 3, s + 93u);
-        float flake   = fbmTile(buv, ivec2(10, 24), 3, s + 95u);
-        float fiss    = smoothstep(0.68, 0.92, 1.0 - rdgMain) * G.structure.z;
-        float hPl     = clamp(0.14 + 0.54 * rdgMain + 0.22 * rdgFine + 0.10 * flake - 0.42 * fiss, 0.0, 1.0);
-        float moss    = smoothstep(0.60 - G.micro.y * 0.35, 0.82 - G.micro.y * 0.25, fbmTile(uv, ivec2(6, 6), 3, s + 94u))
-                      * smoothstep(0.55, 0.18, hPl);
+        // MFAM_TREE_BARK: Papery Birch (horizontal lenticels + peeling strips!) OR Deep Anastomosing Oak/Redwood Bark!
+        if (ay > 2.2) {
+            // Authentic Papery Birch Bark: smooth creamy-white horizontal sheets + dark lenticel dashes + amber peel!
+            float band = fbmTile(uv, ivec2(2, 18), 4, s + 91u);
+            float micro = fbmTile(uv, ivec2(10, 48), 3, s + 92u);
+            vec4 lent1 = scatterShapesTile(uv, ivec2(9, 26), 0.76, 0.38, 0.065, 0.16, s + 93u);
+            vec4 lent2 = scatterShapesTile(uv, ivec2(14, 40), 0.68, 0.32, 0.055, 0.14, s + 94u);
+            float lent = max(lent1.y, lent2.y * 0.85);
+            // Horizontal peeling papery strips revealing warm amber-cinnamon inner bark!
+            float peelStrip = smoothstep(0.68, 0.82, fbmTile(uv, ivec2(3, 9), 3, s + 95u));
+            float peelEdge  = smoothstep(0.64, 0.70, fbmTile(uv, ivec2(3, 9), 3, s + 95u)) * (1.0 - peelStrip);
 
-        vec3 plateCol = mix(cA * 0.76, cA * 1.24, rdgMain * 0.60 + rdgFine * 0.28 + flake * 0.12);
-        vec3 bark = mix(plateCol, cB * 0.65, clamp(fiss * 0.95, 0.0, 1.0));
-        albedo = mix(bark, cC, moss * 0.85) + (bn1 - 0.5) * 0.026;
-        height = hPl;
-        rough  = clamp(roughBase + 0.14 * fiss - 0.06 * rdgMain + (bn2 - 0.5) * 0.05, 0.58, 0.98);
-        if ((G.flags & 1u) != 0u) emissive = moss * G.colC.w;
-        nStr *= 1.40;
+            vec3 whiteBark = mix(cA * 0.86, cA * 1.06, band * 0.65 + micro * 0.35);
+            vec3 innerBark = vec3(0.42, 0.24, 0.13) * (0.85 + 0.30 * micro);
+            vec3 bark = mix(whiteBark, innerBark, peelStrip * 0.85);
+            bark = mix(bark, cB * 0.72, clamp(lent * 0.92 + peelEdge * 0.65, 0.0, 0.95));
+            albedo = bark + (bn1 - 0.5) * 0.018;
+            height = clamp(0.66 + 0.16 * band + 0.08 * micro - 0.28 * peelStrip - 0.24 * lent + 0.14 * peelEdge, 0.0, 1.0);
+            rough  = clamp(0.58 + 0.24 * peelStrip + 0.20 * lent + (bn2 - 0.5) * 0.05, 0.42, 0.96);
+            nStr *= 0.95;
+        } else {
+            // Deeply Fissured Anastomosing Oak / Sequoia / Banyan Bark (exact-edge diamond vertical furrows!)
+            float warpX = (fbmTile(uv, ivec2(4, 3), 4, s + 91u) - 0.5) * max(0.08, G.structure.y);
+            vec2 buv = fract(uv + vec2(warpX, 0.0));
+            vec4 vFurrow = voronoiExactTile(buv, ivec2(max(7, int(round(G.scales.x * 0.85))), 3), s + 92u);
+            float fiber1 = ridgedTile(buv, ivec2(26, 5), 3, s + 93u);
+            float fiber2 = fbmTile(buv, ivec2(48, 12), 3, s + 96u);
+            float crossCrk = smoothstep(0.76, 0.92, ridgedTile(buv, ivec2(8, 22), 2, s + 95u)) * 0.45;
+
+            float fiss = (1.0 - smoothstep(0.010, 0.11, vFurrow.y)) * G.structure.z;
+            float plate = smoothstep(0.04, 0.20, vFurrow.y);
+            float hPl = clamp(0.10 + 0.46 * plate * (0.55 + 0.45 * vFurrow.w) + 0.26 * fiber1 + 0.12 * fiber2
+                              - 0.42 * fiss - 0.16 * crossCrk * plate, 0.0, 1.0);
+            float moss = smoothstep(0.58 - G.micro.y * 0.34, 0.80 - G.micro.y * 0.24, fbmTile(uv, ivec2(6, 6), 3, s + 94u))
+                       * smoothstep(0.54, 0.18, hPl);
+
+            vec3 plateCol = mix(cA * 0.72, cA * 1.24, fiber1 * 0.52 + vFurrow.w * 0.28 + fiber2 * 0.20);
+            vec3 bark = mix(plateCol, cB * 0.58, clamp(fiss * 0.92 + crossCrk * 0.45, 0.0, 0.96));
+            albedo = mix(bark, cC, moss * 0.85) + (bn1 - 0.5) * 0.020;
+            height = hPl;
+            rough  = clamp(roughBase + 0.16 * fiss - 0.06 * fiber1 + (bn2 - 0.5) * 0.04, 0.58, 0.98);
+            if ((G.flags & 1u) != 0u) emissive = moss * G.colC.w;
+            nStr *= 1.15;
+        }
     } else {
-        // MFAM_WOOD_FIBER: Anisotropic elongated wood fibers, open vessel pores, medullary rays
-        float f1 = fbmTile(uv, ivec2(64, 6), 3, s + 101u);
-        float f2 = fbmTile(uv, ivec2(128, 12), 2, s + 102u);
-        vec4 vPr = voronoiTile(uv, ivec2(96, 16), s + 103u);
-        float ray = fbmTile(uv, ivec2(8, 48), 2, s + 104u);
-        float pore = (1.0 - smoothstep(0.06, 0.22, vPr.x)) * G.structure.w;
-        float rf   = smoothstep(0.68, 0.86, ray);
+        // MFAM_WOOD_FIBER: Realistic Cathedral Growth-Ring Timber + Longitudinal Tracheids + Vessel Pores!
+        float ringWarp = (fbmTile(uv, ivec2(3, 3), 4, s + 105u) - 0.5) * 0.35;
+        float ringPhase = (uv.x * 7.0 + sin(uv.y * 6.2831853) * 0.35 + ringWarp * 6.0) * 6.2831853;
+        float growthRing = 0.5 + 0.5 * sin(ringPhase + 0.35 * sin(ringPhase));
+        float earlyLate  = smoothstep(0.22, 0.78, growthRing);
+        float f1 = fbmTile(uv, ivec2(52, 6), 4, s + 101u);
+        float f2 = fbmTile(uv, ivec2(110, 14), 2, s + 102u);
+        vec4 vPr = scatterShapesTile(uv, ivec2(42, 12), 0.45 * max(0.3, G.structure.w), 0.09, 0.34, 0.10, s + 103u);
+        float ray = fbmTile(uv, ivec2(8, 42), 2, s + 104u);
+        float pore = vPr.y * G.structure.w;
+        float rf   = smoothstep(0.66, 0.86, ray);
 
-        vec3 wd = mix(cB, cA, f1 * 0.65 + f2 * 0.35);
-        wd = mix(wd, cC, 0.72 * pore);
-        wd = mix(wd, cA * 1.16, 0.22 * rf);
-        albedo = wd + (bn1 - 0.5) * 0.024;
-        height = clamp(0.55 + 0.24 * (f1 - 0.5) + 0.16 * (f2 - 0.5) - 0.40 * pore + 0.08 * rf, 0.0, 1.0);
-        rough  = clamp(roughBase + 0.26 * pore - 0.10 * rf + (bn2 - 0.5) * 0.05, 0.28, 0.94);
+        vec3 wd = mix(cB, cA, clamp(0.25 + 0.42 * earlyLate + 0.22 * f1 + 0.11 * f2, 0.0, 1.0));
+        wd = mix(wd, cC * 0.65, 0.68 * pore);
+        wd = mix(wd, cA * 1.16, 0.18 * rf);
+        albedo = wd + (bn1 - 0.5) * 0.016;
+        height = clamp(0.50 + 0.18 * (earlyLate - 0.5) + 0.20 * (f1 - 0.5) + 0.12 * (f2 - 0.5) - 0.36 * pore + 0.06 * rf, 0.0, 1.0);
+        rough  = clamp(roughBase + 0.24 * pore - 0.10 * earlyLate - 0.08 * rf + (bn2 - 0.5) * 0.04, 0.26, 0.94);
+        nStr *= 0.85;
     }
 
     float ch7 = ((G.flags & 1u) != 0u) ? clamp(emissive, 0.0, 1.0) : clamp(height, 0.0, 1.0);
     imageStore(imgA, px, vec4(clamp(albedo, 0.0, 1.0), clamp(height, 0.0, 1.0)));
     imageStore(imgB, px, vec4(clamp(rough, 0.05, 0.99), clamp(met, 0.0, 1.0), ch7, nStr));
+}
+)GLSL";
+
+// -----------------------------------------------------------------------------
+// GPU Compute Shader 1C: Photogrammetry Heightfield Post-Process (Pass 2)
+//   Replaces crunchy 1-px Sobel with:
+//     1. Multi-Scale Scharr Normal Filter (±1, ±2, ±5 px blended physically)
+//     2. 8-Direction x 4-Step Heightfield Horizon AO (HBAO baked into Albedo & Roughness!)
+//     3. Heightfield Curvature Edge-Wear & Crevice Dust (zero runtime GPU cost!)
+// -----------------------------------------------------------------------------
+inline const char* SHADER_UNIV_MAT_PASS2 = R"GLSL(
+#version 460
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba16f) readonly uniform image2D imgA;
+layout(set = 0, binding = 1, rgba16f) readonly uniform image2D imgB;
+layout(set = 0, binding = 2, rgba8)   writeonly uniform image2D dstY0;
+layout(set = 0, binding = 3, rgba8)   writeonly uniform image2D dstY1;
+
+layout(push_constant) uniform PC {
+    int W, H, wrapMode, pad;
+} pc;
+
+ivec2 addr(ivec2 p) {
+    if (pc.wrapMode != 0) {
+        return ivec2(((p.x % pc.W) + pc.W) % pc.W, ((p.y % pc.H) + pc.H) % pc.H);
+    }
+    return clamp(p, ivec2(0), ivec2(pc.W - 1, pc.H - 1));
+}
+
+float loadH(ivec2 p) { return imageLoad(imgA, addr(p)).a; }
+
+vec2 scharrGrad(ivec2 px, int r) {
+    float hL  = loadH(px + ivec2(-r,  0));
+    float hR  = loadH(px + ivec2( r,  0));
+    float hD  = loadH(px + ivec2( 0, -r));
+    float hU  = loadH(px + ivec2( 0,  r));
+    float hLD = loadH(px + ivec2(-r, -r));
+    float hRD = loadH(px + ivec2( r, -r));
+    float hLU = loadH(px + ivec2(-r,  r));
+    float hRU = loadH(px + ivec2( r,  r));
+    float dX = (3.0 * hRD + 10.0 * hR + 3.0 * hRU) - (3.0 * hLD + 10.0 * hL + 3.0 * hLU);
+    float dY = (3.0 * hLU + 10.0 * hU + 3.0 * hRU) - (3.0 * hLD + 10.0 * hD + 3.0 * hRD);
+    return vec2(dX, dY) / (32.0 * float(r));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.W || px.y >= pc.H) return;
+
+    vec4 a = imageLoad(imgA, px);
+    vec4 b = imageLoad(imgB, px);
+    float hC = a.a;
+
+    // 1. Multi-Scale Physical Scharr Normal (sweeping macro planes + crisp micro relief, ZERO 1-px emboss!)
+    vec2 g1 = scharrGrad(px, 1);
+    vec2 g2 = scharrGrad(px, 2);
+    vec2 g5 = scharrGrad(px, 5);
+    vec2 grad = g1 * 0.44 + g2 * 0.36 + g5 * 0.20;
+    float str = b.w * 4.8;
+    vec3 n = normalize(vec3(-grad.x * str, -grad.y * str, 1.0));
+
+    vec3 alb = a.rgb;
+    float rough = b.x;
+
+    // 2. For tiled surface materials (wrapMode != 0): bake true 8-dir Heightfield Horizon AO + Curvature!
+    if (pc.wrapMode != 0) {
+        const vec2 kDirs[8] = vec2[8](
+            vec2( 1.0,  0.0), vec2(-1.0,  0.0), vec2( 0.0,  1.0), vec2( 0.0, -1.0),
+            vec2( 0.7071,  0.7071), vec2(-0.7071,  0.7071), vec2( 0.7071, -0.7071), vec2(-0.7071, -0.7071)
+        );
+        float occ = 0.0;
+        float scaleR = max(1.0, float(pc.W) / 256.0);
+        for (int d = 0; d < 8; ++d) {
+            float maxSlope = 0.0;
+            for (int st = 1; st <= 4; ++st) {
+                float dist = float(st * st) * 1.15 * scaleR;
+                ivec2 sp = px + ivec2(round(kDirs[d] * dist));
+                float dh = loadH(sp) - hC;
+                float slope = dh / (dist * 0.055);
+                maxSlope = max(maxSlope, slope);
+            }
+            occ += clamp(maxSlope / sqrt(1.0 + maxSlope * maxSlope), 0.0, 1.0);
+        }
+        float ao = clamp(1.0 - (occ / 8.0) * 0.85, 0.34, 1.0);
+
+        // Multi-radius curvature: crisp bright weathered edges on convex rock/bark/clay + dusty cavities!
+        float avg2 = 0.25 * (loadH(px + ivec2(2,0)) + loadH(px + ivec2(-2,0)) + loadH(px + ivec2(0,2)) + loadH(px + ivec2(0,-2)));
+        float avg5 = 0.25 * (loadH(px + ivec2(5,0)) + loadH(px + ivec2(-5,0)) + loadH(px + ivec2(0,5)) + loadH(px + ivec2(0,-5)));
+        float curv = clamp((hC - avg2) * 1.8 + (hC - avg5) * 0.9, -0.35, 0.35);
+        float edgeWear = max(0.0, curv);
+        float cavity   = max(0.0, -curv);
+
+        alb   = alb * mix(0.44, 1.0, ao) * (1.0 + edgeWear * 0.42 - cavity * 0.22);
+        rough = clamp(rough + (1.0 - ao) * 0.16 + cavity * 0.12 - edgeWear * 0.10, 0.05, 0.99);
+    }
+
+    vec4 y0 = vec4(clamp(alb, 0.0, 1.0), clamp(n.x * 0.5 + 0.5, 0.0, 1.0));
+    vec4 y1 = vec4(clamp(n.y * 0.5 + 0.5, 0.0, 1.0), clamp(rough, 0.0, 1.0), clamp(b.y, 0.0, 1.0), clamp(b.z, 0.0, 1.0));
+    imageStore(dstY0, px, y0);
+    imageStore(dstY1, px, y1);
 }
 )GLSL";
 
@@ -897,7 +1157,7 @@ public:
             {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         };
-        build_pipe(procmat::SHADER_PROCMAT_PASS2, "univ_p2.comp", bP2, dslP2, plP2, pipeP2, dsP2);
+        build_pipe(SHADER_UNIV_MAT_PASS2, "univ_p2.comp", bP2, dslP2, plP2, pipeP2, dsP2);
 
         // Bind static descriptors
         VkDescriptorImageInfo iA{VK_NULL_HANDLE, viewA, VK_IMAGE_LAYOUT_GENERAL};
@@ -990,49 +1250,100 @@ public:
         auto y0 = readPlane(srcY0);
         auto y1 = readPlane(srcY1);
         std::vector<uint8_t> rgb(size_t(W) * size_t(H) * 3);
-        // Clean studio directional light + ambient + rim to show off normals, roughness, metal, alpha & glow!
-        float lx = 0.52f, ly = 0.62f, lz = 0.58f;
-        for (int i = 0; i < W * H; ++i) {
-            float r = y0[i * 4 + 0] / 255.0f;
-            float g = y0[i * 4 + 1] / 255.0f;
-            float b = y0[i * 4 + 2] / 255.0f;
-            float nx = (y0[i * 4 + 3] / 255.0f) * 2.0f - 1.0f;
-            float ny = (y1[i * 4 + 0] / 255.0f) * 2.0f - 1.0f;
-            float nz = std::sqrt(std::max(0.0f, 1.0f - nx * nx - ny * ny));
-            float rough = std::max(0.08f, y1[i * 4 + 1] / 255.0f);
-            float ch6   = y1[i * 4 + 2] / 255.0f;
-            float ch7   = y1[i * 4 + 3] / 255.0f;
+        // Photorealistic GGX PBR + Fresnel + Heightfield Self-Shadowing + Warm Sun / Cool Sky + ACES!
+        const float lx = 0.56f, ly = 0.52f, lz = 0.64f; // low raking studio sunlight to showcase 3D micro-relief!
+        auto sampleH = [&](int x, int y) -> float {
+            x = ((x % W) + W) % W; y = ((y % H) + H) % H;
+            return y1[(y * W + x) * 4 + 3] / 255.0f;
+        };
+        auto aces = [](float x) -> float {
+            return std::clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.0f, 1.0f);
+        };
+        for (int py = 0; py < H; ++py) {
+            for (int px = 0; px < W; ++px) {
+                int i = py * W + px;
+                float r = y0[i * 4 + 0] / 255.0f;
+                float g = y0[i * 4 + 1] / 255.0f;
+                float b = y0[i * 4 + 2] / 255.0f;
+                float nx = (y0[i * 4 + 3] / 255.0f) * 2.0f - 1.0f;
+                float ny = (y1[i * 4 + 0] / 255.0f) * 2.0f - 1.0f;
+                float nz = std::sqrt(std::max(1e-4f, 1.0f - nx * nx - ny * ny));
+                float rough = std::clamp(y1[i * 4 + 1] / 255.0f, 0.06f, 0.99f);
+                float ch6   = y1[i * 4 + 2] / 255.0f;
+                float ch7   = y1[i * 4 + 3] / 255.0f;
+                float met   = isCutout ? 0.0f : ch6;
 
-            float ndl = std::max(0.0f, nx * lx + ny * ly + nz * lz);
-            float hx = lx, hy = ly, hz = lz + 1.0f;
-            float hl = std::sqrt(hx * hx + hy * hy + hz * hz);
-            float ndh = std::max(0.0f, (nx * hx + ny * hy + nz * hz) / hl);
-            float shin = std::pow(ndh, 2.0f + (1.0f - rough) * 96.0f) * (1.0f - rough * 0.85f);
+                // Soft raymarched heightfield directional micro-shadowing for opaque surface swatches!
+                float selfShad = 1.0f;
+                if (!isCutout && !hasEmissive) {
+                    float h0 = ch7;
+                    float maxPen = 0.0f;
+                    for (int st = 1; st <= 8; ++st) {
+                        float t = float(st) * 1.45f;
+                        float hs = sampleH(px + int(std::round(lx * t * 1.8f)), py + int(std::round(ly * t * 1.8f)));
+                        float pen = (hs - h0) - t * 0.022f;
+                        if (pen > maxPen) maxPen = pen;
+                    }
+                    selfShad = std::clamp(1.0f - maxPen * 3.8f, 0.22f, 1.0f);
+                }
 
-            float met = isCutout ? 0.0f : ch6;
-            float diff = 0.24f + 0.88f * ndl;
-            float cr = r * (1.0f - 0.65f * met) * diff + (met * r + (1.0f - met) * 0.22f) * shin * 1.4f;
-            float cg = g * (1.0f - 0.65f * met) * diff + (met * g + (1.0f - met) * 0.22f) * shin * 1.4f;
-            float cb = b * (1.0f - 0.65f * met) * diff + (met * b + (1.0f - met) * 0.22f) * shin * 1.4f;
-            if (hasEmissive) {
-                cr += r * ch7 * 0.95f;
-                cg += g * ch7 * 0.95f;
-                cb += b * ch7 * 0.95f;
+                // True GGX Cook-Torrance BRDF (matching our Vulkan world renderer!)
+                float NdotL = std::max(0.0f, nx * lx + ny * ly + nz * lz);
+                float NdotV = std::max(0.001f, nz);
+                float hx = lx, hy = ly, hz = lz + 1.0f;
+                float hl = std::sqrt(hx * hx + hy * hy + hz * hz);
+                hx /= hl; hy /= hl; hz /= hl;
+                float NdotH = std::max(0.0f, nx * hx + ny * hy + nz * hz);
+                float VdotH = std::max(0.0f, hz);
+
+                float f0r = 0.04f * (1.0f - met) + r * met;
+                float f0g = 0.04f * (1.0f - met) + g * met;
+                float f0b = 0.04f * (1.0f - met) + b * met;
+                float f5  = std::pow(1.0f - VdotH, 5.0f);
+                float fr  = f0r + (1.0f - f0r) * f5;
+                float fg  = f0g + (1.0f - f0g) * f5;
+                float fb  = f0b + (1.0f - f0b) * f5;
+
+                float a = rough * rough, a2 = a * a;
+                float den = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+                float D = a2 / std::max(3.14159265f * den * den, 1e-5f);
+                float k = (rough + 1.0f) * (rough + 1.0f) * 0.125f;
+                float G = (NdotV / (NdotV * (1.0f - k) + k)) * (NdotL / (NdotL * (1.0f - k) + k));
+                float specScale = (D * G) / std::max(4.0f * NdotV * NdotL, 1e-4f);
+
+                // Warm sunlight + cool sky hemisphere fill + subtle grazing specular environment
+                const float sunR = 2.65f, sunG = 2.48f, sunB = 2.22f;
+                float skyW = 0.5f + 0.5f * ny;
+                float ambR = 0.24f + 0.16f * (1.0f - skyW);
+                float ambG = 0.27f + 0.14f * (1.0f - skyW);
+                float ambB = 0.34f + 0.10f * (1.0f - skyW);
+
+                float cr = ((1.0f - fr) * (1.0f - met) * r / 3.14159265f + fr * specScale) * sunR * NdotL * selfShad
+                         + r * (1.0f - 0.7f * met) * ambR + fr * (1.0f - rough) * 0.45f;
+                float cg = ((1.0f - fg) * (1.0f - met) * g / 3.14159265f + fg * specScale) * sunG * NdotL * selfShad
+                         + g * (1.0f - 0.7f * met) * ambG + fg * (1.0f - rough) * 0.48f;
+                float cb = ((1.0f - fb) * (1.0f - met) * b / 3.14159265f + fb * specScale) * sunB * NdotL * selfShad
+                         + b * (1.0f - 0.7f * met) * ambB + fb * (1.0f - rough) * 0.54f;
+
+                if (hasEmissive) {
+                    cr += r * ch7 * 1.65f;
+                    cg += g * ch7 * 1.65f;
+                    cb += b * ch7 * 1.65f;
+                }
+                if (isCutout) {
+                    float bg = 0.065f + 0.025f * (float(py) / float(H));
+                    cr = bg * (1.0f - ch6) + cr * ch6;
+                    cg = bg * (1.0f - ch6) + cg * ch6;
+                    cb = (bg + 0.018f) * (1.0f - ch6) + cb * ch6;
+                }
+                auto toU8 = [&](float v) -> uint8_t {
+                    v = std::pow(aces(std::max(0.0f, v)), 1.0f / 2.2f);
+                    return uint8_t(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
+                };
+                rgb[i * 3 + 0] = toU8(cr);
+                rgb[i * 3 + 1] = toU8(cg);
+                rgb[i * 3 + 2] = toU8(cb);
             }
-            if (isCutout) {
-                float bg = 0.08f + 0.03f * (float(i / W) / float(H));
-                cr = bg * (1.0f - ch6) + cr * ch6;
-                cg = bg * (1.0f - ch6) + cg * ch6;
-                cb = (bg + 0.02f) * (1.0f - ch6) + cb * ch6;
-            }
-            auto toU8 = [](float v) -> uint8_t {
-                v = v / (1.0f + 0.35f * v);
-                v = std::pow(std::clamp(v, 0.0f, 1.0f), 1.0f / 2.2f);
-                return uint8_t(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
-            };
-            rgb[i * 3 + 0] = toU8(cr);
-            rgb[i * 3 + 1] = toU8(cg);
-            rgb[i * 3 + 2] = toU8(cb);
         }
         return rgb;
     }

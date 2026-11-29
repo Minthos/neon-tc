@@ -444,11 +444,11 @@ layout(location = 3) in vec4 vExtra;
 
 layout(location = 0) out vec4 outColor;
 
-// Height-based splat weight (soil/snow settles naturally into rock crevices!)
+// Crisp height-based splat weight (rock ledges poke cleanly through snow, grass, moss & sand!)
 float heightBlend(float hA, float hB, float maskB) {
-    float a = (1.0 - maskB) + hA * 0.35;
-    float b = maskB + hB * 0.35;
-    return smoothstep(-0.14, 0.14, b - a);
+    float a = (1.0 - maskB) + hA * 0.55;
+    float b = maskB + hB * 0.55;
+    return smoothstep(-0.085, 0.085, b - a);
 }
 
 void main() {
