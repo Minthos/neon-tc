@@ -1,20 +1,20 @@
-# JTC-Direct-BC7 — Hardware-Native Linear Joint Texture Compression for PBR Materials
+# JTC-Direct-BC7 — Runtime GPU Joint PBR Texture Compression & Procedural Planetary Worlds
 
-JTC-Direct-BC7 is a random-access joint PBR texture compression format and Vulkan Compute GPU encoder.
+JTC-Direct-BC7 is a random-access joint PBR texture compression format and Vulkan Compute GPU encoder, paired with a runtime procedural world engine built on top of it.
 
 In a typical 3D renderer, each PBR material stores Albedo (RGB), Normal (XY), and Roughness/Metallic as separate block-compressed textures (for example `BC1 + BC5 + BC1`, 16 bpp base / 21.3 bpp with mipmaps). Because those maps share the same underlying surface geometry—cracks, mortar, wood grain, scratches—compressing them independently pays for the same spatial structure three times. Neural material codecs such as NVIDIA RTX NTC exploit that cross-channel correlation to reach very low bitrates, but they rely on per-texel nonlinear MLP decoders that add shader overhead, require specialized hardware for best speed, break exact hardware anisotropic filtering, and take tens of seconds per material to encode.
 
-JTC-Direct-BC7 takes a strictly linear, hardware-native approach designed to work on any DX11/Vulkan/Metal GPU and encode fast enough for runtime procedural texture generation:
+JTC-Direct-BC7 takes a strictly linear, hardware-native approach designed to run on any DX11/Vulkan/Metal GPU and encode fast enough for runtime procedural generation:
 
 - Joint packing into standard BC7: a per-material 8x8 linear transform (KLT/PCA) decorrelates all 7–8 PBR channels and packs them into one or two standard `VK_FORMAT_BC7_UNORM_BLOCK` mip chains ("Plane 0" at full resolution and an optional reduced- or full-resolution "Plane 1") plus a 304-byte per-material decode matrix.
-- Exact hardware 16x anisotropic filtering: because the runtime decoder is purely affine (`M0 * s0 + M1 * s1 + b`, 14 `dot4` instructions), it commutes with linear filtering. The GPU's fixed-function TMU handles BC7 decompression, mipmapping, and 16x anisotropic filtering with zero cache or indirection.
-- Fast GPU encoding: a pure-`fp32` Vulkan Compute encoder compresses and uploads an entire scene in milliseconds per material—fast enough for asset pipelines, interactive authoring, or baking procedurally generated textures at runtime.
+- Exact hardware 16x anisotropic filtering: because the runtime decoder is purely affine (`M0 * s0 + M1 * s1 + b`, 14 `dot4` instructions), it commutes with linear filtering. The GPU's fixed-function TMU handles BC7 decompression, mipmapping, and anisotropic filtering with zero cache or indirection—and linear latent space also allows variance-preserving hex-tiling directly on the compressed planes.
+- Millisecond GPU encoding for runtime procedural worlds: a pure-`fp32` Vulkan Compute encoder compresses and uploads materials in 2–7 ms each with zero CPU readback. That makes it practical to synthesize PBR materials, streaming orbit-to-ground planet heightfields, dynamic crater edits, and complete procedural worlds directly on the GPU at runtime.
 
-Summary on an NVIDIA GeForce GTX 1650 (1920x1080, 16x anisotropic filtering):
+Summary on an NVIDIA GeForce GTX 1650 (1920x1080):
 
-- Encode speed: 0.15–0.23 s for all 26 Sponza materials (6–9 ms/material) and 1.0–1.4 s for all 196 Amazon Lumberyard Bistro materials (5.1–7.1 ms/material, 5x faster than uploading uncompressed RGBA8 over PCIe and 5,700x–8,200x faster than upstream NNTC-Default CUDA on the same GPU).
-- Quality and VRAM: in rate-distortion adaptive mode (`Adaptive`, default), Bistro uses 265.0 MB (13.19 bpp — 40% less VRAM than `BC1+BC5+BC1` and 5.4% less than `NNTC`), scores 50.10–50.18 dB rendered PSNR (+3.7 dB over `BC1+BC5+BC1`, +5.9 to +6.1 dB over `NNTC`), and shades faster than both.
-- Higher- and lower-bitrate operating points: a fixed `1x+1/4x` mode (11.93–12.34 bpp) still beats both `NNTC` and `BC1+BC5+BC1` in rendered PSNR at 45% less VRAM than `BCn`; a fixed `1x+1x` mode (21.93–22.34 bpp, matching `BC1+BC5+BC1` VRAM) reaches 49.90 dB on Sponza and 53.74–53.78 dB on Bistro (+4.7 to +7.4 dB over `BC1+BC5+BC1`).
+- Texture compression (`scene_bench`, 16x aniso): encodes all 26 Sponza materials in 0.15–0.23 s (6–9 ms/material) and all 196 Amazon Lumberyard Bistro materials in 1.0–1.4 s (5.1–7.1 ms/material—5x faster than uploading uncompressed RGBA8 over PCIe and 5,700x–8,200x faster than upstream NNTC-Default CUDA on the same GPU). In rate-distortion adaptive mode (`Adaptive`, default), Bistro uses 265.0 MB (13.19 bpp—40% less VRAM than `BC1+BC5+BC1` and 5.4% less than `NNTC`), scores 50.10–50.18 dB rendered PSNR (+3.7 dB over `BC1+BC5+BC1`, +5.9 to +6.1 dB over `NNTC`), and shades faster than both.
+- Streaming procedural planets (`planet_bench`): bakes `256x256` quadtree terrain tiles on demand in 1.85 ms/tile (7.90 MB total VRAM vs. 56.0 MB uncompressed), rebakes 4 crater-deformed tiles in 8.99 ms, and uses an opportunistic idle-budget BC7 compactor to hold 60-frame interactive edit pacing under 11.7 ms/frame (vs. 19.5 ms synchronous).
+- Seed-driven procedural worlds (`universe_bench`): synthesizes and BC7-encodes 10 `512x512` 8-channel PBR materials per planet in 30–33 ms warm (3.33 MB BC7 VRAM vs. 26.7 MB uncompressed) from 0.4–2.9 KB of planet/botany DNA, rendering 9 Earth-to-exoplanet worlds (0.56M–1.71M tris plus GPU Bézier grass) at 50–155 FPS in 1080p HDR.
 
 ---
 
@@ -22,28 +22,28 @@ Summary on an NVIDIA GeForce GTX 1650 (1920x1080, 16x anisotropic filtering):
 
 This project builds on ideas, baselines, assets, and libraries from the graphics community:
 
-- NNTC ([`richgel999/nntc`](https://github.com/richgel999/nntc) by Richard Geldreich, Jr.): inspiration for multi-scale latent-plane PBR material packing (`c0=2` full-res BC5 + `c1=4` quarter-res RGBA8) and the reference CPU/CUDA encoder (`nntc_encode`) used for head-to-head benchmarks.
-- Random-Access Neural Compression of Material Textures (NTC) (Karthik Vaidyanathan, Marco Salvi, Bartlomiej Wronski, Tomas Akenine-Möller, Pontus Ebelin, Aaron Lefohn — NVIDIA Research, *ACM SIGGRAPH 2023*): foundational work on joint random-access compression of multi-channel PBR material sets.
-- Multi-channel PBR correlation & PCA analysis: Sebastian Aaltonen (for emphasizing cross-channel PBR correlation in practical texture compression) and Bart Wronski (2020 analysis of PCA/SVD on PBR texture sets and the cross-channel block-contention pitfalls of feeding decorrelated channels into GPU block formats).
-- Procedural Terrain Erosion: Rune Skovbo Johansen ([Fast and Gorgeous Erosion Filter](https://blog.runevision.com/2026/03/fast-and-gorgeous-erosion-filter.html), March 2026, MPL-2.0) — Phacelle Noise and the stateless, stacked-fade Advanced Terrain Erosion Filter used for dendritic mountain gullies, ridge/crease rounding, and parallel `ridgeMap` shading in `universe_bench`.
-- Procedural Botany, Volumetric Geology & Ecosystems:
-  - Adam Runions, Brendan Lane & Przemyslaw Prusinkiewicz (*Eurographics Workshop on Natural Phenomena 2007* — *Modeling Trees with a Space Colonization Algorithm*) and Wojciech Palubicki et al. (*ACM SIGGRAPH 2009* — *Self-Organizing Tree Models for Image Synthesis*) for multi-lobe 3D space colonization and Leonardo da Vinci's pipe model ($r^{2.35} = \sum r_i^{2.35}$).
-  - Tao Ju, Frank Losasso, Scott Schaefer & Joe Warren (*ACM SIGGRAPH 2002* — *Dual Contouring of Hermite Data*) for QEF sharp-feature 3D volumetric SDF extraction of natural sandstone arches, karst sea-bridges, lava-tube arches, glacial ice arches, and Worley `F2-F1` fractured stratified cliff outcrops.
-  - Brendan Lane & Przemyslaw Prusinkiewicz (*Graphics Interface 2002*) and Ubisoft Montreal (*GDC 2018 — Procedural World Generation of Far Cry 5*) for abiotic terrain viability scoring, multi-generation self-thinning ecological succession, and priority-radius understory layering.
-- 3D Benchmark Scenes:
-  - Sponza (glTF 2.0 PBR): originally modeled by Frank Meinl (Crytek), PBR glTF conversion via the Khronos Group glTF Sample Assets.
-  - Amazon Lumberyard Bistro: originally created by Amazon Lumberyard and distributed via NVIDIA ORCA (CC-BY 4.0).
-- Third-Party Libraries & Toolchains:
-  - [`stb_image.h`](https://github.com/nothings/stb) by Sean Barrett (public domain / MIT).
-  - [`cgltf.h`](https://github.com/jkuhlmann/cgltf) by Johannes Kuhlmann (MIT).
-  - Vulkan 1.2 and Google `shaderc` (`libshaderc`) for runtime GLSL-to-SPIR-V shader compilation.
-  - NVIDIA CUDA Toolkit (optional; used only to compile and benchmark upstream `nntc_encode --backend cuda`).
+- Texture compression:
+  - NNTC ([`richgel999/nntc`](https://github.com/richgel999/nntc) by Richard Geldreich, Jr.): inspiration for multi-scale latent-plane PBR packing (`c0=2` full-res BC5 + `c1=4` quarter-res RGBA8) and the reference CPU/CUDA encoder (`nntc_encode`) used for head-to-head benchmarks.
+  - Random-Access Neural Compression of Material Textures (NTC) (Karthik Vaidyanathan, Marco Salvi, Bartlomiej Wronski, Tomas Akenine-Möller, Pontus Ebelin, Aaron Lefohn — NVIDIA Research, *ACM SIGGRAPH 2023*): foundational work on joint random-access compression of multi-channel PBR material sets.
+  - Multi-channel PBR correlation and PCA analysis: Sebastian Aaltonen (cross-channel PBR correlation in practical texture compression) and Bart Wronski (2020 analysis of PCA/SVD on PBR texture sets and block-contention pitfalls in GPU block formats).
+  - Variance-preserving hex-tiling: Eric Heitz & Fabrice Neyret (*High-Performance By-Example Noise using a Histogram-Preserving Blending Operator*, 2018) and Morten Mikkelsen (power-sharpened hex blending).
+- Procedural terrain, geology, botany & shading:
+  - Rune Skovbo Johansen ([Fast and Gorgeous Erosion Filter](https://blog.runevision.com/2026/03/fast-and-gorgeous-erosion-filter.html), March 2026, MPL-2.0): Phacelle Noise and the stateless, stacked-fade Advanced Terrain Erosion Filter used for dendritic mountain gullies, ridge/crease rounding, and parallel `ridgeMap` shading in `universe_bench`.
+  - Adam Runions, Brendan Lane & Przemyslaw Prusinkiewicz (*EG Workshop on Natural Phenomena 2007*) and Wojciech Palubicki et al. (*ACM SIGGRAPH 2009*): 3D space colonization tree crowns and Leonardo da Vinci's pipe model ($r^{2.35} = \sum r_i^{2.35}$).
+  - Tao Ju, Frank Losasso, Scott Schaefer & Joe Warren (*ACM SIGGRAPH 2002*): QEF sharp-feature Dual Contouring for 3D volumetric SDF rock arches, sea-bridges, and overhanging cliff outcrops.
+  - Brendan Lane & Przemyslaw Prusinkiewicz (*Graphics Interface 2002*) and Ubisoft Montreal (*GDC 2018, Far Cry 5*): abiotic terrain viability scoring and multi-generation self-thinning ecological succession.
+- 3D benchmark scenes & toolchains:
+  - Sponza (glTF 2.0 PBR): Frank Meinl (Crytek), PBR glTF conversion via the Khronos Group glTF Sample Assets.
+  - Amazon Lumberyard Bistro: Amazon Lumberyard, distributed via NVIDIA ORCA (CC-BY 4.0).
+  - [`stb_image.h`](https://github.com/nothings/stb) (Sean Barrett), [`cgltf.h`](https://github.com/jkuhlmann/cgltf) (Johannes Kuhlmann), Vulkan 1.2, Google `shaderc` (`libshaderc`), and optional NVIDIA CUDA Toolkit (used only to compile and benchmark upstream `nntc_encode --backend cuda`).
 
 ---
 
-## 2. Algorithm & Optimizations (Expert Overview)
+## 2. Architecture & Algorithms
 
-### 2.1 Core Formulation: Hardware-Commutative Linear Latent Compression
+### 2.1 JTC-Direct-BC7 Joint PBR Texture Compression
+
+#### Core Linear Latent Formulation
 
 Let a material's PBR texel vector at coordinate $\mathbf{x}$ be
 
@@ -51,7 +51,7 @@ $$
 \mathbf{y}(\mathbf{x}) \in [0, 1]^8 = \bigl[R, G, B,\; \tfrac{n_x + 1}{2},\; \tfrac{n_y + 1}{2},\; \text{Roughness},\; \text{Metallic},\; \text{Aux}\bigr]^T,
 $$
 
-with perceptual/shading channel weights $\mathbf{w} = [1.15,\, 1.15,\, 1.15,\, 1.35,\, 1.35,\, 1.0,\, 1.0,\, w_7]^T$ ($w_7 = 0$ when only 7 channels are active).
+with perceptual/shading channel weights $\mathbf{w} = [1.15,\, 1.15,\, 1.15,\, 1.35,\, 1.35,\, 1.0,\, 1.0,\, w_7]^T$ ($w_7 = 0$ when only 7 channels are active; channel 7 carries height, emissive, or botanical translucency in procedural worlds).
 
 JTC-Direct-BC7 restricts the runtime decoder to an affine transform over two hardware-compressed `VK_FORMAT_BC7_UNORM_BLOCK` mip chains—Plane 0 (`s0`) at full resolution and Plane 1 (`s1`) at an operating-point-dependent resolution:
 
@@ -59,13 +59,13 @@ $$
 \hat{\mathbf{y}}(\mathbf{u}) = \mathbf{M}_0\,\mathbf{s}_0(\mathbf{u}) + \mathbf{M}_1\,\mathbf{s}_1(\mathbf{u}) + \mathbf{b},
 $$
 
-where $\mathbf{s}_0(\mathbf{u}), \mathbf{s}_1(\mathbf{u}) \in [0, 1]^4$ are returned directly by hardware `textureGrad()` with 16x anisotropic trilinear filtering.
+where $\mathbf{s}_0(\mathbf{u}), \mathbf{s}_1(\mathbf{u}) \in [0, 1]^4$ are returned directly by hardware `textureGrad()` with anisotropic trilinear filtering.
 
 Key properties on GPU hardware:
 
-1. Exact anisotropic commutation: because any linear operator $L$ commutes with convex filter kernels $K$ ($L(K * \mathbf{s}) = K * L(\mathbf{s})$), the GPU's fixed-function TMU performs full 16x anisotropic and trilinear filtering before decoding with zero filtering distortion and zero multi-tap shader reconstruction.
-2. Zero cache, zero indirection, zero register spill: unlike virtual-texturing codecs (such as the companion `JTC-8ch+LRU` codec included in this repo for comparison), there is no page table, no LRU cache, no tile-discovery pass, and no software decode pass.
-3. Single-fetch fast path and 14 `dot4` instructions: each material stores a 304-byte `DirectBC7Mat` SSBO record (`vec4 M0[8]`, `vec4 M1[8]`, `vec4 biasLo`, `vec4 biasHi`, `uvec4 meta`). Dequantization (`lo`, `hi - lo`) and the inverse KLT transform are pre-baked into $(\mathbf{M}_0, \mathbf{M}_1, \mathbf{b})$. When a material's Plane 1 is constant (`1x1`, signaled by `meta.x != 0u`), the shader skips the second texture fetch completely and shades the entire PBR stack from a single BC7 lookup:
+1. Exact anisotropic commutation: because any linear operator $L$ commutes with convex filter kernels $K$ ($L(K * \mathbf{s}) = K * L(\mathbf{s})$), the GPU's fixed-function TMU performs full anisotropic and trilinear filtering before decoding with zero filtering distortion and zero multi-tap shader reconstruction.
+2. Zero cache, zero indirection: unlike tile-based virtual-texturing codecs (such as the companion `JTC-8ch+LRU` codec included in this repository for comparison), there is no page table, no LRU cache, no tile-discovery pass, and no software decode pass.
+3. Single-fetch fast path and 14 `dot4` instructions: each material stores a 304-byte `DirectBC7Mat` SSBO record (`vec4 M0[8]`, `vec4 M1[8]`, `vec4 biasLo`, `vec4 biasHi`, `uvec4 meta`) with dequantization and the inverse KLT pre-baked into $(\mathbf{M}_0, \mathbf{M}_1, \mathbf{b})$. When Plane 1 is constant (`1x1`, signaled by `meta.x != 0u`), the shader skips the second texture fetch and shades the entire PBR stack from a single BC7 lookup:
 
 ```glsl
 DirectBC7Mat dm = directMats[matId];
@@ -82,17 +82,17 @@ float metal  = DROW(6) + dm.biasHi.b;
 Four operating points are supported:
 
 - `JTC-Direct-BC7 (1x+1/4x)`: Plane 0 at 1x (8 bpp) + Plane 1 at 1/4x (0.5 bpp) = 8.5 bpp base / 11.33 bpp with mips (11.93–12.34 bpp effective when 1-bit alpha masks are present).
-- `JTC-Direct-BC7 (1x+1/2x)`: Plane 0 at 1x (8 bpp) + Plane 1 at 1/2x (2 bpp) = 10.0 bpp base / 13.33 bpp with mips (13.93–14.34 bpp effective, an exact VRAM match to `NNTC c0=2, c1=4`).
-- `JTC-Direct-BC7 (Adaptive)` (default): selects Plane 1 resolution per material among 1x1 (8 bpp, single fetch), 1/4x (8.5 bpp), 1/2x (10 bpp), and 1x (16 bpp) via a multi-mip Lagrangian rate-distortion model (`--adaptive-lambda`, default `1.5e-5`). On Bistro (196 materials), this allocates 149x 1x1, 16x 1/4x, 0x 1/2x, and 31x 1x (13.19 bpp effective — smaller and faster than fixed `1x+1/2x` while gaining nearly +1 dB).
+- `JTC-Direct-BC7 (1x+1/2x)`: Plane 0 at 1x (8 bpp) + Plane 1 at 1/2x (2 bpp) = 10.0 bpp base / 13.33 bpp with mips (13.93–14.34 bpp effective, matching `NNTC c0=2, c1=4`).
+- `JTC-Direct-BC7 (Adaptive)` (default): selects Plane 1 resolution per material among 1x1 (8 bpp, single fetch), 1/4x (8.5 bpp), 1/2x (10 bpp), and 1x (16 bpp) via a multi-mip Lagrangian rate-distortion model (`--adaptive-lambda`, default `1.5e-5`). On Bistro (196 materials), this allocates 149x 1x1, 16x 1/4x, 0x 1/2x, and 31x 1x (13.19 bpp effective).
 - `JTC-Direct-BC7 (1x+1x)`: both planes at 1x = 16.0 bpp base / 21.33 bpp with mips (21.93–22.34 bpp effective, matching `HW-BC1+BC5+BC1` VRAM).
 
-### 2.2 Solving PCA + Block-Compression Contention
+#### Solving PCA + Block-Compression Contention
 
-A known obstacle with applying PCA/KLT directly before GPU block compression is that formats like BC7 pack 4 channels into shared 4x4 block endpoints and interpolation indices, so uncorrelated latent channels compete for bit budget. JTC-Direct-BC7 addresses this with four coupled mechanisms:
+Applying PCA/KLT naively before BC7 causes uncorrelated latent channels inside the same 4x4 block to fight over shared endpoints and interpolation indices. JTC-Direct-BC7 addresses this with four coupled mechanisms:
 
-1. Spatial-frequency-aware Eckart–Young subspace split (`1x+1/2x`, `1x+1/4x`, `Adaptive`): in Pass 1 (`STATS`), the GPU computes the total weighted covariance $\boldsymbol{\Sigma}_w$, the within-4x4-block high-frequency covariance $\boldsymbol{\Sigma}_{\text{hi},4}$, and (for `1/4x` / `Adaptive`) the within-8x8-block covariance $\boldsymbol{\Sigma}_{\text{hi},8}$. When Plane 1 is subsampled, Plane 0's 4-channel basis is taken from the top-4 eigenvectors of the high-pass covariance so fine edges stay at full resolution, while Plane 1 carries the complementary orthogonal subspace whose energy is predominantly low-frequency. Within each 4-channel plane, we diagonalize the within-4x4-block covariance so BC7's local block endpoints see uncorrelated ramps.
-2. Exact GPU 35-partition channel solver for `1x+1x` (`SHADER_DIR_ENC_PART35`): when both planes are full resolution, placing two high-energy independent modes (such as albedo luminance and normal X) inside the same 4-channel BC7 block causes severe endpoint contention. Rather than using a fixed channel assignment, a compute shader evaluates all $\binom{8}{4}/2 = 35$ complementary 4+4 partitions directly on sampled 4x4 blocks and picks the split that minimizes combined BC7 block rank-1 residual across both planes.
-3. RD-optimal outlier clipping via $O(N)$ `std::nth_element`: each latent channel $z_k$ is mapped to $[0, 1]$ over an RD-optimal quantile interval $[\text{lo}_k, \text{hi}_k]$ that balances tail clipping error against interior BC7 quantization precision, computed in linear time on strided GPU samples.
+1. Spatial-frequency-aware Eckart–Young subspace split (`1x+1/2x`, `1x+1/4x`, `Adaptive`): in Pass 1 (`STATS`), the GPU computes the total weighted covariance $\boldsymbol{\Sigma}_w$, the within-4x4-block high-frequency covariance $\boldsymbol{\Sigma}_{\text{hi},4}$, and (for `1/4x` / `Adaptive`) the within-8x8-block covariance $\boldsymbol{\Sigma}_{\text{hi},8}$. When Plane 1 is subsampled, Plane 0 takes the top-4 eigenvectors of the high-pass covariance so fine edges stay at full resolution, while Plane 1 carries the complementary low-frequency subspace. Within each 4-channel plane, the within-4x4-block covariance is diagonalized so BC7 endpoints see uncorrelated ramps.
+2. Exact GPU 35-partition channel solver for `1x+1x` (`SHADER_DIR_ENC_PART35`): when both planes are full resolution, a compute shader evaluates all $\binom{8}{4}/2 = 35$ complementary 4+4 channel splits on sampled 4x4 blocks and picks the partition minimizing combined BC7 block rank-1 residual across both planes.
+3. RD-optimal outlier clipping via $O(N)$ `std::nth_element`: each latent channel $z_k$ is mapped to $[0, 1]$ over a quantile interval $[\text{lo}_k, \text{hi}_k]$ balancing tail clipping against interior BC7 quantization precision, computed in linear time on strided GPU samples.
 4. Exact PBR-space BC7 distortion weights: a unit quantization error $\Delta u_k$ in normalized latent channel $k$ induces weighted PBR MSE proportional to
 
 $$
@@ -101,7 +101,7 @@ $$
 
 Passing $\omega_k$ into every BC7 mode, rotation, partition, and endpoint error check ensures that BC7 Modes 1/3/4/5/6/7 allocate precision directly according to reconstructed PBR error.
 
-### 2.3 Multi-Mip Hardware-TMU 9x9 Ridge Regression Refit
+#### Multi-Mip Hardware-TMU 9x9 Ridge Regression Refit
 
 Instead of keeping the analytic inverse-KLT matrix $\mathbf{W}$ after encoding, we sample the live hardware-decoded BC7 `VkImage`s through `sampLinearClamp` across Mips 0, 1, and 2 simultaneously (computing exact 2x2 and 4x4 box-filtered ground truth in shared memory) and accumulate the 9x9 normal equations for $\boldsymbol{\phi}(\mathbf{x}) = [\mathbf{s}_0(\mathbf{x}),\, \mathbf{s}_1(\mathbf{x}),\, 1]^T$:
 
@@ -109,33 +109,50 @@ $$
 \left(\frac{1}{N}\sum_{\mathbf{x}} \boldsymbol{\phi}(\mathbf{x})\boldsymbol{\phi}(\mathbf{x})^T + \lambda \mathbf{I}_9\right) \mathbf{A}^T = \frac{1}{N}\sum_{\mathbf{x}} \boldsymbol{\phi}(\mathbf{x})\mathbf{y}(\mathbf{x})^T, \qquad \lambda = 10^{-6}.
 $$
 
-A single-workgroup GPU reduction (`SHADER_DIR_ENC_REDUCE`) collapses all workgroup sums into a 480-byte host readback, and the host solves the 9x9 `fp64` linear system in under 0.1 ms. This closed-form calibration simultaneously compensates for BC7 quantization bias, outlier clipping, and half/quarter-res bilinear upsampling across the mip chain, adding zero runtime cost.
+A single-workgroup GPU reduction (`SHADER_DIR_ENC_REDUCE`) collapses all workgroup sums into a 480-byte host readback, and the host solves the 9x9 `fp64` system in under 0.1 ms. This closed-form calibration simultaneously compensates for BC7 quantization bias, outlier clipping, and half/quarter-res bilinear upsampling across the mip chain at zero runtime cost.
 
-### 2.4 Vulkan Compute GPU Encoder (`src/gpu_jtc_direct_enc.hpp`)
+#### Vulkan Compute GPU Encoder (`src/gpu_jtc_direct_enc.hpp`)
 
-All encoding executes in pure `fp32` Vulkan Compute across three command submissions per material, using pre-allocated reusable scratch resources (averaging 5.6 ms/material on Bistro Adaptive on a GTX 1650):
+Encoding executes in pure `fp32` Vulkan Compute across three command submissions per material using pre-allocated scratch resources (5.6 ms/material average on Bistro Adaptive on a GTX 1650; ~2.0–3.1 ms per `512x512` procedural texture via zero-copy `encode_gpu_image()` with optional Toksvig normal-to-roughness mip filtering):
 
-1. Staging and `STATS` (Submit 1): PBR inputs are packed as two `RGBA8_UNORM` textures into a persistently mapped double-buffered staging slot, overlapping the next material's CPU pack asynchronously while the GPU runs Submit 3. Pass 1 (`STATS`) strides 16x16 tiles over a ~256x256 spatial budget for large textures and collapses all covariance sums on-GPU into a sub-1 KB host readback for the 8x8 eigendecomposition and RD-Adaptive resolution decision.
-2. `PART35` and `PROJECT` (Submit 2): for `1x+1x` materials, `SHADER_DIR_ENC_PART35` finds the exact optimal 4+4 channel partition across all 35 splits on GPU; `PROJECT` then writes the full-resolution `RGBA16F` latent planes and strided samples for `nth_element` quantile bounds.
+1. Staging and `STATS` (Submit 1): for host textures, inputs are packed as two `RGBA8_UNORM` textures into a persistently mapped double-buffered staging slot, overlapping the next material's CPU pack asynchronously while the GPU runs Submit 3. For procedural textures, the synthesizer writes directly into the encoder's GPU scratch images with zero CPU readback. Pass 1 (`STATS`) strides 16x16 tiles over a ~256x256 budget and collapses covariance sums on-GPU into a sub-1 KB readback for the 8x8 eigendecomposition and RD-Adaptive resolution choice.
+2. `PART35` and `PROJECT` (Submit 2): for `1x+1x` materials, `SHADER_DIR_ENC_PART35` selects the optimal 4+4 channel split on GPU; `PROJECT` then writes full-resolution `RGBA16F` latent planes and strided samples for quantile bounds.
 3. Fused `DOWNSAMPLE` → `BC7` → `CopyBufferToImage` → `RIDGE` (Submit 3):
-   - `DOWNSAMPLE` builds the box-filtered latent mip pyramid on GPU (Plane 1 reuses mip `m + divShift` directly).
-   - `BC7` evaluates weighted BC7 Modes 1, 3, 4, 5, 6, and 7 per 4x4 block with lossless Mode-6 flat-block early-out, Mode-4/7 error gating, and deduplicated 3D/1D least-squares line fits across Mode 5 and Mode 4 rotations. For 2-subset modes (Modes 1, 3, 7), the 32 primary BC7 partitions are traversed via a precomputed minimum-Hamming Hamiltonian walk (`BC7_P2_WALK32`) requiring 72 incremental pixel add/remove flips (vs 466 naive, 6.5x fewer ops) to screen all 32 partitions before refining the top 2 candidates.
-   - `vkCmdCopyBufferToImage` copies all encoded BC7 mips directly into the caller's target `VkImage`s with no CPU round-trip.
-   - `RIDGE` samples the live hardware BC7 images across Mips 0/1/2 and reduces the 9x9 system to a single 480-byte host readback.
+   - `DOWNSAMPLE` builds the box-filtered latent mip pyramid on GPU (Plane 1 reuses mip `m + divShift`).
+   - `BC7` evaluates weighted BC7 Modes 1, 3, 4, 5, 6, and 7 per 4x4 block with lossless Mode-6 flat-block early-out, Mode-4/7 error gating, and deduplicated 3D/1D least-squares line fits across Mode 5 and Mode 4 rotations. For 2-subset modes (Modes 1, 3, 7), the 32 primary BC7 partitions are traversed via a precomputed minimum-Hamming Hamiltonian walk (`BC7_P2_WALK32`) requiring 72 incremental pixel add/remove flips (vs. 466 naive, 6.5x fewer ops) before refining the top 2 candidates.
+   - `vkCmdCopyBufferToImage` copies all encoded BC7 mips directly into the caller's target `VkImage`s.
+   - `RIDGE` samples the live hardware BC7 images across Mips 0/1/2 and reduces the 9x9 system to a 480-byte host readback.
 
 ![Vulkan Compute GPU Encoder Performance & Bistro Pareto Frontier](results/gpu_encoder_performance.png)
 
-### 2.5 Positioning Relative to Other Texture Compression Approaches
+#### Positioning Relative to Other Texture Compression Approaches
 
-- Classic `BC1+BC5+BC1` (16 bpp base / 21.3 bpp w/ mips): universal hardware support and exact 16x aniso, but compresses each map blindly. JTC-Direct-BC7 matches or exceeds its shading speed while delivering either 36–40% less VRAM at higher PSNR (`1x+1/2x`, `Adaptive`) or +4.7 to +7.4 dB higher PSNR at equal VRAM (`1x+1x`).
-- Upstream `richgel999/nntc` (`c0=2, c1=4`, 10 bpp base / 13.3 bpp w/ mips): also runs on standard GPUs without MLPs, but uses nonlinear cross-scale decoding (degrading grazing-angle anisotropic filtering and increasing shading cost) and slow iterative encoding. At the same VRAM, JTC-Direct-BC7 is +3.8 to +5.1 dB higher in 3D rendered PSNR, shades 23–38% faster, and encodes several orders of magnitude faster on GPU.
-- Neural material codecs (NVIDIA RTX NTC / OpenNTC, 1.6–8 bpp base): reach much lower VRAM than any BC7-backed format (2x–5x smaller than `1x+1/2x`), making them the strongest option when extreme VRAM reduction is required on RTX 40/50-series GPUs with Cooperative Vectors and TAA. JTC-Direct-BC7 targets the practical 8.5–16 bpp production band on all GPUs where zero runtime overhead, exact hardware anisotropic filtering, and millisecond GPU encoding matter.
-- Companion `JTC-8ch + LRU` (`src/jtc8_codec.hpp`, `src/gpu_jtc8_enc.hpp`): included in this repository as a lower-bitrate (4.4–9.8 bpp compressed + 105 MB tile cache) variable-rate KLT virtual-texturing codec to contrast tile-cached software decoding against zero-cache hardware BC7 decoding in the same 3D scenes.
+- Classic `BC1+BC5+BC1` (16 bpp base / 21.3 bpp w/ mips): universal hardware support and exact 16x aniso, but compresses each map independently. JTC-Direct-BC7 matches or exceeds its shading speed while delivering either 36–40% less VRAM at higher PSNR (`1x+1/2x`, `Adaptive`) or +4.7 to +7.4 dB higher PSNR at equal VRAM (`1x+1x`).
+- Upstream `richgel999/nntc` (`c0=2, c1=4`, 10 bpp base / 13.3 bpp w/ mips): also runs on standard GPUs without MLPs, but uses nonlinear cross-scale decoding (degrading grazing-angle anisotropic filtering and increasing shading cost) and slow iterative encoding. At the same VRAM, JTC-Direct-BC7 scores +3.8 to +5.1 dB higher in 3D rendered PSNR, shades 23–38% faster, and encodes several orders of magnitude faster on GPU.
+- Neural material codecs (NVIDIA RTX NTC / OpenNTC, 1.6–8 bpp base): achieve much lower VRAM than any BC7-backed format (2x–5x smaller than `1x+1/2x`), making them the strongest choice when extreme VRAM reduction is required on RTX 40/50-series GPUs with Cooperative Vectors and TAA. JTC-Direct-BC7 targets the practical 8.5–16 bpp band on all GPUs where zero runtime overhead, exact hardware anisotropic filtering, and millisecond GPU encoding matter.
+- Companion `JTC-8ch + LRU` (`src/jtc8_codec.hpp`, `src/gpu_jtc8_enc.hpp`): included in this repository as a lower-bitrate (4.4–9.8 bpp compressed + 105 MB tile cache) variable-rate KLT virtual-texturing codec to contrast tile-cached software decoding against zero-cache hardware BC7 decoding in the same 3D scenes (`scene_bench` uses a 1920x1080 visibility-buffer deferred pipeline with 4x MSAA coplanar surface-merging and reconstructed UV derivatives).
 
-### 2.6 3D Benchmark Pipeline
+---
 
-- Visibility-buffer deferred shading (`src/scene_bench.cpp`, `src/scene_shaders.hpp`): renders 1920x1080 60-frame flythroughs with 16x anisotropic filtering, 2048x2048 hardware shadow maps, and exact screen-space UV partial derivatives (`dUVdx`, `dUVdy`) reconstructed from triangle vertices.
-- 4x MSAA coplanar surface-merging: compacts multi-sample visibility edges into an indirect-dispatched compute pass (`vkCmdDispatchIndirect`) while merging coplanar samples sharing a material/normal surface so interior pixels shade at 1x and edge pixels only shade unique surfaces.
+### 2.2 Streaming Procedural Planets & Destructible Solids (`planet_bench`)
+
+Pre-generating unique textures for every square meter of an entire planet is infeasible, while naive texture tiling looks repetitive at planetary scale. `planet_bench` (`src/planet_quadtree.hpp`, `src/planet_shaders.hpp`, `src/proc_materials.hpp`, `src/planet_bench.cpp`) implements a deterministic caching-vs-on-demand architecture powered by runtime JTC-Direct-BC7 baking:
+
+1. Separating cached vs. on-demand detail: expensive multi-pass PBR material palettes (rock, basalt, sand, grass, wood interior/bark) and hierarchical terrain tiles are synthesized once on GPU and cached as BC7 mip chains, while cheap high-frequency micro-grain is evaluated analytically in the fragment shader via hash-based 3D blue noise (`blueNoise3DMicro`) with zero texture lookups.
+2. Bicubic quadtree heightfield with 1 octave per level: each terrain tile samples its parent tile with bicubic Catmull-Rom upsampling and adds one octave of simplex noise, giving an amortized synthesis cost of 1.33 tiles of noise plus one filtered texture sample per tile. Deliberate macro features (continents, mountain ridges, valleys, volcanoes, impact craters) and runtime player/disaster edits deform the heightfield and rebake only the affected `256x256` tiles on demand.
+3. Uncompressed scratch pool & opportunistic idle-budget BC7 compaction: because BC7 encoding (~1.65 ms/tile) dominates procedural tile synthesis (~0.09 ms/tile), newly generated or edited tiles render immediately from an uncompressed `RGBA8` scratch pool sized lazily against live `VK_EXT_memory_budget` VRAM. Repeated edits to the same tile coalesce in place without re-encoding, and an opportunistic compactor compresses dirty tiles to JTC-Direct-BC7 only within spare GPU frame budget during calm frames.
+4. Latent-space variance-preserving hex-tiling & 3D solid interiors: because the JTC-Direct-BC7 decoder is linear, rotated variance-preserving hex-tiling (Heitz & Neyret 2018) runs directly on the BC7 latent planes before the 14-instruction matrix decode, eliminating planetary-scale repetition while keeping exact hardware anisotropic filtering. Destructible 3D solids (cut boulders, split wood planks) use world-space biplanar/triplanar projection so freshly exposed rock and wood interiors show coherent internal mineral veins and growth rings without UV seams.
+
+---
+
+### 2.3 Seed-Driven Procedural Worlds & Morphogenetic Flora (`universe_bench`)
+
+`universe_bench` (`src/universe_genomes.hpp`, `src/universe_evolution.hpp`, `src/universe_synth.hpp`, `src/universe_flora.hpp`, `src/universe_shaders.hpp`, `src/universe_bench.cpp`) extends the runtime BC7 baking pipeline into a full seed-driven world generator that produces Earth biomes and extrapolated exoplanets from 0.4–2.9 KB of physical parameters and DNA:
+
+1. Zero-copy GPU PBR material & foliage synthesizer (`src/universe_synth.hpp`): a 2-pass Vulkan Compute pipeline writes directly into the JTC-Direct-BC7 encoder's scratch images (zero CPU readback, with Toksvig normal-to-roughness mip filtering). Pass 1 combines tileable C2 quintic gradient Perlin noise (`gradNoiseTile`), 2-pass exact border-distance Voronoi (`voronoiExactTile`), a complex-phasor Gabor/Phacelle wavelet field (`aeolianRipplesTile`) for curving bifurcating wind ripples with smooth leeward slip-faces, chiseled non-periodic granite/basalt/sandstone/ore generators (with diagonal cross-bedding and vertical manganese desert varnish), a depth-sorted micro-element scatterer (`scatterShapesTile` for pebbles, needles, dead leaves, clustered volcanic vesicles, and bark lenticels), and procedural foliage/blossom cutout atlases (bifurcating broadleaf branchlets with inter-leaf AO, conifer boughs, compound fronds, veined blossoms, cactus ribs). Pass 2 computes multi-scale Scharr normals (`±1, ±2, ±5 px`), 8-direction × 4-step heightfield Horizon AO, and Laplacian edge-wear curvature into 8 channels (`RGB`, `Nxy`, roughness, metallic/alpha, height/emissive/translucency).
+2. Eroded terrain geomorphology & 3D SDF landmarks (`src/universe_flora.hpp`): evaluates Rune Skovbo Johansen's stateless Phacelle Noise & Advanced Terrain Erosion Filter (`phacelle_noise_cpu`, `apply_runevision_erosion`) across CPU threads over a `512x512` grid with stacked fading, ridge/crease rounding, straight-gully tributary propagation, and a parallel `ridgeMap`, followed by 6 sweeps of angle-of-repose thermal erosion (talus cones) and `O(N)` bucket-sorted D8 hydrological flow accumulation—packed into an `RGBA32F` GPU geomorphology map (`height, talus, flow, ridgeMap`) and rendered on a foreground-focused camera-warped mesh. Non-heightfield overhangs and landmarks (sandstone arches, karst sea-bridges, basalt lava-tube arches, glacial ice arches, and fractured cliff outcrops) are extracted from a `46×30×22` 3D volumetric SDF via 5-iteration clamped Gauss-Seidel QEF Dual Contouring (`build_sdf_monument`) with Worley `F2-F1` fracture cleavage and baked 3D cavity AO, alongside hexagonal basalt columns, hoodoos, and fallen nurse logs.
+3. Physics-driven morphogenetic botany & self-thinning ecosystems (`src/universe_genomes.hpp`, `src/universe_evolution.hpp`, `src/universe_flora.hpp`): continuous `PlanetPhysics` (`insolation`, `hydrosphere`, `atmosphere`, `tectonics`, `wind`, `gravity`, `xenobiology`, `magmaHeat`) evolve compact `BotanyDNA` stage descriptors (`422–818 bytes/species`) executed by a single unified organism builder (`build_morpho_organism`). Broadleaf trees, banyan mangroves, and weeping willows grow via 3D space colonization across 5 overlapping crown lobes with Leonardo da Vinci pipe-model radii ($r^{2.35} = \sum r_{\text{child}}^{2.35}$), twist-free parallel-transport bark tubes, buttress roots, and cupped multi-card foliage clouds with spherical canopy normals and dual-lobe SSS. `populate_planet_ecosystem` scores abiotic terrain viability (slope, `ridgeMap` moisture, aspect, snowline, water distance) and runs a 3-generation self-thinning succession pass with separate canopy-competition and trunk-exclusion radii. Up to 65,536 world-locked curved Bézier grass blades are scattered and frustum-culled in compute (`vkCmdDrawIndirect`) with seamless BC7 soil root blending.
+4. Real-time 1080p HDR Vulkan renderer (`src/universe_shaders.hpp`, `src/universe_bench.cpp`): stages all scene meshes into `DEVICE_LOCAL` GDDR5 VRAM, runs a vertex-only Early-Z depth pre-pass before `EQUAL`-tested opaque shading to eliminate terrain/foliage overdraw, and draws the volumetric skybox last at `z = 1.0` (`LESS_OR_EQUAL`) so Early-Z culls ~70% of occluded 4-step cloud pixels. Terrain shading uses power-sharpened sparse `±40°` rotated hex-tiling with exact chain-rule normal unrotation, conditional lowland/highland/cliff decoding, zero-stretch 3D biplanar cliffs, fast single-channel 3-step foreground POM, aperiodic cliff stratigraphy and desert varnish, and rocky-slope GPU `phacelleMicro` rain rills. Lighting combines Turquin multi-scattering GGX, Charlie grazing sheen, analytical hemisphere sky IBL, 8/4-tap IGN-rotated Vogel-disk PCF shadows (with backface early-out), 5-step heightfield horizon self-shadows, half-res (`960x540`) Jimenez GTAO + screen-space contact shadows, 4-mip Karis HDR bloom, and AgX filmic tonemapping.
 
 ---
 
@@ -146,7 +163,7 @@ All encoding executes in pure `fp32` Vulkan Compute across three command submiss
 - OS / compiler: Linux with `g++` supporting C++20 (`-std=c++20 -O3 -march=native`).
 - Vulkan: Vulkan 1.2 driver and headers (`libvulkan-dev`) and Google `shaderc` (`libshaderc-dev`).
 - Python 3 (optional, for asset downloads and plots): `numpy` and `Pillow` (`PIL`) for plotting (`download_assets.py` uses stdlib only).
-- Optional 3D scene assets (excluded from git): fetched on demand via `scripts/download_assets.py` into `assets/sponza/` (~51 MB) and `assets/bistro/` (~2.1 GB). Standalone `./jtc_bench` requires no external assets.
+- Optional 3D scene assets (needed only for `scene_bench`; excluded from git): fetched on demand via `scripts/download_assets.py` into `assets/sponza/` (~51 MB) and `assets/bistro/` (~2.1 GB). `jtc_bench`, `planet_bench`, and `universe_bench` require no external assets.
 - Optional (for NNTC head-to-head comparison): clone and build [`richgel999/nntc`](https://github.com/richgel999/nntc) at `/tmp/nntc/build/nntc_encode`.
 
 ### Building
@@ -157,26 +174,31 @@ make all
 
 # Or build individual targets
 make scene_bench
-make universe_bench
 make planet_bench
+make universe_bench
 ```
 
-### Downloading Optional 3D Scene Assets
-
-`scene_bench` skips any scene whose assets are not present on disk:
+### Running the Procedural World Benchmarks (No External Assets Required)
 
 ```bash
-# Khronos Sponza (~51 MB)
-python3 scripts/download_assets.py --sponza
+# 32-asset GPU PBR taxonomy, 9 Earth-to-exoplanet 1080p HDR worlds & 12-species botany showcase
+./universe_bench && python3 scripts/plot_universe_bench.py
 
-# Amazon Lumberyard Bistro (~2.1 GB)
-python3 scripts/download_assets.py --bistro
-
-# Both (~2.15 GB)
-python3 scripts/download_assets.py --all
+# Orbit-to-ground quadtree planet, dynamic crater rebake, opportunistic BC7 pacing & cut solids
+./planet_bench && python3 scripts/plot_planet_bench.py
 ```
 
-### Running the 3D Scene Benchmarks
+### Running the 3D Scene Compression Benchmarks (`scene_bench`)
+
+Fetch optional Sponza and/or Bistro assets (`scene_bench` skips any scene not present on disk):
+
+```bash
+python3 scripts/download_assets.py --sponza   # Khronos Sponza (~51 MB)
+python3 scripts/download_assets.py --bistro   # Amazon Lumberyard Bistro (~2.1 GB)
+python3 scripts/download_assets.py --all      # Both (~2.15 GB)
+```
+
+Run benchmarks:
 
 ```bash
 # Default comparison on Sponza & Bistro (1x, 1920x1080, 16x Aniso) including Adaptive, 1x+1/2x, 1x+1x
@@ -204,7 +226,7 @@ python3 scripts/download_assets.py --all
 ./scene_bench --direct-only --cpu-direct
 ```
 
-CLI flags:
+CLI flags for `scene_bench`:
 
 - `--sponza-only`, `--bistro-only`: run a single scene.
 - `--msaa4`: enable 4x MSAA 2-pass visibility buffer with coplanar surface-merging.
@@ -230,32 +252,21 @@ Upstream `richgel999/nntc` defaults to CUDA 12.4 and `sm_80+`. On CUDA 12.0 + GT
 
 `src/nntc_scene_helper.hpp` auto-detects CUDA support via `nntc_encode --help-advanced` and `nvidia-smi`, running `--backend cuda` with 1 GPU worker to avoid 4 GB VRAM contention and falling back to 4 parallel `--backend cpu` workers when CUDA is unavailable.
 
-### Regenerating Charts & Visual Diff Sheets
+### Regenerating Scene Compression Charts
 
 ```bash
-# Multi-scene 8-mode dashboard & 7-mode visual comparison sheets (Sponza 1x, Bistro 1x & 4x MSAA)
-python3 scripts/plot_scene_direct.py
-
-# Sponza GPU-to-GPU (JTC-Direct-BC7 Vulkan vs NNTC-Fast/Default CUDA) chart & Frame-30 error strip
-python3 scripts/plot_sponza_gpu_vs_nntc.py
-
-# Vulkan Compute GPU encoder performance, Bistro Pareto & pipeline breakdown
-python3 scripts/plot_gpu_encoder_profile.py
-
-# Procedural universe 32-asset taxonomy, 9-world gallery & 12-species botany showcase
-./universe_bench && python3 scripts/plot_universe_bench.py
-
-# Orbit-to-ground procedural planet quadtree & dynamic-edit pacing charts
-./planet_bench && python3 scripts/plot_planet_bench.py
+python3 scripts/plot_scene_direct.py          # Multi-scene 8-mode dashboard & 7-mode visual comparisons
+python3 scripts/plot_sponza_gpu_vs_nntc.py    # Sponza GPU-to-GPU chart & Frame-30 error strip
+python3 scripts/plot_gpu_encoder_profile.py   # Vulkan GPU encoder performance, Bistro Pareto & breakdown
 ```
 
 ---
 
 ## 4. Benchmark Results & Screenshots
 
-All measurements below were captured on an NVIDIA GeForce GTX 1650 (`sm_75`, 4 GB VRAM) + AMD Ryzen 7 5800HS (16 threads) at 1920x1080, 16x anisotropic filtering, 60-frame camera flythroughs. Frame times are medians over steady-state frames 1–59. Rendered PSNR and MAE (0–255) are averaged over frames 0, 30, and 59 against `Uncompressed-RGBA8`.
+All measurements below were captured on an NVIDIA GeForce GTX 1650 (`sm_75`, 4 GB VRAM) + AMD Ryzen 7 5800HS (16 threads) at 1920x1080. For `scene_bench`, frame times are medians over steady-state frames 1–59 (16x anisotropic filtering), and rendered PSNR and MAE (0–255) are averaged over frames 0, 30, and 59 against `Uncompressed-RGBA8`.
 
-### 4.1 Same-GPU Encode Speed (GTX 1650)
+### 4.1 Same-GPU Encode Speed (`scene_bench`, GTX 1650)
 
 | Codec & Backend | Bitrate (w/ mips) | Per-Material Avg | Full Sponza (26 mats, 25.2 Mpx) | Full Bistro (196 mats, 160.8 Mpx) | Speed vs NNTC-Default |
 |---|---:|---:|---:|---:|---:|
@@ -325,63 +336,23 @@ Upstream `nntc_encode` performs iterative conjugate-gradient / sparse solves and
 
 ![Bistro 4x MSAA Visual Comparison](results/scene_direct_bistro_msaa4.png)
 
----
+### 4.4 Streaming Procedural Planet & Destructible Solids (`planet_bench`, GTX 1650 @ 1920x1080)
 
-## 5. Runtime Procedural Content Generation (`universe_bench` & `planet_bench`)
+- Streaming tile bake & VRAM: bakes 52 visible `256x256` quadtree terrain tiles on demand at 1.85 ms/tile (0.09 ms height/splat synthesis + 0.12 ms upload + 1.65 ms JTC-Direct-BC7 encode) and 512x512 material palettes at 3.15 ms/material, using 7.90 MB total VRAM (3.10 MB palette + 4.80 MB tile pool) vs. 56.0 MB uncompressed (7.1x smaller) and 14.0 MB `BC1+BC5+BC1`.
+- Dynamic crater rebake & opportunistic pacing: rebaking 4 crater-deformed tiles synchronously takes 8.99 ms (2.25 ms/tile). Across a 60-frame rapid-edit and flight test, synchronous BC7 encoding spikes to 19.47 ms/frame (p95: 19.16 ms, 44 encodes), whereas the opportunistic idle-budget compactor renders immediately from uncompressed scratch slots (peaking at 8 raw slots, coalescing 25 repeated edits, draining to 0 during calm frames) and caps worst-case frame time at 11.71 ms (p95: 11.29 ms).
+- Render time & fidelity: 1.15–2.97 ms orbit-to-plateau and 12.48 ms close-up cut 3D solids at 1080p, scoring 46.0–50.2 dB rendered PSNR on planetary views against uncompressed ground truth.
 
-Because the Vulkan Compute JTC-Direct-BC7 encoder compresses a 512x512 8-channel PBR texture directly from GPU storage images in ~2–3 ms with zero CPU readback, it doubles as a **runtime procedural texture baker** for infinite procedural worlds. Every rock, mineral, soil, bark, leaf atlas, eroded landscape, and 3D plant in `universe_bench` and `planet_bench` is synthesized on-GPU from compact 64-bit seeds (~0.4–3.0 KB of DNA per entire planet) and immediately compressed into hardware BC7 mip chains (~3.33 MB VRAM per 10-material world vs. 26.7 MB uncompressed).
+![Orbit-to-Ground Procedural Planet Showcase](results/planet_descent_showcase.png)
 
-### 5.1 Zero-Copy GPU PBR Material & Foliage Synthesizer (`src/universe_synth.hpp`)
+### 4.5 Procedural Material Taxonomy, Botany & 9-World Benchmarks (`universe_bench`, GTX 1650 @ 1920x1080)
 
-All procedural textures are generated by a 2-pass Vulkan Compute synthesizer (`SHADER_UNIV_MAT_PASS1` + `SHADER_UNIV_MAT_PASS2`) straight into `RGBA8_UNORM` GPU images and fed zero-copy into `GpuJtcDirectEncoder::encode_gpu_image()` with Toksvig normal-to-roughness mip filtering:
-
-- **Aperiodic GPU material synthesis (`aeolianRipplesTile`, `gradNoiseTile`, `voronoiExactTile`):** periodic C2 quintic gradient Perlin noise, 2-pass exact border-distance Voronoi, and a tileable **complex-phasor Gabor/Phacelle wavelet ripple field** (`aeolianRipplesTile`) generate bifurcating curving desert sand ripples with smooth leeward slip-faces, chiseled granite/gneiss/basalt cliff faces, pinching 2D Navajo-style cross-bedded sandstone with vertical manganese desert varnish, hydrothermal ore lodes, and mud desiccation cracks without periodic ruler banding.
-- **Physical micro-element scatterer (`scatterShapesTile`):** scatters 3D pebbles, pine needles, twigs, dead leaves, clustered volcanic vesicles, and birch bark lenticels across the tileable heightfield with deterministic depth sorting.
-- **Multi-scale heightfield derivatives & baked Horizon AO (Pass 2):** derives tangent normals via multi-scale Scharr filters (`±1, ±2, ±5 px`), computes 8-direction × 4-step heightfield Horizon AO (`HBAO`) plus Laplacian edge-wear curvature directly into albedo and roughness, and writes 8 channels (`RGB` albedo, `XY` normal, roughness, metallic/alpha-cutout, height/emissive/translucency).
-- **Botanical foliage & blossom atlases:** synthesizes alpha-cutout broadleaf twigs, conifer pine boughs, serrated fern/palm fronds, and veined flower petals with subsurface translucency masks in the same 2-pass pipeline (`~2.27 ms/asset` average at 256x256; `~30–33 ms` warm bake to synthesize and BC7-encode all 10 512x512 world materials).
+GPU material and foliage synthesis averages 2.27 ms/asset across the 32-asset taxonomy at `256x256`, and 30.0–32.6 ms warm to synthesize and BC7-encode all 10 `512x512` 8-channel materials for a planet (`3.33 MB` BC7 VRAM vs. `26.7 MB` uncompressed).
 
 ![32-Asset Procedural PBR Taxonomy Catalog](results/universe_taxonomy_catalog.png)
 
-### 5.2 Runevision Phacelle Noise & Advanced Terrain Erosion (`src/universe_flora.hpp`, `src/universe_shaders.hpp`)
-
-To give procedural worlds realistic branching mountain geology without iterative hydraulic simulation, `src/universe_flora.hpp` implements Rune Skovbo Johansen's stateless **Phacelle Noise & Advanced Terrain Erosion Filter** (March 2026, MPL-2.0):
-
-- **Phacelle Noise (`phacelle_noise_cpu`):** evaluates a `4x4` jittered Worley cell neighborhood with Gaussian bell blending (`max(0, exp(-2r^2) - 0.01111)`), aligning cosine (height) and sine (derivative) stripes orthogonal to the local downhill gradient, with partial unit-circle normalization (`max(1 - normalization, length)`) to maintain crisp gully amplitudes without loopy cancellation spikes.
-- **Stacked Fading, Straight Gullies & Parallel Ridge Map (`apply_runevision_erosion`):**
-  - Feeds smooth C2 quintic gradient Perlin massifs (`grad_noise2_cpu` / `smooth_fbm2_cpu`) + rivers + calderas into 4–5 octaves of scale-invariant erosion (`strength * scale`, `lacunarity = 2.0`, `gain = 0.5`).
-  - Uses altitude-mapped `fadeTarget` (`-1` in valleys, `+1` on peaks) with `ease_out` and `pow_inv(combiMask, detail)` stacked fading, separate ridge vs. crease edge rounding (`smooth_start`), unmasked `sign(sin)` straight-gully slope propagation for clean tributary branching, and `gullyWeight` peak sharpening.
-  - Emits a parallel dendritic `ridgeMap` (`[-1, +1]`, `-1` in drainage creases, `+1` on exposed arêtes) without rounding or `gullyWeight`.
-  - Applies geological shapers in physical order: pre-strata erosion on `Red Rock Mesa` cuts branching canyons straight through horizontal sandstone caprock benches, while wind-swept `Sahara Oasis` dunes and `Airless Ore` impact craters disable hydraulic erosion (`erosionStrength = 0`).
-- **Multithreaded `512x512` Geomorphology & Camera-Warped Mesh:** `build_terrain_mesh` evaluates the `512x512` Phacelle-eroded heightfield across CPU threads, runs 6 sweeps of angle-of-repose **thermal erosion** to deposit realistic cliff-base talus/scree cones, and computes an `O(N)` bucket-sorted **D8 hydrological flow accumulation** map—packing `(height, talusNorm, flowNorm, ridgeMap01)` into a `512x512` `RGBA32F` GPU terrain map (`terrainHeightMap`). The rendered `512x512` mesh applies a smooth monotonic coordinate warp focused on the foreground/midground (~2.4× denser vertex spacing at zero extra triangle cost).
-- **Material & Micro-Relief Shading (`mode == 0`):** `ridgeMap`, thermal `talusNorm`, and D8 `flowNorm` drive dendritic cavity AO, cliff-base scree aprons, wet glossy alluvial stream beds (or dry arid washes), alpine snow couloirs, and bare arête crests—paired with **3-step fast single-channel foreground Parallax Occlusion Mapping (`decodeHeightOnlyBC7`)**, Reoriented Normal Mapping (`blendRNM`), power-sharpened sparse rotated hex-tiling with exact chain-rule normal unrotation, zero-stretch 3D world-space biplanar cliff projection (`decodeBiplanar`), aperiodic 2D/3D cliff stratigraphy & vertical desert varnish, and a seamless symmetric `3x3` foreground GPU `phacelleMicro` pass for sub-meter rain rills on rocky slopes (`wRock > 0.22`).
-
-### 5.3 SOTA Procedural Content: Space Colonization Trees, 3D SDF Dual-Contouring Geology & Self-Thinning Ecology (`src/universe_flora.hpp`, `src/universe_evolution.hpp`, `src/universe_synth.hpp`)
-
-All Earth and extrapolated exoplanet flora are generated by one unified morphogenetic engine (`build_morpho_organism`) driven by compact `BotanyDNA` stage descriptors (`422–818 bytes/species`), derived continuously from `PlanetPhysics` (`insolation`, `hydrosphere`, `atmosphere`, `tectonics`, `wind`, `gravity`, `xenobiology`, `magmaHeat`):
-
-- **3D Space Colonization + Leonardo da Vinci Pipe Model (`ORG_SPACE_COLONIZE`, Runions 2007 / Palubicki SIGGRAPH 2009):** broadleaf oaks, sprawling banyan mangroves, and weeping willows grow iteratively toward attraction points seeded across 5 asymmetric overlapping crown lobes, apply node relocation smoothing, compute structurally exact branch diameters bottom-up via Leonardo da Vinci's pipe law ($r^{2.35} = \sum r_{\text{child}}^{2.35}$), and sweep twist-free **Parallel-Transport generalized cylinder bark tubes** with terrain-conforming buttress roots. Terminal and intermediate twigs automatically receive 4-card cupped `ORG_SPRAY_CLUMP` foliage clouds, weeping curtains, or blossoms with **spherical volumetric canopy shape normals**, shell/height depth AO, and **dual-lobe botanical SSS**. Conifers grow real 3D drooping-to-upturned wooden primary boughs clothed in irregular needle pads.
-- **3D Volumetric SDF + QEF Sharp-Feature Dual Contouring Geology (`build_sdf_monument`, Ju et al. SIGGRAPH 2002):** extracts genuine non-heightfield 3D rock formations via a `46×30×22` 3D SDF grid with secant edge refinement, 5-iteration clamped Gauss-Seidel QEF sharp-feature vertex placement, Worley `F2-F1` blocky fracture cleavage, and baked 3D volumetric cavity AO—creating hollow **Monument Valley stratified sandstone arches**, **undercut limestone karst bridges**, **chiseled basalt lava-tube arches**, **faceted sapphire glacial ice arches**, and **Houdini-style overhanging stratified cliff outcrops**, paired with Giant's Causeway **hexagonal basalt columns**, **sandstone hoodoos**, and **fallen nurse logs**.
-- **Abiotic Viability & Self-Thinning Ecological Succession (`populate_planet_ecosystem`, Lane & Prusinkiewicz 2002 / Far Cry 5 GDC):** scores every terrain coordinate by slope, `ridgeMap` valley moisture, sun-aspect warmth, snowline altitude, and water proximity; runs a 3-generation plant community simulation (ancient old-growth champions → self-thinning mature stands → young forest-edge saplings), then layers shade-tolerant ferns, nurse-log halos, and sunlit meadow wildflowers using separate canopy-competition and trunk-exclusion priority radii.
-- **SpeedTree-Style GPU Branch-Cluster & Material Atlases (`src/universe_synth.hpp`):** synthesizes 3-level bifurcating woody broadleaf branchlets with 28 overlapping varied leaves + inter-leaf drop-shadow AO, 9-shoot asymmetric feathered conifer boughs, sub-serrated compound ferns, double-ring ruffled veined blossoms, hierarchical lichen-plated bark, and starburst-spined cactus areoles at `2.29 ms/asset` on GPU.
-- **Zero-CPU-geometry GPU Bézier meadow grass (`SHADER_UNIV_GRASS_CULL` / `SHADER_UNIV_GRASS_VERT`):** a compute pass scatters up to 65,536 world-locked candidate blades across an `84 m × 84 m` patch ahead of the camera using `terrainHeightMap`, clustering them into Voronoi tufts and culling by frustum, slope, water level, oasis shore band, snowline, and D8 drainage moisture (`vkCmdDrawIndirect`). The vertex shader procedurally evaluates a 5-segment tapered cubic Bézier 3D blade with wind sway, V-folded keel normals, and view-dependent blade thickening; the fragment shader blends root color seamlessly into the underlying BC7 terrain soil (`decodeAlbedoOnlyBC7`) with fast 4-tap PCF + cloud shadows and dual-lobe SSS.
-
 ![12-Species Unified-Grammar 3D Botany Showcase](results/universe_flora_showcase.png)
 
-### 5.4 HDR Atmosphere, Shadows, PBR & Post-Processing (`src/universe_shaders.hpp`, `src/universe_bench.cpp`)
-
-All worlds render into a linear **`R16G16B16A16_SFLOAT` HDR** target with full physical lighting and compute post-processing:
-
-- **Early-Z depth pre-pass & VRAM mesh staging:** All scene vertex/index buffers are staged into `DEVICE_LOCAL` GDDR5 VRAM, opaque geometry fills the depth buffer via a vertex-only pre-pass (`pipeDepthPrepass`, `EQUAL` shade pass), and the volumetric skybox draws last with `LESS_OR_EQUAL` at `z = 1.0` so hardware Early-Z culls ~70% of occluded cloud pixels.
-- **Volumetric clouds & Rayleigh/Mie sky:** 4-step billowy cumulus clouds (Beer-Powder + dual-lobe Henyey-Greenstein scattering with fast 2-octave sun optical depth), physical Rayleigh/Mie aerial perspective on distant ridges, and projected terrain/water cloud shadows (`evalCloudShadow`).
-- **Combined 3-tier shadowing:** 2048×2048 IGN-rotated Vogel-Disk PCF shadow map (8-tap on terrain/boulders with backface early-out, 4-tap on high-overdraw grass & canopy foliage) + 5-step exponential GPU heightfield horizon ray-marched distant mountain self-shadows (`sampleTerrainHorizonShadow`) + 6-step screen-space micro sun contact shadows.
-- **Energy-conserving PBR & sparse rotated hex-tiling:** Turquin 2019 Multi-Scattering GGX energy compensation, Lagarde specular AO, Charlie velvety grazing sheen, power-sharpened sparse `±40°` rotated hex-tiling with exact chain-rule normal unrotation, and analytical hemisphere/sun sky IBL.
-- **Compute Post-Processing Pipeline:** Half-resolution (`960×540`) Jimenez 2016 horizon-based **GTAO + screen-space contact shadows** (`SHADER_UNIV_GTAO`) -> 4-mip Karis-weighted Jimenez COD:AW HDR Bloom pyramid (`SHADER_UNIV_BLOOM_DOWN` / `UP`) -> **AgX Punchy** filmic tonemapping with optical vignette and 1/255 IGN sRGB dithering (`SHADER_UNIV_POST_AGX`).
-
-### 5.5 Nine Earth-to-Exoplanet Worlds (`universe_bench`, GTX 1650 @ 1920x1080)
-
-All 9 worlds share the same geomorphology terrain engine, botany interpreter, GPU Bézier grass carpet, HDR AgX/Bloom/GTAO pipeline, and 10-material zero-copy JTC-Direct-BC7 material system (`3.33 MB` BC7 VRAM vs. `26.7 MB` uncompressed):
-
-| World | Biome / Geomorphology & 3D SDF Landmarks | Warm Bake (10×512² Synth + BC7) | 1080p HDR Render (GTX 1650) | Scene Tris (+GPU Grass) | Total Planet DNA |
+| World | Biome / Geomorphology & 3D SDF Landmarks | Warm Bake (10x512² Synth + BC7) | 1080p HDR Render (GTX 1650) | Scene Tris (+GPU Grass) | Total Planet DNA |
 |---|---|---:|---:|---:|---:|
 | Alpine Valley | Eroded glacial valley, self-thinning redwood/oak stands & nurse logs | 126.5 ms (cold) / ~32 ms | 19.90 ms (50 FPS) | 1,309k + grass | 2,906 B |
 | Guilin Karst | Eroded limestone monoliths, SDF karst sea-arch, bamboo & space-colonized willows | 31.9 ms | 9.74 ms (103 FPS) | 1,550k + grass | 1,824 B |
@@ -395,20 +366,11 @@ All 9 worlds share the same geomorphology terrain engine, botany interpreter, GP
 
 ![9-World Earth-to-Exoplanet Eroded Procedural Gallery](results/universe_worlds_gallery.png)
 
-### 5.6 Orbit-to-Ground Quadtree Terrain & Procedural Solids (`planet_bench`)
-
-`planet_bench` (`src/planet_quadtree.hpp`, `src/planet_shaders.hpp`, `src/proc_materials.hpp`) benchmarks streaming on-demand JTC-Direct-BC7 tile baking and runtime terrain deformation from orbit down to ground level:
-
-- **Streaming tile pool & dynamic edit rebake:** bakes 52 visible `256x256` terrain tiles on demand at `1.85 ms/tile` (`0.09 ms` height/splat synth + `0.12 ms` GPU upload + `1.65 ms` JTC-Direct-BC7 encode) and rebakes 4 crater-deformed tiles in `8.99 ms` (`2.25 ms/tile`), using `7.90 MB` VRAM total (`3.10 MB` 512² palette + `4.80 MB` tile pool) vs. `56.0 MB` uncompressed (`7.1x` smaller) and `14.0 MB` `BC1+BC5+BC1`.
-- **Latent-space variance-preserving hex-tiling & biplanar solids:** tiles BC7 materials in linear latent space (preserving exact hardware anisotropic filtering) and renders cut 3D rock/wood solids with analytical blue-noise micro-grain at 46–50 dB rendered PSNR vs. uncompressed ground truth (`1.15–2.97 ms` orbit-to-plateau, `12.48 ms` close-up ground solids at 1080p).
-
-![Orbit-to-Ground Procedural Planet Showcase](results/planet_descent_showcase.png)
-
 ---
 
-## 6. More about how it works
+## 5. More about how it works
 
-If you have written a shader that samples an albedo map, a normal map, and a roughness/metallic map, you have all the background needed to understand how JTC-Direct-BC7 works.
+If you have written a shader that samples an albedo map, a normal map, and a roughness/metallic map, you have all the background needed to understand both the texture codec and how the procedural world engine uses it.
 
 ### Compressing PBR Textures Separately Wastes Space
 
@@ -447,15 +409,22 @@ $$
 M \cdot \bigl(\text{avg}(s)\bigr) + b \;=\; \text{avg}\bigl(M \cdot s + b\bigr).
 $$
 
-The shader issues one or two ordinary `textureGrad()` calls—getting full hardware BC7 decompression, mipmapping, and 16x anisotropic filtering—and reconstructs all PBR channels in 14 `dot()` instructions. On Sponza and Bistro 1x, `JTC-Direct-BC7 (Adaptive)` shades faster than standard `BC1+BC5+BC1` (0.92 ms vs 1.05 ms on Sponza; 1.01 ms vs 1.02 ms on Bistro) because most materials issue 1–2 texture fetches instead of 3 and read 40% less VRAM.
+The shader issues one or two ordinary `textureGrad()` calls—getting full hardware BC7 decompression, mipmapping, and anisotropic filtering—and reconstructs all PBR channels in 14 `dot()` instructions. On Sponza and Bistro 1x, `JTC-Direct-BC7 (Adaptive)` shades faster than standard `BC1+BC5+BC1` (0.92 ms vs. 1.05 ms on Sponza; 1.01 ms vs. 1.02 ms on Bistro) because most materials issue 1–2 texture fetches instead of 3 and read 40% less VRAM.
 
-### Optimizations
+### Why Linear Compression Unlocks Runtime Procedural Worlds
 
-1. Spatial-frequency subspace split and GPU 35-partition search: instead of splitting `L0..L3` vs `L4..L7` by global variance alone, the encoder measures within-4x4-block variance so sharp edges always land in full-res Plane 0 while smooth gradients go to Plane 1. For full-res `1x+1x` materials, `SHADER_DIR_ENC_PART35` tests all 35 ways to divide 8 channels into two 4-channel BC7 blocks so loud independent modes (like albedo brightness and normal X) do not fight over the same BC7 block endpoints.
-2. PBR-space weighted BC7 with a 72-flip Hamiltonian walk: inside a BC7 block, `L0` typically has far more visual impact than `L3`. Passing each latent channel's exact PBR sensitivity weight $\omega_k$ into the BC7 encoder (Modes 1, 3, 4, 5, 6, 7) directs endpoints and index bits toward channels that matter visually. To keep 2-subset BC7 modes (Modes 1, 3, 7) fast on GPU, the 32 primary 2-region partition patterns are traversed in minimum-Hamming order (`BC7_P2_WALK32`), flipping on average 2 pixels per step (72 flips total vs 466 naive, 6.5x fewer ops).
-3. Multi-mip hardware-TMU ridge regression refit: immediately after compressing the textures to BC7, a compute pass samples the live BC7 `VkImage`s through the hardware bilinear sampler across Mips 0, 1, and 2 and solves a 9x9 least-squares (ridge) system on the host (< 0.1 ms) for the optimal `(M0, M1, bias)` matrix. This cleans up systematic BC7 quantization, outlier clipping, and upsampling bias across the mip chain at zero runtime cost.
+Two properties of JTC-Direct-BC7 directly solve the hardest problems of procedural planets:
+
+1. Caching vs. on-demand computation: because everything procedural is deterministic, caching is simply a tradeoff between generation cost and storage cost. Expensive multi-pass material textures (wavelet sand ripples, cross-bedded sandstone, Horizon AO, foliage branch atlases) and bicubic quadtree heightfield tiles are synthesized once on GPU and compressed straight into BC7 mip chains in 2–3 ms with zero CPU readback—cutting planetary VRAM by 7–8x without frame hitches (and falling back to an uncompressed scratch pool with idle-time BC7 compaction during rapid edits). Cheap sub-centimeter surface micro-grain is computed on the fly in the fragment shader from analytical 3D blue noise instead of burning VRAM.
+2. Tile-free surfaces directly in compressed space: because linear decoding commutes with weighted blending, variance-preserving hex-tiling blends rotated tile samples directly on the compressed BC7 latent vectors before expanding to PBR. Paired with exact chain-rule normal unrotation and 3D biplanar projection for cliffs and cut rock interiors, a single 3.33 MB BC7 material palette can cover an entire eroded planet without visible grid repetition.
+
+### Key Encoder Optimizations
+
+1. Spatial-frequency subspace split and GPU 35-partition search: measures within-4x4-block variance so sharp edges always land in full-res Plane 0 while smooth gradients go to Plane 1. For full-res `1x+1x` materials, `SHADER_DIR_ENC_PART35` tests all 35 ways to divide 8 channels into two 4-channel BC7 blocks so loud independent modes (like albedo brightness and normal X) do not fight over the same BC7 block endpoints.
+2. PBR-space weighted BC7 with a 72-flip Hamiltonian walk: passing each latent channel's exact PBR sensitivity weight $\omega_k$ into the BC7 encoder (Modes 1, 3, 4, 5, 6, 7) directs endpoints and index bits toward channels that matter visually. To keep 2-subset BC7 modes (Modes 1, 3, 7) fast on GPU, the 32 primary 2-region partition patterns are traversed in minimum-Hamming order (`BC7_P2_WALK32`), flipping on average 2 pixels per step (72 flips total vs. 466 naive, 6.5x fewer ops).
+3. Multi-mip hardware-TMU ridge regression refit: immediately after compressing to BC7, a compute pass samples the live BC7 `VkImage`s through the hardware bilinear sampler across Mips 0, 1, and 2 and solves a 9x9 least-squares (ridge) system on the host (< 0.1 ms) for the optimal `(M0, M1, bias)` matrix, cleaning up systematic BC7 quantization, outlier clipping, and upsampling bias across the mip chain at zero runtime cost.
 4. RD-Adaptive per-material resolution: a lightweight multi-mip rate-distortion formula predicts the error and VRAM cost of 1x1, 1/4x, 1/2x, and 1x Plane 1 directly from the Pass-1 covariance stats before BC7 encoding begins, automatically dropping Plane 1 on simple materials and reserving full `1x+1x` for complex ones.
-5. Fast `fp32` Vulkan Compute encoder (5–7 ms/material): packing inputs as `RGBA8_UNORM` with double-buffered async CPU prefetch (overlapping the next material's pack with the current GPU encode), reducing `STATS`/`RIDGE` on-GPU to sub-1 KB readbacks, using linear-time `nth_element` quantile clipping, and copying encoded BC7 blocks directly into target `VkImage`s keeps the entire Bistro scene at 1.0–1.4 s on a GTX 1650.
+5. Fast `fp32` Vulkan Compute pipeline (5–7 ms/material): packing inputs as `RGBA8_UNORM` with double-buffered async CPU prefetch (or writing procedural outputs directly into GPU scratch images), reducing `STATS`/`RIDGE` on-GPU to sub-1 KB readbacks, using linear-time `nth_element` quantile clipping, and copying encoded BC7 blocks directly into target `VkImage`s keeps the entire Bistro scene at 1.0–1.4 s and a 10-material procedural planet bake at ~31 ms on a GTX 1650.
 
 ### Repository Map
 
@@ -463,16 +432,16 @@ The shader issues one or two ordinary `textureGrad()` calls—getting full hardw
 |---|---|
 | `src/jtc_direct.hpp` | `JTC-Direct-BC7` CPU reference encoder, weighted KLT, BC4/BC5/BC7 packing, and ridge refit |
 | `src/bc7_fast.hpp` | Weighted hardware-exact BC7 CPU encoder & decoder (Modes 1, 3, 4, 5, 6, 7) |
-| `src/gpu_jtc_direct_enc.hpp` | Vulkan Compute GPU encoder (RD-Adaptive, `STATS`, `PART35`, `PROJECT`, `DOWNSAMPLE`, 72-flip `BC7`, multi-mip `RIDGE`) |
+| `src/gpu_jtc_direct_enc.hpp` | Vulkan Compute GPU encoder (RD-Adaptive, zero-copy `encode_gpu_image`, `STATS`, `PART35`, `PROJECT`, `DOWNSAMPLE`, 72-flip `BC7`, multi-mip `RIDGE`) |
 | `src/scene_bench.cpp` | 3D Sponza & Bistro visibility-buffer benchmark (1x & 4x MSAA, 8 modes) |
 | `src/scene_shaders.hpp` | GLSL shaders for visibility pass, 4x MSAA surface merging, Uncompressed, BCn, `JTC-Direct-BC7` (w/ single-fetch fast path), NNTC, and `JTC-8ch+LRU` |
 | `src/nntc_scene_helper.hpp` | Upstream `nntc_encode` (CUDA/CPU) scene harness, disk caching, and DDS/JSON loader |
-| `src/jtc8_codec.hpp`, `src/gpu_jtc8_enc.hpp` | Companion ultra-low-bitrate `JTC-8ch` virtual-texturing codec & Vulkan GPU encoder |
-| `src/universe_genomes.hpp`, `src/universe_evolution.hpp` | Physics-driven `PlanetPhysics`, `TerrainDNA` (with Runevision erosion controls), `MaterialGenome`, and `BotanyDNA` evolution |
-| `src/universe_synth.hpp` | 2-pass Vulkan Compute PBR material & foliage synthesizer (C2 Perlin, exact Voronoi, micro-scatter, Scharr normals, HBAO) |
-| `src/universe_flora.hpp` | Runevision Phacelle Noise & Advanced Terrain Erosion Filter, parallel `512x512` terrain mesh builder, and single-grammar 3D botany engine |
-| `src/universe_shaders.hpp`, `src/universe_bench.cpp` | 1080p planetary renderer (biplanar cliffs, `ridgeMap` dendritic shading, GPU `phacelleMicro`, pahoehoe lava, clouds/auroras) & 9-world benchmark |
-| `src/proc_materials.hpp`, `src/planet_quadtree.hpp`, `src/planet_shaders.hpp`, `src/planet_bench.cpp` | Orbit-to-ground quadtree terrain tile baker, dynamic edit rebaker, variance-preserving latent hex-tiling, and 3D procedural solids benchmark |
+| `src/jtc8_codec.hpp`, `src/gpu_jtc8_enc.hpp` | Companion lower-bitrate `JTC-8ch` virtual-texturing codec & Vulkan GPU encoder |
+| `src/proc_materials.hpp`, `src/planet_quadtree.hpp`, `src/planet_shaders.hpp`, `src/planet_bench.cpp` | Streaming bicubic quadtree planet, dynamic crater rebaking, opportunistic `VK_EXT_memory_budget` BC7 compactor, latent hex-tiling, and 3D cut solids benchmark |
+| `src/universe_genomes.hpp`, `src/universe_evolution.hpp` | Physics-driven `PlanetPhysics`, `TerrainDNA`, `MaterialGenome`, and `BotanyDNA` evolution |
+| `src/universe_synth.hpp` | 2-pass zero-copy Vulkan Compute PBR material & foliage synthesizer (`aeolianRipplesTile`, C2 Perlin, exact Voronoi, micro-scatter, Scharr normals, HBAO) |
+| `src/universe_flora.hpp` | Runevision Phacelle terrain erosion, thermal talus, D8 flow, 3D SDF QEF Dual Contouring landmarks, 3D space colonization trees, and self-thinning ecosystems |
+| `src/universe_shaders.hpp`, `src/universe_bench.cpp` | 1080p HDR planetary renderer (Early-Z depth pre-pass, VRAM mesh staging, sparse rotated hex-tiling, biplanar cliffs, GPU Bézier grass, clouds/shadows/GTAO/AgX) & 9-world benchmark |
 | `scripts/download_assets.py` | Optional on-demand downloader for Khronos Sponza (~51 MB) and Amazon Lumberyard Bistro (~2.1 GB) |
-| `scripts/plot_scene_direct.py`, `scripts/plot_sponza_gpu_vs_nntc.py`, `scripts/plot_gpu_encoder_profile.py` | Pure-PIL benchmark dashboards, GPU encoder breakdown & visual error-map generators |
-| `scripts/plot_universe_bench.py`, `scripts/plot_planet_bench.py` | Pure-PIL procedural taxonomy, 9-world gallery, 12-species botany showcase, and orbit-to-ground planet benchmark plotters |
+| `scripts/plot_scene_direct.py`, `scripts/plot_sponza_gpu_vs_nntc.py`, `scripts/plot_gpu_encoder_profile.py` | Pure-PIL compression benchmark dashboards, GPU encoder breakdown & visual error-map generators |
+| `scripts/plot_universe_bench.py`, `scripts/plot_planet_bench.py` | Pure-PIL procedural taxonomy, 9-world gallery, 12-species botany showcase, and orbit-to-ground planet plotters |
