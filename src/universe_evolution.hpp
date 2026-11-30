@@ -58,228 +58,219 @@ inline BotanyDNA evolve_botany_dna(uint64_t seed, const PlanetPhysics& phys,
         dna.label = (phys.insolation < 0.28f) ? "Alpine Frost-Spruce" : "Giant Redwood Spire";
         dna.tier = 0;
         auto& roots = add();
-        roots.parentStage = -1; roots.matSlot = barkSlot; roots.count = 5; roots.sides = 6; roots.segs = 5;
-        roots.length = 2.2f; roots.baseRadius = 0.26f; roots.tipRadius = 0.04f;
-        roots.pitchBase = 1.22f; roots.gravitropism = -0.35f; roots.dropToGround = 1.0f; roots.divAngle = 0.0f;
+        roots.parentStage = -1; roots.matSlot = barkSlot; roots.count = 6; roots.sides = 6; roots.segs = 5;
+        roots.length = 2.5f; roots.baseRadius = 0.30f; roots.tipRadius = 0.05f;
+        roots.pitchBase = 1.24f; roots.gravitropism = -0.35f; roots.dropToGround = 1.0f; roots.gnarl = 0.22f; roots.divAngle = 0.0f;
 
         auto& trunk = add();
-        trunk.parentStage = -1; trunk.matSlot = barkSlot; trunk.count = 1; trunk.sides = 9; trunk.segs = 10;
-        trunk.length = rng.range(11.2f, 13.4f); trunk.baseRadius = 0.48f; trunk.tipRadius = 0.05f;
-        trunk.pitchBase = 0.03f; trunk.gravitropism = 0.97f; trunk.gnarl = 0.04f + windBend * 0.14f; trunk.baseFlare = 0.62f;
-        trunk.ribCount = 7.0f; trunk.ribAmp = 0.09f;
+        trunk.parentStage = -1; trunk.matSlot = barkSlot; trunk.count = 1; trunk.sides = 10; trunk.segs = 11;
+        trunk.length = rng.range(12.2f, 14.6f); trunk.baseRadius = 0.56f; trunk.tipRadius = 0.05f;
+        trunk.pitchBase = 0.03f; trunk.gravitropism = 0.96f; trunk.gnarl = 0.08f + windBend * 0.16f; trunk.baseFlare = 0.80f;
+        trunk.ribCount = 9.0f; trunk.ribAmp = 0.11f;
 
-        auto& boughs = add();
-        boughs.parentStage = 1; boughs.kind = ORG_KEELED_CARD; boughs.matSlot = leafSlot;
-        boughs.count = 7; boughs.whorls = 15; boughs.startT = 0.16f; boughs.endT = 0.99f;
-        boughs.divAngle = 0.0f; boughs.pitchBase = 1.66f; boughs.pitchEnd = 0.72f;
-        boughs.envPeakT = 0.14f; boughs.envSharp = 1.02f;
-        boughs.length = rng.range(4.1f, 4.9f); boughs.baseRadius = 1.55f; boughs.tipRadius = 0.42f;
-        boughs.vCrease = 0.28f; boughs.gravitropism = -0.42f; boughs.tipUpturn = 0.36f; boughs.segs = 5;
+        // REAL 3D drooping-to-upturned wooden primary boughs (no flat paper cards stuck on a bare pole!)
+        auto& woodBoughs = add();
+        woodBoughs.parentStage = 1; woodBoughs.matSlot = barkSlot;
+        woodBoughs.count = 4; woodBoughs.whorls = 9; woodBoughs.startT = 0.22f; woodBoughs.endT = 0.94f;
+        woodBoughs.divAngle = 2.39996f; woodBoughs.pitchBase = 1.62f; woodBoughs.pitchEnd = 0.74f;
+        woodBoughs.envPeakT = 0.16f; woodBoughs.envSharp = 1.08f;
+        woodBoughs.length = rng.range(3.8f, 4.6f); woodBoughs.baseRadius = 0.13f; woodBoughs.tipRadius = 0.022f;
+        woodBoughs.gravitropism = -0.38f; woodBoughs.tipUpturn = 0.52f; woodBoughs.gnarl = 0.28f;
+        woodBoughs.sides = 5; woodBoughs.segs = 5; woodBoughs.spawnProb = 0.86f;
 
-        auto& boughsFill = add();
-        boughsFill.parentStage = 1; boughsFill.kind = ORG_KEELED_CARD; boughsFill.matSlot = leafSlot;
-        boughsFill.count = 5; boughsFill.whorls = 12; boughsFill.startT = 0.22f; boughsFill.endT = 0.95f;
-        boughsFill.divAngle = 2.39996f; boughsFill.pitchBase = 1.42f; boughsFill.pitchEnd = 0.60f;
-        boughsFill.envPeakT = 0.20f; boughsFill.envSharp = 1.10f;
-        boughsFill.length = 3.1f; boughsFill.baseRadius = 1.18f; boughsFill.tipRadius = 0.36f;
-        boughsFill.vCrease = 0.22f; boughsFill.gravitropism = -0.25f; boughsFill.tipUpturn = 0.44f; boughsFill.segs = 4;
+        // Irregular 3D billowing conifer needle pads clothing the wooden boughs
+        auto& needlePads = add();
+        needlePads.parentStage = 2; needlePads.kind = ORG_SPRAY_CLUMP; needlePads.matSlot = leafSlot;
+        needlePads.count = 2; needlePads.whorls = 3; needlePads.startT = 0.34f; needlePads.endT = 1.0f;
+        needlePads.length = 1.75f; needlePads.baseRadius = 0.96f; needlePads.vCrease = 0.26f; needlePads.spawnProb = 0.90f;
+
+        // Feathered upper spruce spire tip
+        auto& spireTop = add();
+        spireTop.parentStage = 1; spireTop.kind = ORG_KEELED_CARD; spireTop.matSlot = leafSlot;
+        spireTop.count = 5; spireTop.whorls = 6; spireTop.startT = 0.82f; spireTop.endT = 0.99f;
+        spireTop.divAngle = 2.39996f; spireTop.pitchBase = 1.05f; spireTop.pitchEnd = 0.35f;
+        spireTop.envPeakT = 0.05f; spireTop.envSharp = 1.25f;
+        spireTop.length = 1.85f; spireTop.baseRadius = 0.65f; spireTop.tipRadius = 0.16f;
+        spireTop.vCrease = 0.26f; spireTop.gravitropism = -0.15f; spireTop.tipUpturn = 0.35f; spireTop.segs = 4;
 
         auto& cones = add();
-        cones.parentStage = 1; cones.matSlot = 5; cones.count = 3; cones.whorls = 6;
-        cones.startT = 0.32f; cones.endT = 0.86f; cones.pitchBase = 1.38f; cones.pitchEnd = 1.05f;
-        cones.length = 0.48f; cones.baseRadius = 0.075f; cones.tipRadius = 0.02f;
+        cones.parentStage = 2; cones.matSlot = 5; cones.count = 1; cones.whorls = 2;
+        cones.startT = 0.45f; cones.endT = 0.82f; cones.pitchBase = 1.45f; cones.pitchEnd = 1.20f;
+        cones.length = 0.42f; cones.baseRadius = 0.068f; cones.tipRadius = 0.018f;
         cones.bulgePos = 0.48f; cones.bulgeAmp = 0.68f; cones.nodePinch = 0.20f; cones.nodeFreq = 6.0f;
-        cones.gravitropism = -0.95f; cones.sides = 7; cones.segs = 5; cones.spawnProb = 0.78f;
+        cones.gravitropism = -0.95f; cones.sides = 6; cones.segs = 4; cones.spawnProb = 0.42f;
 
     } else if (f == FORM_BRAIDED_OAK) {
-        dna.label = (phys.insolation > 0.62f) ? "Braided Pagoda Acacia" : "Braided Flowering Oak";
+        dna.label = (phys.insolation > 0.62f) ? "Space-Colonized Pagoda Acacia" : "Space-Colonized Flowering Oak";
         dna.tier = 0;
-        auto& roots = add();
-        roots.parentStage = -1; roots.matSlot = barkSlot; roots.count = 5; roots.sides = 6; roots.segs = 6;
-        roots.length = 3.0f; roots.baseRadius = 0.24f; roots.tipRadius = 0.04f;
-        roots.pitchBase = 1.35f; roots.dropToGround = 1.0f; roots.gnarl = 0.38f; roots.divAngle = 0.0f;
-
-        auto& stems = add();
-        stems.parentStage = -1; stems.matSlot = barkSlot; stems.count = 3; stems.sides = 8; stems.segs = 9;
-        stems.length = rng.range(5.6f, 6.8f); stems.baseRadius = 0.26f; stems.tipRadius = 0.12f;
-        stems.pitchBase = 0.16f; stems.braidTwist = 3.4f; stems.gravitropism = 0.68f; stems.gnarl = 0.22f;
-        stems.baseFlare = 0.48f; stems.divAngle = 0.0f;
-
-        auto& limbs = add();
-        limbs.parentStage = 1; limbs.matSlot = barkSlot; limbs.count = 2; limbs.whorls = 2;
-        limbs.recurseMax = 2; limbs.recurseDecay = 0.66f;
-        limbs.startT = 0.60f; limbs.endT = 0.98f; limbs.pitchBase = 0.94f; limbs.pitchEnd = 0.56f;
-        limbs.length = 3.6f; limbs.baseRadius = 0.15f; limbs.tipRadius = 0.025f;
-        limbs.gravitropism = 0.18f; limbs.gnarl = 0.34f; limbs.sides = 6; limbs.segs = 5;
+        // SOTA 1: 3D Space Colonization + Leonardo da Vinci Pipe Model (r^2.35) gnarled multi-lobe oak skeleton!
+        auto& skel = add();
+        skel.parentStage = -1; skel.kind = ORG_SPACE_COLONIZE; skel.matSlot = barkSlot;
+        skel.whorls = 5; skel.startT = 0.34f; skel.pitchBase = (phys.insolation > 0.62f) ? 0.52f : 0.74f;
+        skel.length = rng.range(9.0f, 10.6f); skel.baseRadius = rng.range(4.8f, 5.8f); skel.tipRadius = 0.024f;
+        skel.gravitropism = 0.30f; skel.gnarl = 0.36f; skel.baseFlare = 1.05f;
+        skel.ribCount = 7.0f; skel.ribAmp = 0.13f;
 
         auto& canopy = add();
-        canopy.parentStage = 2; canopy.kind = ORG_SPRAY_CLUMP; canopy.matSlot = leafSlot;
-        canopy.count = 2; canopy.whorls = 2; canopy.startT = 0.50f; canopy.endT = 1.0f;
-        canopy.length = 2.05f; canopy.baseRadius = 1.12f; canopy.vCrease = 0.24f;
+        canopy.parentStage = 0; canopy.kind = ORG_SPRAY_CLUMP; canopy.matSlot = leafSlot;
+        canopy.count = 2; canopy.whorls = 3; canopy.startT = 0.44f; canopy.endT = 1.0f;
+        canopy.length = 2.05f; canopy.baseRadius = 1.18f; canopy.vCrease = 0.26f;
 
         auto& blooms = add();
-        blooms.parentStage = 2; blooms.kind = ORG_SPRAY_CLUMP; blooms.matSlot = accentSlot;
-        blooms.count = 2; blooms.whorls = 2; blooms.startT = 0.62f; blooms.endT = 1.0f;
-        blooms.length = 1.15f; blooms.baseRadius = 0.66f; blooms.spawnProb = 0.65f; blooms.emissive = biolum * 0.5f;
-
-        auto& brackets = add();
-        brackets.parentStage = 1; brackets.matSlot = 5; brackets.uvMode = 1;
-        brackets.count = 2; brackets.whorls = 3; brackets.startT = 0.24f; brackets.endT = 0.60f;
-        brackets.pitchBase = 1.50f; brackets.pitchEnd = 1.50f;
-        brackets.length = 0.15f; brackets.baseRadius = 0.06f; brackets.tipRadius = 0.38f;
-        brackets.flatness = 0.32f; brackets.bellFlare = 0.68f; brackets.ribCount = 11.0f; brackets.ribAmp = 0.12f;
-        brackets.sides = 10; brackets.segs = 4; brackets.spawnProb = 0.78f;
+        blooms.parentStage = 0; blooms.kind = ORG_SPRAY_CLUMP; blooms.matSlot = accentSlot;
+        blooms.count = 2; blooms.whorls = 2; blooms.startT = 0.68f; blooms.endT = 1.0f;
+        blooms.length = 1.10f; blooms.baseRadius = 0.66f; blooms.spawnProb = 0.52f; blooms.emissive = biolum * 0.5f;
 
     } else if (f == FORM_BANYAN_MANGROVE) {
         dna.label = "Banyan Prop-Root Mangrove";
         dna.tier = 0;
-        auto& bole = add();
-        bole.parentStage = -1; bole.matSlot = barkSlot; bole.count = 2; bole.sides = 8; bole.segs = 8;
-        bole.length = 5.4f; bole.baseRadius = 0.38f; bole.tipRadius = 0.16f;
-        bole.pitchBase = 0.22f; bole.braidTwist = 1.6f; bole.baseFlare = 0.70f;
-        bole.ribCount = 7.0f; bole.ribAmp = 0.14f; bole.gravitropism = 0.74f; bole.divAngle = 0.0f;
+        // Splayed arching mangrove/banyan buttress stilt-roots gripping mud & shallow lagoon water!
+        auto& stiltRoots = add();
+        stiltRoots.parentStage = -1; stiltRoots.matSlot = barkSlot; stiltRoots.count = 7; stiltRoots.sides = 6; stiltRoots.segs = 7;
+        stiltRoots.length = 3.2f; stiltRoots.baseRadius = 0.26f; stiltRoots.tipRadius = 0.09f;
+        stiltRoots.pitchBase = 1.18f; stiltRoots.gravitropism = -0.82f; stiltRoots.dropToGround = 1.0f;
+        stiltRoots.gnarl = 0.44f; stiltRoots.divAngle = 0.0f;
 
-        auto& boughs = add();
-        boughs.parentStage = 0; boughs.matSlot = barkSlot; boughs.count = 3; boughs.whorls = 2;
-        boughs.recurseMax = 1; boughs.recurseDecay = 0.70f;
-        boughs.startT = 0.66f; boughs.endT = 0.98f; boughs.pitchBase = 1.18f; boughs.pitchEnd = 0.80f;
-        boughs.length = 4.8f; boughs.baseRadius = 0.17f; boughs.tipRadius = 0.03f;
-        boughs.gravitropism = 0.06f; boughs.gnarl = 0.36f; boughs.sides = 6; boughs.segs = 5;
+        // SOTA 1: Wide spreading Space-Colonized Banyan canopy skeleton with massive ancient trunk & forked boughs!
+        auto& skel = add();
+        skel.parentStage = -1; skel.kind = ORG_SPACE_COLONIZE; skel.matSlot = barkSlot;
+        skel.whorls = 5; skel.startT = 0.25f; skel.pitchBase = 0.46f;
+        skel.length = 8.4f; skel.baseRadius = 6.2f; skel.tipRadius = 0.032f;
+        skel.gravitropism = 0.18f; skel.gnarl = 0.44f; skel.baseFlare = 1.45f;
+        skel.ribCount = 9.0f; skel.ribAmp = 0.18f;
 
+        // Sparse organic gnarled aerial prop-roots hugging inner boughs!
         auto& propRoots = add();
-        propRoots.parentStage = 1; propRoots.matSlot = barkSlot; propRoots.count = 1; propRoots.whorls = 3;
-        propRoots.startT = 0.28f; propRoots.endT = 0.85f; propRoots.pitchBase = 1.57f; propRoots.pitchEnd = 1.57f;
-        propRoots.length = 7.2f; propRoots.baseRadius = 0.055f; propRoots.tipRadius = 0.105f;
-        propRoots.gravitropism = -1.0f; propRoots.dropToGround = 1.0f; propRoots.gnarl = 0.24f;
-        propRoots.sides = 6; propRoots.segs = 7; propRoots.spawnProb = 0.56f;
+        propRoots.parentStage = 1; propRoots.matSlot = barkSlot; propRoots.count = 1; propRoots.whorls = 1;
+        propRoots.startT = 0.14f; propRoots.endT = 0.40f; propRoots.pitchBase = 1.48f; propRoots.pitchEnd = 1.48f;
+        propRoots.length = 5.0f; propRoots.baseRadius = 0.092f; propRoots.tipRadius = 0.165f;
+        propRoots.gravitropism = -0.95f; propRoots.dropToGround = 1.0f; propRoots.gnarl = 0.54f;
+        propRoots.sides = 6; propRoots.segs = 7; propRoots.spawnProb = 0.14f;
 
         auto& leaves = add();
         leaves.parentStage = 1; leaves.kind = ORG_SPRAY_CLUMP; leaves.matSlot = leafSlot;
-        leaves.count = 2; leaves.whorls = 3; leaves.startT = 0.32f; leaves.endT = 1.0f;
-        leaves.length = 2.25f; leaves.baseRadius = 1.22f; leaves.vCrease = 0.26f;
+        leaves.count = 2; leaves.whorls = 3; leaves.startT = 0.42f; leaves.endT = 1.0f;
+        leaves.length = 2.05f; leaves.baseRadius = 1.20f; leaves.vCrease = 0.28f;
 
     } else if (f == FORM_WEEPING_WILLOW) {
         dna.label = "Weeping Veil-Willow";
         dna.tier = 0;
-        auto& trunk = add();
-        trunk.parentStage = -1; trunk.matSlot = barkSlot; trunk.count = 1; trunk.sides = 9; trunk.segs = 9;
-        trunk.length = 6.2f; trunk.baseRadius = 0.44f; trunk.tipRadius = 0.18f;
-        trunk.baseFlare = 0.68f; trunk.gravitropism = 0.78f; trunk.gnarl = 0.30f;
-        trunk.ribCount = 6.0f; trunk.ribAmp = 0.09f;
+        // SOTA 1: Space-Colonized arching weeping willow bough structure!
+        auto& skel = add();
+        skel.parentStage = -1; skel.kind = ORG_SPACE_COLONIZE; skel.matSlot = barkSlot;
+        skel.whorls = 5; skel.startT = 0.36f; skel.pitchBase = 0.66f;
+        skel.length = 9.2f; skel.baseRadius = 5.4f; skel.tipRadius = 0.022f;
+        skel.gravitropism = 0.20f; skel.gnarl = 0.34f; skel.baseFlare = 0.92f;
+        skel.ribCount = 7.0f; skel.ribAmp = 0.11f;
 
-        auto& archLimbs = add();
-        archLimbs.parentStage = 0; archLimbs.matSlot = barkSlot; archLimbs.count = 6; archLimbs.whorls = 2;
-        archLimbs.startT = 0.62f; archLimbs.endT = 0.98f; archLimbs.pitchBase = 0.78f; archLimbs.pitchEnd = 0.42f;
-        archLimbs.length = 4.8f; archLimbs.baseRadius = 0.14f; archLimbs.tipRadius = 0.03f;
-        archLimbs.gravitropism = -0.22f; archLimbs.tipUpturn = -0.42f; archLimbs.gnarl = 0.25f;
-        archLimbs.sides = 6; archLimbs.segs = 6;
-
-        auto& whips = add();
-        whips.parentStage = 1; whips.kind = ORG_KEELED_CARD; whips.matSlot = leafSlot;
-        whips.count = 4; whips.whorls = 6; whips.startT = 0.24f; whips.endT = 1.0f;
-        whips.pitchBase = 2.15f; whips.pitchEnd = 2.35f;
-        whips.length = 5.1f; whips.baseRadius = 0.46f; whips.tipRadius = 0.18f;
-        whips.vCrease = 0.24f; whips.gravitropism = -0.98f; whips.gnarl = 0.10f; whips.segs = 6;
-
+        // Lush billowing upper willow dome
         auto& crownCap = add();
-        crownCap.parentStage = 1; crownCap.kind = ORG_SPRAY_CLUMP; crownCap.matSlot = leafSlot;
-        crownCap.count = 2; crownCap.whorls = 3; crownCap.startT = 0.22f; crownCap.endT = 0.88f;
-        crownCap.length = 1.75f; crownCap.baseRadius = 0.88f;
+        crownCap.parentStage = 0; crownCap.kind = ORG_SPRAY_CLUMP; crownCap.matSlot = leafSlot;
+        crownCap.count = 2; crownCap.whorls = 2; crownCap.startT = 0.40f; crownCap.endT = 0.98f;
+        crownCap.length = 1.95f; crownCap.baseRadius = 1.14f;
+
+        // Feathery lush varied-length drooping willow tresses hovering gracefully above the grass!
+        auto& whips = add();
+        whips.parentStage = 0; whips.kind = ORG_KEELED_CARD; whips.matSlot = leafSlot;
+        whips.count = 2; whips.whorls = 3; whips.startT = 0.38f; whips.endT = 1.0f;
+        whips.pitchBase = 2.02f; whips.pitchEnd = 2.26f;
+        whips.length = 2.85f; whips.baseRadius = 0.34f; whips.tipRadius = 0.09f;
+        whips.vCrease = 0.30f; whips.gravitropism = -0.94f; whips.gnarl = 0.36f; whips.segs = 6; whips.spawnProb = 0.72f;
 
     } else if (f == FORM_BAMBOO_GROVE) {
         dna.label = "Segmented Bamboo Grove";
         dna.tier = 1;
         auto& culms = add();
         culms.parentStage = -1; culms.matSlot = 7; culms.uvMode = 2;
-        culms.count = 10; culms.groundSpread = 1.55f; culms.sides = 8; culms.segs = 14;
-        culms.length = rng.range(8.2f, 9.8f); culms.baseRadius = 0.105f; culms.tipRadius = 0.026f;
-        culms.nodePinch = 0.26f; culms.nodeFreq = 13.0f;
-        culms.pitchBase = 0.12f; culms.gravitropism = 0.72f; culms.tipUpturn = -0.34f; culms.gnarl = 0.14f;
+        culms.count = 14; culms.groundSpread = 1.75f; culms.sides = 8; culms.segs = 14;
+        culms.length = rng.range(8.4f, 11.2f); culms.baseRadius = 0.064f; culms.tipRadius = 0.014f;
+        culms.nodePinch = 0.26f; culms.nodeFreq = 16.0f;
+        culms.pitchBase = 0.22f; culms.gravitropism = 0.48f; culms.tipUpturn = -0.52f; culms.gnarl = 0.18f;
 
         auto& twigs = add();
         twigs.parentStage = 0; twigs.matSlot = 7; twigs.uvMode = 2;
-        twigs.count = 2; twigs.whorls = 7; twigs.startT = 0.44f; twigs.endT = 0.98f;
-        twigs.divAngle = 3.14159f; twigs.pitchBase = 0.72f; twigs.pitchEnd = 0.45f;
-        twigs.length = 1.45f; twigs.baseRadius = 0.018f; twigs.tipRadius = 0.006f;
-        twigs.gravitropism = -0.20f; twigs.sides = 4; twigs.segs = 3;
+        twigs.count = 2; twigs.whorls = 7; twigs.startT = 0.46f; twigs.endT = 0.98f;
+        twigs.divAngle = 3.14159f; twigs.pitchBase = 0.85f; twigs.pitchEnd = 0.55f;
+        twigs.length = 1.40f; twigs.baseRadius = 0.014f; twigs.tipRadius = 0.005f;
+        twigs.gravitropism = -0.35f; twigs.sides = 4; twigs.segs = 3;
 
         auto& blades = add();
         blades.parentStage = 1; blades.kind = ORG_KEELED_CARD; blades.matSlot = leafSlot;
-        blades.count = 4; blades.whorls = 3; blades.startT = 0.30f; blades.endT = 1.0f;
-        blades.length = 1.32f; blades.baseRadius = 0.30f; blades.tipRadius = 0.06f;
-        blades.vCrease = 0.28f; blades.gravitropism = -0.40f; blades.segs = 4;
+        blades.count = 3; blades.whorls = 3; blades.startT = 0.32f; blades.endT = 1.0f;
+        blades.length = 1.05f; blades.baseRadius = 0.22f; blades.tipRadius = 0.045f;
+        blades.vCrease = 0.26f; blades.gravitropism = -0.58f; blades.segs = 4;
 
     } else if (f == FORM_PINNATE_PALM) {
         dna.label = "3D Pinnate Date Palm";
         dna.tier = 0;
         auto& trunk = add();
-        trunk.parentStage = -1; trunk.matSlot = barkSlot; trunk.count = 1; trunk.sides = 9; trunk.segs = 12;
-        trunk.length = rng.range(8.2f, 9.8f); trunk.baseRadius = 0.35f; trunk.tipRadius = 0.16f;
-        trunk.nodePinch = 0.16f; trunk.nodeFreq = 20.0f; trunk.baseFlare = 0.48f;
-        trunk.pitchBase = 0.24f; trunk.gravitropism = 0.55f; trunk.tipUpturn = 0.45f; trunk.gnarl = 0.20f;
+        trunk.parentStage = -1; trunk.matSlot = barkSlot; trunk.count = 1; trunk.sides = 9; trunk.segs = 14;
+        trunk.length = rng.range(8.4f, 10.6f); trunk.baseRadius = 0.36f; trunk.tipRadius = 0.17f;
+        trunk.nodePinch = 0.22f; trunk.nodeFreq = 28.0f; trunk.baseFlare = 0.55f;
+        trunk.pitchBase = 0.30f; trunk.gravitropism = 0.50f; trunk.tipUpturn = 0.52f; trunk.gnarl = 0.24f;
 
         auto& rachis = add();
         rachis.parentStage = 0; rachis.matSlot = leafSlot; rachis.uvMode = 2;
-        rachis.count = 9; rachis.whorls = 2; rachis.startT = 0.94f; rachis.endT = 1.0f;
-        rachis.divAngle = 0.0f; rachis.pitchBase = 1.36f; rachis.pitchEnd = 0.68f;
-        rachis.length = 4.35f; rachis.baseRadius = 0.058f; rachis.tipRadius = 0.012f;
-        rachis.gravitropism = -0.84f; rachis.tipUpturn = -0.68f; rachis.sides = 5; rachis.segs = 8;
+        rachis.count = 7; rachis.whorls = 2; rachis.startT = 0.93f; rachis.endT = 1.0f;
+        rachis.divAngle = 0.0f; rachis.pitchBase = 1.48f; rachis.pitchEnd = 0.56f;
+        rachis.length = 4.65f; rachis.baseRadius = 0.060f; rachis.tipRadius = 0.012f;
+        rachis.gravitropism = -0.90f; rachis.tipUpturn = -0.74f; rachis.sides = 5; rachis.segs = 8;
 
         auto& leaflets = add();
         leaflets.parentStage = 1; leaflets.matSlot = leafSlot; leaflets.uvMode = 2;
-        leaflets.count = 2; leaflets.whorls = 13; leaflets.startT = 0.14f; leaflets.endT = 0.96f;
-        leaflets.divAngle = 3.14159f; leaflets.pitchBase = 1.05f; leaflets.pitchEnd = 0.45f;
-        leaflets.envPeakT = 0.42f; leaflets.envSharp = 1.1f;
-        leaflets.length = 1.18f; leaflets.baseRadius = 0.12f; leaflets.tipRadius = 0.008f;
-        leaflets.flatness = 0.12f; leaflets.vCrease = 0.38f; leaflets.gravitropism = -0.65f;
+        leaflets.count = 2; leaflets.whorls = 15; leaflets.startT = 0.12f; leaflets.endT = 0.97f;
+        leaflets.divAngle = 3.14159f; leaflets.pitchBase = 1.08f; leaflets.pitchEnd = 0.42f;
+        leaflets.envPeakT = 0.42f; leaflets.envSharp = 1.05f;
+        leaflets.length = 1.24f; leaflets.baseRadius = 0.125f; leaflets.tipRadius = 0.008f;
+        leaflets.flatness = 0.11f; leaflets.vCrease = 0.42f; leaflets.gravitropism = -0.76f;
         leaflets.sides = 5; leaflets.segs = 3;
 
         auto& dates = add();
         dates.parentStage = 0; dates.matSlot = accentSlot; dates.uvMode = 1;
-        dates.count = 5; dates.whorls = 1; dates.startT = 0.90f; dates.endT = 0.92f;
+        dates.count = 6; dates.whorls = 1; dates.startT = 0.89f; dates.endT = 0.92f;
         dates.divAngle = 0.0f; dates.pitchBase = 1.65f;
-        dates.length = 0.95f; dates.baseRadius = 0.06f; dates.tipRadius = 0.05f;
-        dates.bulgePos = 0.62f; dates.bulgeAmp = 2.6f; dates.nodePinch = 0.22f; dates.nodeFreq = 5.0f;
+        dates.length = 1.05f; dates.baseRadius = 0.065f; dates.tipRadius = 0.052f;
+        dates.bulgePos = 0.64f; dates.bulgeAmp = 2.7f; dates.nodePinch = 0.24f; dates.nodeFreq = 6.0f;
         dates.gravitropism = -0.98f; dates.sides = 7; dates.segs = 6;
 
     } else if (f == FORM_CACTUS_CLADODE) {
         dna.label = "Saguaro & Prickly-Pear";
         dna.tier = 1;
         auto& col = add();
-        col.parentStage = -1; col.matSlot = 7; col.uvMode = 2; col.count = 1; col.sides = 16; col.segs = 10;
-        col.length = 5.8f; col.baseRadius = 0.35f; col.tipRadius = 0.27f;
-        col.ribCount = 12.0f; col.ribAmp = 0.24f; col.bulgePos = 0.55f; col.bulgeAmp = 0.12f;
-        col.gravitropism = 0.98f; col.gnarl = 0.05f;
+        col.parentStage = -1; col.matSlot = 7; col.uvMode = 2; col.count = 1; col.sides = 18; col.segs = 11;
+        col.length = 6.0f; col.baseRadius = 0.36f; col.tipRadius = 0.28f;
+        col.ribCount = 14.0f; col.ribAmp = 0.28f; col.bulgePos = 0.55f; col.bulgeAmp = 0.14f;
+        col.gravitropism = 0.97f; col.gnarl = 0.07f;
 
         auto& arms = add();
         arms.parentStage = 0; arms.matSlot = 7; arms.uvMode = 2;
-        arms.count = 2; arms.whorls = 2; arms.startT = 0.36f; arms.endT = 0.62f;
-        arms.pitchBase = 1.48f; arms.pitchEnd = 1.38f;
-        arms.length = 2.75f; arms.baseRadius = 0.22f; arms.tipRadius = 0.19f;
-        arms.ribCount = 10.0f; arms.ribAmp = 0.22f; arms.gravitropism = 0.55f; arms.tipUpturn = 2.75f;
-        arms.sides = 12; arms.segs = 8;
+        arms.count = 1; arms.whorls = 3; arms.startT = 0.32f; arms.endT = 0.62f;
+        arms.divAngle = 2.39996f; arms.pitchBase = 1.50f; arms.pitchEnd = 1.36f;
+        arms.length = 2.85f; arms.baseRadius = 0.22f; arms.tipRadius = 0.19f;
+        arms.ribCount = 12.0f; arms.ribAmp = 0.26f; arms.gravitropism = 0.52f; arms.tipUpturn = 3.10f;
+        arms.sides = 14; arms.segs = 9; arms.spawnProb = 0.88f;
 
         auto& pads = add();
         pads.parentStage = -1; pads.matSlot = 7; pads.uvMode = 2;
-        pads.count = 5; pads.groundSpread = 1.05f; pads.recurseMax = 1; pads.recurseDecay = 0.78f;
-        pads.pitchBase = 0.42f; pads.length = 1.20f; pads.baseRadius = 0.32f; pads.tipRadius = 0.36f;
-        pads.flatness = 0.24f; pads.bulgePos = 0.58f; pads.bulgeAmp = 0.48f;
-        pads.gravitropism = 0.62f; pads.sides = 10; pads.segs = 6;
+        pads.count = 6; pads.groundSpread = 1.15f; pads.recurseMax = 1; pads.recurseDecay = 0.78f;
+        pads.pitchBase = 0.45f; pads.length = 1.15f; pads.baseRadius = 0.32f; pads.tipRadius = 0.36f;
+        pads.flatness = 0.22f; pads.bulgePos = 0.58f; pads.bulgeAmp = 0.48f;
+        pads.gravitropism = 0.60f; pads.sides = 10; pads.segs = 6;
 
         auto& blooms = add();
         blooms.parentStage = 0; blooms.matSlot = accentSlot; blooms.uvMode = 1;
         blooms.count = 6; blooms.whorls = 1; blooms.startT = 0.97f; blooms.endT = 1.0f;
-        blooms.divAngle = 0.0f; blooms.pitchBase = 0.52f;
-        blooms.length = 0.46f; blooms.baseRadius = 0.08f; blooms.tipRadius = 0.28f;
-        blooms.bellFlare = 0.76f; blooms.vCrease = -0.38f; blooms.ribCount = 7.0f; blooms.ribAmp = 0.14f;
+        blooms.divAngle = 0.0f; blooms.pitchBase = 0.55f;
+        blooms.length = 0.34f; blooms.baseRadius = 0.06f; blooms.tipRadius = 0.20f;
+        blooms.bellFlare = 0.78f; blooms.vCrease = -0.38f; blooms.ribCount = 7.0f; blooms.ribAmp = 0.16f;
         blooms.sides = 12; blooms.segs = 5;
 
         auto& armBlooms = add();
         armBlooms.parentStage = 1; armBlooms.matSlot = accentSlot; armBlooms.uvMode = 1;
         armBlooms.count = 4; armBlooms.whorls = 1; armBlooms.startT = 0.97f; armBlooms.endT = 1.0f;
-        armBlooms.divAngle = 0.0f; armBlooms.pitchBase = 0.48f;
-        armBlooms.length = 0.36f; armBlooms.baseRadius = 0.06f; armBlooms.tipRadius = 0.22f;
-        armBlooms.bellFlare = 0.72f; armBlooms.vCrease = -0.35f; armBlooms.ribCount = 6.0f; armBlooms.ribAmp = 0.12f;
+        armBlooms.divAngle = 0.0f; armBlooms.pitchBase = 0.50f;
+        armBlooms.length = 0.28f; armBlooms.baseRadius = 0.05f; armBlooms.tipRadius = 0.16f;
+        armBlooms.bellFlare = 0.72f; armBlooms.vCrease = -0.35f; armBlooms.ribCount = 6.0f; armBlooms.ribAmp = 0.14f;
         armBlooms.sides = 10; armBlooms.segs = 4;
 
     } else if (f == FORM_LOTUS_SHRUB) {
@@ -363,69 +354,87 @@ inline BotanyDNA evolve_botany_dna(uint64_t seed, const PlanetPhysics& phys,
         dna.tier = 2;
         auto& basal = add();
         basal.parentStage = -1; basal.matSlot = 7; basal.uvMode = 2;
-        basal.count = 10; basal.groundSpread = 0.55f; basal.pitchBase = 0.95f;
-        basal.length = 0.72f; basal.baseRadius = 0.095f; basal.tipRadius = 0.012f;
-        basal.flatness = 0.12f; basal.vCrease = -0.22f; basal.gravitropism = -0.22f;
-        basal.sides = 6; basal.segs = 4;
+        basal.count = 16; basal.groundSpread = 0.65f; basal.pitchBase = 0.92f;
+        basal.length = 0.88f; basal.baseRadius = 0.105f; basal.tipRadius = 0.012f;
+        basal.flatness = 0.11f; basal.vCrease = -0.26f; basal.gravitropism = -0.28f;
+        basal.sides = 6; basal.segs = 5;
 
         auto& stems = add();
         stems.parentStage = -1; stems.matSlot = 7; stems.uvMode = 2;
-        stems.count = 7; stems.groundSpread = 0.62f; stems.pitchBase = 0.24f;
-        stems.length = 1.65f; stems.baseRadius = 0.024f; stems.tipRadius = 0.014f;
-        stems.gravitropism = 0.72f; stems.gnarl = 0.22f; stems.sides = 6; stems.segs = 6;
+        stems.count = 9; stems.groundSpread = 0.72f; stems.pitchBase = 0.28f;
+        stems.length = 1.55f; stems.baseRadius = 0.020f; stems.tipRadius = 0.012f;
+        stems.gravitropism = 0.64f; stems.gnarl = 0.32f; stems.sides = 6; stems.segs = 6;
+
+        auto& stemLeaves = add();
+        stemLeaves.parentStage = 1; stemLeaves.matSlot = 7; stemLeaves.uvMode = 2;
+        stemLeaves.count = 2; stemLeaves.whorls = 3; stemLeaves.startT = 0.28f; stemLeaves.endT = 0.72f;
+        stemLeaves.pitchBase = 1.05f; stemLeaves.pitchEnd = 0.78f;
+        stemLeaves.length = 0.38f; stemLeaves.baseRadius = 0.055f; stemLeaves.tipRadius = 0.008f;
+        stemLeaves.flatness = 0.10f; stemLeaves.vCrease = -0.20f; stemLeaves.gravitropism = -0.35f;
+        stemLeaves.sides = 5; stemLeaves.segs = 4;
 
         auto& trumpet = add();
         trumpet.parentStage = 1; trumpet.matSlot = accentSlot; trumpet.uvMode = 1;
         trumpet.count = 1; trumpet.whorls = 1; trumpet.startT = 0.98f; trumpet.endT = 1.0f;
-        trumpet.pitchBase = 0.35f; trumpet.length = 0.44f; trumpet.baseRadius = 0.05f; trumpet.tipRadius = 0.32f;
-        trumpet.bellFlare = 0.85f; trumpet.vCrease = -0.45f; trumpet.ribCount = 6.0f; trumpet.ribAmp = 0.16f;
+        trumpet.pitchBase = 0.42f; trumpet.length = 0.32f; trumpet.baseRadius = 0.036f; trumpet.tipRadius = 0.21f;
+        trumpet.bellFlare = 0.88f; trumpet.vCrease = -0.46f; trumpet.ribCount = 6.0f; trumpet.ribAmp = 0.18f;
         trumpet.sides = 14; trumpet.segs = 6; trumpet.emissive = biolum * 0.7f;
 
         auto& petals = add();
         petals.parentStage = 1; petals.matSlot = accentSlot; petals.uvMode = 1;
-        petals.count = 7; petals.whorls = 2; petals.startT = 0.72f; petals.endT = 0.92f;
-        petals.divAngle = 0.0f; petals.pitchBase = 1.05f; petals.pitchEnd = 0.75f;
-        petals.length = 0.28f; petals.baseRadius = 0.065f; petals.tipRadius = 0.018f;
-        petals.flatness = 0.12f; petals.vCrease = -0.32f; petals.bulgePos = 0.55f; petals.bulgeAmp = 0.35f;
-        petals.sides = 6; petals.segs = 4; petals.spawnProb = 0.65f;
+        petals.count = 6; petals.whorls = 2; petals.startT = 0.72f; petals.endT = 0.92f;
+        petals.divAngle = 0.0f; petals.pitchBase = 1.08f; petals.pitchEnd = 0.78f;
+        petals.length = 0.24f; petals.baseRadius = 0.058f; petals.tipRadius = 0.014f;
+        petals.flatness = 0.11f; petals.vCrease = -0.34f; petals.bulgePos = 0.55f; petals.bulgeAmp = 0.38f;
+        petals.sides = 6; petals.segs = 4; petals.spawnProb = 0.72f;
 
     } else if (f == FORM_XENO_BIOLUM) {
         dna.label = "Extrapolated Xeno-Lantern Flora";
         dna.tier = 0;
-        float glow = std::max(biolum, 0.75f);
+        float glow = std::max(biolum, 0.78f);
         auto& stalk = add();
-        stalk.parentStage = -1; stalk.matSlot = barkSlot; stalk.count = 2; stalk.sides = 10; stalk.segs = 10;
-        stalk.length = 6.8f; stalk.baseRadius = 0.30f; stalk.tipRadius = 0.14f;
-        stalk.braidTwist = 2.0f; stalk.ribCount = 8.0f; stalk.ribAmp = 0.14f;
-        stalk.baseFlare = 0.55f; stalk.gravitropism = 0.72f; stalk.gnarl = 0.32f; stalk.divAngle = 0.0f;
+        stalk.parentStage = -1; stalk.matSlot = barkSlot; stalk.count = 3; stalk.sides = 10; stalk.segs = 11;
+        stalk.length = 7.4f; stalk.baseRadius = 0.28f; stalk.tipRadius = 0.13f;
+        stalk.braidTwist = 2.6f; stalk.ribCount = 8.0f; stalk.ribAmp = 0.15f;
+        stalk.baseFlare = 0.68f; stalk.gravitropism = 0.68f; stalk.gnarl = 0.36f; stalk.divAngle = 0.0f;
 
+        // Hero undulating ribbed jellyfish/mushroom bioluminescent umbrella dome
         auto& cap = add();
         cap.parentStage = 0; cap.matSlot = exoticSlot; cap.uvMode = 1;
         cap.count = 1; cap.whorls = 1; cap.startT = 0.98f; cap.endT = 1.0f;
-        cap.pitchBase = 0.08f; cap.length = 1.65f; cap.baseRadius = 0.22f; cap.tipRadius = 2.35f;
-        cap.bellFlare = rng.chance(0.5f) ? 0.95f : -0.82f; // Dome umbrella OR fluted goblet pitcher!
-        cap.ribCount = 18.0f; cap.ribAmp = 0.12f; cap.sides = 20; cap.segs = 7; cap.emissive = glow * 0.85f;
+        cap.pitchBase = 0.10f; cap.length = 1.75f; cap.baseRadius = 0.24f; cap.tipRadius = 2.65f;
+        cap.bellFlare = 0.96f;
+        cap.ribCount = 20.0f; cap.ribAmp = 0.16f; cap.sides = 22; cap.segs = 8; cap.emissive = glow * 0.90f;
 
+        // Tiered lower bioluminescent coral-antler arms
         auto& coral = add();
-        coral.parentStage = 0; coral.matSlot = exoticSlot; coral.uvMode = 2;
+        coral.parentStage = 0; coral.matSlot = barkSlot;
         coral.count = 3; coral.whorls = 2; coral.recurseMax = 1; coral.recurseDecay = 0.68f;
-        coral.startT = 0.48f; coral.endT = 0.86f; coral.pitchBase = 0.92f; coral.pitchEnd = 0.62f;
-        coral.length = 2.15f; coral.baseRadius = 0.11f; coral.tipRadius = 0.045f;
-        coral.ribCount = 6.0f; coral.ribAmp = 0.14f; coral.gravitropism = 0.45f; coral.gnarl = 0.35f;
-        coral.sides = 7; coral.segs = 5; coral.emissive = glow * 0.45f;
+        coral.startT = 0.45f; coral.endT = 0.84f; coral.pitchBase = 0.98f; coral.pitchEnd = 0.62f;
+        coral.length = 2.35f; coral.baseRadius = 0.11f; coral.tipRadius = 0.042f;
+        coral.ribCount = 6.0f; coral.ribAmp = 0.14f; coral.gravitropism = 0.38f; coral.gnarl = 0.38f;
+        coral.sides = 7; coral.segs = 5;
+
+        // Tiered smaller secondary glowing umbrella caps on coral tips!
+        auto& subCap = add();
+        subCap.parentStage = 2; subCap.matSlot = exoticSlot; subCap.uvMode = 1;
+        subCap.count = 1; subCap.whorls = 1; subCap.startT = 0.96f; subCap.endT = 1.0f;
+        subCap.pitchBase = 0.12f; subCap.length = 0.85f; subCap.baseRadius = 0.10f; subCap.tipRadius = 1.15f;
+        subCap.bellFlare = 0.92f; subCap.ribCount = 14.0f; subCap.ribAmp = 0.16f;
+        subCap.sides = 16; subCap.segs = 6; subCap.emissive = glow * 0.85f; subCap.spawnProb = 0.75f;
 
         auto& tendrils = add();
         tendrils.parentStage = 2; tendrils.matSlot = accentSlot; tendrils.uvMode = 2;
-        tendrils.count = 1; tendrils.whorls = 2; tendrils.startT = 0.55f; tendrils.endT = 1.0f;
-        tendrils.pitchBase = 1.57f; tendrils.length = 1.85f; tendrils.baseRadius = 0.018f; tendrils.tipRadius = 0.012f;
-        tendrils.gravitropism = -1.0f; tendrils.dropToGround = 0.0f; tendrils.sides = 5; tendrils.segs = 4;
+        tendrils.count = 1; tendrils.whorls = 2; tendrils.startT = 0.48f; tendrils.endT = 0.96f;
+        tendrils.pitchBase = 1.57f; tendrils.length = 2.15f; tendrils.baseRadius = 0.018f; tendrils.tipRadius = 0.010f;
+        tendrils.gravitropism = -0.96f; tendrils.gnarl = 0.35f; tendrils.dropToGround = 0.0f; tendrils.sides = 5; tendrils.segs = 5;
 
         auto& lanterns = add();
-        lanterns.parentStage = 3; lanterns.matSlot = accentSlot; lanterns.uvMode = 1;
+        lanterns.parentStage = 4; lanterns.matSlot = accentSlot; lanterns.uvMode = 1;
         lanterns.count = 1; lanterns.whorls = 1; lanterns.startT = 0.96f; lanterns.endT = 1.0f;
-        lanterns.pitchBase = 0.02f; lanterns.length = 0.48f; lanterns.baseRadius = 0.04f; lanterns.tipRadius = 0.04f;
-        lanterns.bulgePos = 0.52f; lanterns.bulgeAmp = 3.2f; lanterns.ribCount = 6.0f; lanterns.ribAmp = 0.16f;
-        lanterns.gravitropism = -1.0f; lanterns.sides = 8; lanterns.segs = 5; lanterns.emissive = glow;
+        lanterns.pitchBase = 0.02f; lanterns.length = 0.46f; lanterns.baseRadius = 0.04f; lanterns.tipRadius = 0.036f;
+        lanterns.bulgePos = 0.56f; lanterns.bulgeAmp = 3.2f; lanterns.ribCount = 6.0f; lanterns.ribAmp = 0.16f;
+        lanterns.gravitropism = -0.96f; lanterns.sides = 8; lanterns.segs = 5; lanterns.emissive = glow;
 
     } else {
         // FORM_CRYSTAL_GEODE: Flat-faceted prismatic mineral / ice crystal cluster
@@ -500,6 +509,22 @@ inline PlanetGenome generate_planet_from_physics(uint64_t seed,
         t.duneAngle       = rng.range(0.2f, 1.2f);
         t.craterWeight    = std::clamp((1.0f - phys.atmosphere) * 0.95f + (1.0f - phys.hydrosphere) * 0.15f, 0.0f, 1.0f);
         t.calderaRadius   = (phys.magmaHeat > 0.55f) ? 58.0f : 0.0f;
+
+        // Runevision erosion strength derived continuously from atmosphere, hydrosphere, tectonics & volcanism
+        bool hasErosiveAgent = (phys.atmosphere > 0.18f) && (t.duneAmp < 3.0f);
+        if (hasErosiveAgent) {
+            float agent = std::clamp(phys.hydrosphere * 0.72f + phys.tectonics * 0.35f + phys.magmaHeat * 0.35f, 0.0f, 1.0f);
+            t.erosionStrength = std::clamp(0.10f + 0.20f * agent, 0.0f, 0.32f);
+            t.erosionScale    = 17.0f + 8.0f * phys.tectonics;
+            t.erosionDetail   = 1.25f + 0.55f * phys.tectonics;
+            t.gullyWeight     = (phys.insolation < 0.35f) ? 0.44f : 0.52f;
+            t.ridgeRounding   = std::clamp(0.16f - 0.10f * phys.tectonics, 0.04f, 0.22f);
+            t.creaseRounding  = std::clamp(0.14f - 0.10f * phys.tectonics + 0.06f * (1.0f - phys.tectonics), 0.02f, 0.24f);
+            t.erosionOctaves  = 5;
+        } else {
+            t.erosionStrength = 0.0f;
+            t.erosionOctaves  = 0;
+        }
     }
 
     // 3. Atmosphere, sky, sun & celestial mechanics — continuous functions of atmosphere, insolation, magmaHeat, xenobiology
@@ -711,7 +736,7 @@ inline PlanetGenome generate_planet_from_physics(uint64_t seed,
         p.surfaceMats[4].colB[0]=0.11f; p.surfaceMats[4].colB[1]=0.07f; p.surfaceMats[4].colB[2]=0.05f;
     }
 
-    int mainLeafFam = (airless || (heat < 0.16f && phys.hydrosphere < 0.35f)) ? FFAM_SUCCULENT_RIB
+    int mainLeafFam = (airless || heat < 0.18f || magma > 0.50f) ? FFAM_SUCCULENT_RIB
                     : ((heat < 0.44f && !exotic) ? FFAM_CONIFER_NEEDLES : FFAM_BROADLEAF_SPRAY);
     int subLeafFam  = (phys.hydrosphere < 0.25f) ? FFAM_SUCCULENT_RIB : FFAM_PALM_FERN_FROND;
     p.foliageMats[0] = generate_foliage_genome(rng.next_u64(), mainLeafFam,        exotic, &p.matLabels[6]);
@@ -728,15 +753,25 @@ inline PlanetGenome generate_planet_from_physics(uint64_t seed,
         p.foliageMats[0].colTip[0] =c1.r; p.foliageMats[0].colTip[1] =c1.g; p.foliageMats[0].colTip[2] =c1.b;
         p.foliageMats[1].colBase[0]=c0.r * 0.9f; p.foliageMats[1].colBase[1]=std::min(1.0f, c0.g * 1.15f); p.foliageMats[1].colBase[2]=c0.b * 0.9f;
         p.foliageMats[1].colTip[0] =c1.r; p.foliageMats[1].colTip[1] =std::min(1.0f, c1.g * 1.12f); p.foliageMats[1].colTip[2] =c1.b;
-    } else if (airless || heat < 0.16f) {
-        // Ice-blue or smoky-quartz crystal prisms
-        p.foliageMats[0].colBase[0] = airless ? 0.36f : 0.48f;
-        p.foliageMats[0].colBase[1] = airless ? 0.42f : 0.78f;
-        p.foliageMats[0].colBase[2] = airless ? 0.50f : 0.96f;
-        p.foliageMats[0].colTip[0]  = airless ? 0.74f : 0.86f;
-        p.foliageMats[0].colTip[1]  = airless ? 0.78f : 0.95f;
-        p.foliageMats[0].colTip[2]  = airless ? 0.86f : 1.00f;
-        p.foliageMats[0].flags      = 2u;
+    } else if (airless || heat < 0.18f || magma > 0.50f) {
+        // Ice-blue glacier prisms, smoky volcanic obsidian-amber quartz, or lunar mineral quartz!
+        bool isVolc = (magma > 0.50f);
+        p.foliageMats[0].colBase[0] = isVolc ? 0.18f : (airless ? 0.36f : 0.42f);
+        p.foliageMats[0].colBase[1] = isVolc ? 0.14f : (airless ? 0.42f : 0.76f);
+        p.foliageMats[0].colBase[2] = isVolc ? 0.12f : (airless ? 0.50f : 0.98f);
+        p.foliageMats[0].colTip[0]  = isVolc ? 0.94f : (airless ? 0.74f : 0.88f);
+        p.foliageMats[0].colTip[1]  = isVolc ? 0.46f : (airless ? 0.78f : 0.96f);
+        p.foliageMats[0].colTip[2]  = isVolc ? 0.16f : (airless ? 0.86f : 1.00f);
+        p.foliageMats[0].flags      = isVolc ? 3u : 2u;
+        p.foliageMats[0].colVein[3] = isVolc ? 0.75f : 0.35f;
+        // Match crystal-tip accent slot (foliageMats[2]) so cryo/volcanic spires never get random pink flowers!
+        p.foliageMats[2].colBase[0] = isVolc ? 0.92f : 0.58f;
+        p.foliageMats[2].colBase[1] = isVolc ? 0.42f : 0.86f;
+        p.foliageMats[2].colBase[2] = isVolc ? 0.10f : 1.00f;
+        p.foliageMats[2].colTip[0]  = isVolc ? 1.00f : 0.88f;
+        p.foliageMats[2].colTip[1]  = isVolc ? 0.76f : 0.96f;
+        p.foliageMats[2].colTip[2]  = isVolc ? 0.28f : 1.00f;
+        p.foliageMats[2].flags      = 1u;
     }
 
     // 6. Evolve complete BotanyDNA ecosystem continuously from PlanetPhysics!
@@ -745,12 +780,9 @@ inline PlanetGenome generate_planet_from_physics(uint64_t seed,
         p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CRYSTAL_GEODE, 4, 6, 8, 9, 0.05f));
         p.floraDensity = 0.18f; p.boulderDensity = 1.65f;
     } else if (heat < 0.18f) {
-        // Cryogenic glacier & ice-spire moon
-        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CRYSTAL_GEODE, 4, 6, 8, 9, 0.18f));
-        if (phys.hydrosphere > 0.35f) {
-            p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CONIFER_SPIRE, 4, 6, 8, 9, 0.0f));
-        }
-        p.floraDensity = 0.42f; p.boulderDensity = 1.25f;
+        // Cryogenic glacier & methane-ice spire moon (pure frozen crystalline spires & seracs — NO green pines!)
+        p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_CRYSTAL_GEODE, 4, 6, 8, 9, 0.28f));
+        p.floraDensity = 0.52f; p.boulderDensity = 1.25f;
     } else if (exotic) {
         // Extrapolated Twilight Bioluminescent Xeno-World
         p.species.push_back(evolve_botany_dna(rng.next_u64(), phys, FORM_XENO_BIOLUM,    4, 6, 8, 9, biolum));

@@ -200,6 +200,48 @@ vec4 scatterShapesTile(vec2 uv, ivec2 per, float prob, float radX, float radY, f
     return vec4(bestH, bestM, bestId, bestU);
 }
 
+// Seamless Tileable Bifurcating Aeolian Sand-Ripple Field (Complex-Phasor Gabor/Phacelle Wavelets!)
+// Summing overlapping randomly-phased oriented wavelets produces genuine topological Y-junction
+// ripple forks, sinuous curving crests, wide wavelength variation & asymmetric leeward slip-faces!
+vec2 aeolianRipplesTile(vec2 uv, ivec2 cellPer, float waveCycles, float flowAngle, uint seed) {
+    vec2 p = uv * vec2(cellPer);
+    ivec2 ip = ivec2(floor(p));
+    vec2 fp = fract(p);
+    vec2 sumCS = vec2(0.0);
+    float sumW = 0.0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            ivec2 cell = ivec2(
+                ((ip.x + dx) % cellPer.x + cellPer.x) % cellPer.x,
+                ((ip.y + dy) % cellPer.y + cellPer.y) % cellPer.y
+            );
+            vec4 h1 = hash42p(cell, cellPer, seed);
+            vec4 h2 = hash42p(cell, cellPer, seed + 19u);
+            vec2 off = vec2(float(dx), float(dy)) + (0.14 + 0.72 * h1.xy) - fp;
+            // Swirled per-packet crest orientation creates natural fanning & Y-junction bifurcations!
+            float ang = flowAngle + (h1.z - 0.5) * 0.78;
+            vec2 kDir = vec2(-sin(ang), cos(ang));
+            vec2 tDir = vec2( cos(ang), sin(ang));
+            float alongCrest = dot(off, tDir);
+            float acrossWave = dot(off, kDir);
+            float r2 = alongCrest * alongCrest * 0.68 + acrossWave * acrossWave * 1.25;
+            float w = max(0.0, exp(-1.85 * r2) - 0.015);
+            if (w > 0.0) {
+                float kFreq = waveCycles * (0.68 + 0.70 * h2.x);
+                float ph = acrossWave * kFreq * 6.2831853 + h1.w * 6.2831853;
+                sumCS += vec2(cos(ph), sin(ph)) * w;
+                sumW  += w;
+            }
+        }
+    }
+    float mag = length(sumCS) / max(sumW, 1e-4);
+    float phi = atan(sumCS.y, sumCS.x);
+    // Crisp asymmetric physical wind-ripple sawtooth (gentle windward ramp, steeper shadowed slip-face!)
+    float asymWave = 0.5 + 0.5 * sin(phi + 0.58 * sin(phi) + 0.20 * sin(2.0 * phi));
+    float forkAmp = smoothstep(0.05, 0.32, mag);
+    return vec2(mix(0.42, asymWave, forkAmp), forkAmp);
+}
+
 ivec2 anisoPer(float f, float ay) {
     int px = max(2, int(round(f)));
     int py = max(2, int(round(f * clamp(ay, 0.12, 4.5))));
@@ -231,156 +273,193 @@ void main() {
     float nStr = G.micro.z;
 
     if (G.family == 0u) {
-        // MFAM_ROCK_CRYSTAL: Bold Chiseled Quarry Granite / Alpine Gneiss (ZERO flat plaster look!)
-        // Strong multi-scale angular rock facets + coarse interlocking feldspar/quartz/biotite crystals!
-        vec2 w1 = vec2(fbmTile(uv, ivec2(3, 3), 4, s + 9u) - 0.5,
-                       fbmTile(uv, ivec2(3, 3), 4, s + 13u) - 0.5) * 0.16;
-        vec2 w2 = vec2(fbmTile(fract(uv + w1), ivec2(7, 7), 3, s + 15u) - 0.5,
-                       fbmTile(fract(uv + w1), ivec2(7, 7), 3, s + 17u) - 0.5) * 0.05;
+        // MFAM_ROCK_CRYSTAL: Massive Chiseled Quarry Granite / Metamorphic Gneiss!
+        //   NO mud-crack polygon nets — solid angular chiseled stone faces, sweeping pegmatite/quartz
+        //   mineral bands, coarse interlocking feldspar/quartz/biotite crystals & sparse tectonic fissures!
+        vec2 w1 = vec2(fbmTile(uv, ivec2(2, 2), 4, s + 9u) - 0.5,
+                       fbmTile(uv, ivec2(2, 2), 4, s + 13u) - 0.5) * 0.26;
+        vec2 w2 = vec2(fbmTile(fract(uv + w1), ivec2(6, 6), 3, s + 15u) - 0.5,
+                       fbmTile(fract(uv + w1), ivec2(6, 6), 3, s + 17u) - 0.5) * 0.08;
         vec2 wuv = fract(uv + w1 + w2);
 
-        // Dramatic chiseled angular rock planes (sharp fractured cliffs, NOT smooth stucco!)
-        float rdgA = ridgedTile(wuv, ivec2(4, 3), 5, s + 7u);
-        float rdgB = ridgedTile(fract(uv - w1 * 0.7), ivec2(8, 10), 4, s + 8u);
-        vec4 vChip = voronoiExactTile(wuv, ivec2(6, 6), s + 2u);
-        float mac  = fbmTile(uv, ivec2(4, 4), 4, s + 10u);
-        float grit = fbmTile(uv, ivec2(48, 48), 3, s + 11u);
+        // Chiseled multi-scale rock face facets & angular quarry ridges (NO dark outlines around Voronoi cells!)
+        float rdgA  = ridgedTile(wuv, ivec2(3, 3), 5, s + 7u);
+        float rdgB  = ridgedTile(fract(uv - w1 * 0.75 + w2), ivec2(7, 6), 4, s + 8u);
+        float rdgC  = ridgedTile(fract(uv + w2 * 1.4), ivec2(14, 13), 3, s + 12u);
+        vec4 vFacet = voronoiExactTile(wuv, ivec2(3, 3), s + 1u);
+        float mac   = fbmTile(uv, ivec2(3, 3), 4, s + 10u);
+        // Sweeping oblique metamorphic gneissic flow bands & quartz pegmatite swirls!
+        float gneissFlow = fbmTile(fract(vec2(uv.x + uv.y * 0.35, uv.y - uv.x * 0.25) + w1 * 1.45), ivec2(2, 5), 4, s + 18u);
+        float grit  = fbmTile(uv, ivec2(46, 46), 3, s + 11u);
 
-        // Chiseled fracture steps + ragged deep rock seams (only along steep ridge valleys!)
-        float chiseled = clamp(0.46 * rdgA + 0.30 * rdgB + 0.24 * vChip.w, 0.0, 1.0);
-        float seam = smoothstep(0.74, 0.96, 1.0 - rdgA) * smoothstep(0.35, 0.72, mac);
+        // Sparse jagged tectonic fracture lines (only 10-15% of surface, NEVER a honeycomb tile grid!)
+        float fracField = ridgedTile(fract(uv + w1 * 0.9), ivec2(2, 3), 4, s + 2u);
+        float fracMask  = smoothstep(0.50, 0.84, mac);
+        float faultLine = smoothstep(0.88, 0.985, fracField) * fracMask;
+        float hairCrack = smoothstep(0.91, 0.99, ridgedTile(fract(uv - w1 * 0.6), ivec2(5, 4), 3, s + 5u)) * 0.65 * (1.0 - mac * 0.4);
+        float seam = clamp(max(faultLine, hairCrack), 0.0, 1.0);
 
-        // Clearly readable coarse 3-mineral granite/gneiss crystalline matrix:
-        //   pink/warm feldspar + bright translucent quartz + dark reflective biotite mica flecks!
-        vec4 vCrys1 = voronoiExactTile(uv, ivec2(28, 28), s + 3u);
-        vec4 vCrys2 = voronoiExactTile(uv, ivec2(54, 54), s + 4u);
-        float isFeldspar = smoothstep(0.42, 0.76, vCrys1.z);
-        float isQuartz   = step(0.76, vCrys1.z);
-        float isBiotite  = step(0.74, vCrys2.z) * smoothstep(0.48, 0.14, vCrys2.x);
-        float ironStain  = smoothstep(0.58, 0.88, fbmTile(fract(uv + w1 * 0.5), ivec2(5, 5), 3, s + 19u));
+        float rockFacet = clamp(0.42 * rdgA + 0.26 * rdgB + 0.18 * vFacet.w + 0.14 * rdgC, 0.0, 1.0);
 
-        vec3 baseRock = mix(cB * 0.82, cA * 1.08, clamp(mac * 0.45 + isFeldspar * 0.40 + rdgA * 0.15, 0.0, 1.0));
-        vec3 col = mix(baseRock, mix(cA, vec3(0.84, 0.82, 0.78), 0.52), isQuartz * 0.62);
-        col = mix(col, cC * 0.42, isBiotite * 0.85);
-        col = mix(col, col * vec3(1.14, 0.95, 0.82), ironStain * 0.38);
-        col *= (0.76 + 0.42 * chiseled) * (0.88 + 0.24 * grit);
-        col = mix(col, cC * 0.26, seam * 0.75);
+        // Coarse interlocking 3-mineral crystalline matrix + sweeping pale quartz dikes + warm iron weathering!
+        vec4 vCrys1 = voronoiExactTile(uv, ivec2(22, 22), s + 3u);
+        vec4 vCrys2 = voronoiExactTile(uv, ivec2(46, 46), s + 4u);
+        float isFeldspar = smoothstep(0.36, 0.76, vCrys1.z);
+        float isQuartz   = step(0.72, vCrys1.z) * 0.7 + smoothstep(0.72, 0.92, gneissFlow) * 0.65;
+        float isBiotite  = step(0.70, vCrys2.z) * smoothstep(0.50, 0.14, vCrys2.x);
+        float ironStain  = smoothstep(0.52, 0.86, fbmTile(fract(uv + w1 * 0.5), ivec2(3, 4), 4, s + 19u));
+        float darkBand   = smoothstep(0.18, 0.44, 1.0 - gneissFlow) * 0.42;
+        float quartzDike = smoothstep(0.84, 0.96, ridgedTile(fract(uv + w1 * 1.2), ivec2(2, 3), 3, s + 20u));
+
+        vec3 baseRock = mix(cB * 0.68, cA * 1.16, clamp(gneissFlow * 0.50 + isFeldspar * 0.30 + mac * 0.20, 0.0, 1.0));
+        baseRock = mix(baseRock, cC * 0.52, darkBand * 0.55);
+        vec3 col = mix(baseRock, mix(cA, vec3(0.90, 0.87, 0.82), 0.62), clamp(isQuartz * 0.52 + quartzDike * 0.58, 0.0, 0.88));
+        col = mix(col, cC * 0.32, isBiotite * 0.86);
+        col = mix(col, col * vec3(1.26, 0.90, 0.70), ironStain * 0.52);
+        col *= (0.64 + 0.62 * rockFacet) * (0.88 + 0.24 * grit);
+        col = mix(col, cC * 0.16, seam * 0.82);
         albedo = col + (bn1 - 0.5) * 0.018;
 
-        height = clamp(0.14 + 0.42 * rdgA + 0.24 * rdgB + 0.14 * vChip.w + 0.06 * grit
-                       + 0.04 * (1.0 - isBiotite) - 0.36 * seam, 0.0, 1.0);
-        rough = clamp(roughBase - roughVar * isQuartz * 0.60 - 0.30 * isBiotite + 0.22 * seam
-                      + 0.08 * (1.0 - grit) + (bn2 - 0.5) * 0.04, 0.14, 0.96);
+        height = clamp(0.12 + 0.34 * rdgA + 0.22 * rdgB + 0.16 * vFacet.w + 0.10 * rdgC + 0.06 * grit
+                       - 0.44 * faultLine - 0.22 * hairCrack, 0.0, 1.0);
+        rough = clamp(roughBase - roughVar * clamp(isQuartz, 0.0, 1.0) * 0.58 - 0.30 * isBiotite + 0.22 * seam
+                      + 0.12 * (1.0 - rockFacet) + (bn2 - 0.5) * 0.04, 0.14, 0.96);
         met = mix(metBase, metVein, isBiotite * 0.78);
         nStr *= 1.85;
     } else if (G.family == 1u) {
-        // MFAM_ROCK_FRACTURE: Rugged Volcanic Basalt / Fractured Dark Cliff Rock + Lava Vesicles!
-        // Dominated by angular ridged volcanic cleavage & spalled rock steps (NO cobblestone net!)
-        vec2 w1 = vec2(fbmTile(uv, ivec2(3, 3), 4, s + 24u) - 0.5,
-                       fbmTile(uv, ivec2(3, 3), 4, s + 25u) - 0.5) * 0.14;
-        vec2 wuv = fract(uv + w1);
-        float rdg1 = ridgedTile(wuv, ivec2(4, 5), 5, s + 26u);
-        float rdg2 = ridgedTile(fract(uv - w1 * 0.65), ivec2(9, 8), 4, s + 21u);
-        vec4 vFault = voronoiExactTile(wuv, ivec2(4, 4), s + 22u);
-        float mac = fbmTile(uv, ivec2(4, 4), 4, s + 27u);
-        float fine = fbmTile(uv, ivec2(52, 52), 3, s + 28u);
+        // MFAM_ROCK_FRACTURE: Rugged Volcanic Basalt / Spalled Cliff Stone!
+        //   NO mud-crack polygon nets — jagged conchoidal lava-flow ridges, stepped broken cliff facets,
+        //   rusty oxidized iron crust patches, ash-dusted crevices & clustered volcanic gas vesicles!
+        vec2 w1 = vec2(fbmTile(uv, ivec2(2, 2), 4, s + 24u) - 0.5,
+                       fbmTile(uv, ivec2(2, 2), 4, s + 25u) - 0.5) * 0.24;
+        vec2 w2 = vec2(fbmTile(fract(uv + w1), ivec2(6, 6), 3, s + 31u) - 0.5,
+                       fbmTile(fract(uv + w1), ivec2(6, 6), 3, s + 32u) - 0.5) * 0.07;
+        vec2 wuv = fract(uv + w1 + w2);
 
-        // Authentic volcanic gas vesicles (crisp dark bubble pits of varying diameters!)
-        vec4 ves1 = scatterShapesTile(uv, ivec2(18, 18), 0.42 * max(0.35, G.structure.w), 0.20, 0.17, 6.28, s + 23u);
-        vec4 ves2 = scatterShapesTile(uv, ivec2(38, 38), 0.48 * max(0.35, G.structure.w), 0.18, 0.16, 6.28, s + 29u);
+        float rdg1  = ridgedTile(wuv, ivec2(3, 4), 5, s + 26u);
+        float rdg2  = ridgedTile(fract(uv - w1 * 0.70), ivec2(7, 6), 4, s + 21u);
+        float rdg3  = ridgedTile(fract(uv + w2 * 1.5), ivec2(14, 14), 3, s + 33u);
+        vec4 vFacet = voronoiExactTile(wuv, ivec2(3, 3), s + 22u);
+        float mac   = fbmTile(uv, ivec2(3, 3), 4, s + 27u);
+        float fine  = fbmTile(uv, ivec2(48, 48), 3, s + 28u);
+
+        // Clustered volcanic gas vesicles (dense on scoria flow zones, smooth matte on dense basalt!)
+        float vesZone = smoothstep(0.30, 0.72, mac);
+        vec4 ves1 = scatterShapesTile(uv, ivec2(15, 15), 0.48 * max(0.35, G.structure.w) * vesZone, 0.22, 0.17, 6.28, s + 23u);
+        vec4 ves2 = scatterShapesTile(uv, ivec2(32, 32), 0.54 * max(0.35, G.structure.w) * vesZone, 0.18, 0.15, 6.28, s + 29u);
         float vesPit = clamp(max(ves1.x, ves2.x * 0.80), 0.0, 1.0) * max(0.45, G.structure.w);
 
-        // Stepped angular basalt fractures (ONLY sparse fault cracks where mac > 0.56!)
-        float faultMask = smoothstep(0.52, 0.82, mac);
-        float crack = (1.0 - smoothstep(0.004, 0.030, vFault.y)) * G.structure.z * faultMask;
-        float shear = smoothstep(0.78, 0.97, 1.0 - rdg1) * 0.80;
-        float crev  = clamp(max(crack, shear), 0.0, 1.0);
-        float stepFace = floor(clamp(0.6 * rdg1 + 0.4 * vFault.z, 0.0, 0.99) * 5.0) / 5.0;
+        // Sparse jagged tectonic shear fissures (gated by ridged noise — real cliff fractures, NOT mud tiles!)
+        float shear1 = smoothstep(0.86, 0.98, ridgedTile(fract(uv + w1 * 1.1), ivec2(2, 3), 4, s + 20u)) * max(0.55, G.structure.z);
+        float shear2 = smoothstep(0.84, 0.97, 1.0 - rdg1) * 0.70;
+        float crev   = clamp(max(shear1, shear2), 0.0, 1.0);
+        float cliffH = clamp(0.38 * rdg1 + 0.26 * rdg2 + 0.22 * vFacet.w + 0.14 * rdg3, 0.0, 1.0);
+        float rustPatch = smoothstep(0.52, 0.86, fbmTile(fract(uv + w1 * 0.5), ivec2(3, 4), 4, s + 30u));
+        float ashDust   = smoothstep(0.56, 0.88, fbmTile(fract(uv - w1 * 0.6), ivec2(4, 3), 3, s + 34u)) * (1.0 - cliffH * 0.6);
 
-        vec3 rock = mix(cA * 0.82, cB * 1.05, clamp(stepFace * 0.45 + rdg1 * 0.35 + fine * 0.20, 0.0, 1.0));
-        rock *= (0.76 + 0.42 * (0.60 * rdg1 + 0.40 * rdg2));
-        // Subtle warm volcanic ash/dust settled inside fractures
-        rock = mix(rock, mix(cC * 0.55, vec3(0.24, 0.22, 0.20), 0.42), crev * 0.72);
-        rock *= (1.0 - 0.62 * vesPit);
+        vec3 rock = mix(cA * 0.66, cB * 1.24, clamp(rdg1 * 0.45 + vFacet.z * 0.30 + fine * 0.25, 0.0, 1.0));
+        rock = mix(rock, rock * vec3(1.34, 0.92, 0.72), rustPatch * 0.52); // Weathered iron-oxide basalt patina!
+        rock = mix(rock, mix(cB, vec3(0.54, 0.52, 0.48), 0.55), ashDust * 0.45); // Pale volcanic ash pockets!
+        rock *= (0.64 + 0.62 * cliffH);
+        rock = mix(rock, cC * 0.26, crev * 0.80);
+        rock *= (1.0 - 0.64 * vesPit);
         albedo = rock + (bn1 - 0.5) * 0.016;
 
-        height = clamp(0.16 + 0.40 * rdg1 + 0.24 * rdg2 + 0.12 * stepFace + 0.08 * fine
-                       - 0.40 * crack - 0.24 * shear - 0.36 * vesPit, 0.0, 1.0);
-        rough = clamp(roughBase + 0.20 * crev + 0.18 * vesPit - 0.10 * rdg1 + (bn2 - 0.5) * 0.04, 0.24, 0.97);
+        height = clamp(0.12 + 0.34 * rdg1 + 0.24 * rdg2 + 0.18 * vFacet.w + 0.10 * rdg3 + 0.06 * fine
+                       - 0.46 * shear1 - 0.24 * shear2 - 0.38 * vesPit, 0.0, 1.0);
+        rough = clamp(roughBase + 0.20 * crev + 0.18 * vesPit - 0.14 * rdg1 + 0.10 * ashDust + (bn2 - 0.5) * 0.04, 0.22, 0.97);
         met = metBase;
         nStr *= 1.85;
     } else if (G.family == 2u) {
-        // MFAM_ROCK_STRATIFIED: Real Non-Periodic Sedimentary Sandstone / Limestone / Banded Slate!
-        // Uses a multi-scale warped 1D geological stratigraphy profile (NOT periodic sine zebra stripes!)
-        float wMacro = fbmTile(uv, ivec2(3, 3), 4, s + 31u);
-        float wMed   = fbmTile(uv, ivec2(9, 9), 4, s + 32u);
-        float wX     = fbmTile(uv, ivec2(6, 4), 3, s + 39u);
-        float warpY  = G.structure.y * 0.48 * (wMacro - 0.5) + G.structure.y * 0.18 * (wMed - 0.5);
-        float yS     = fract(uv.y + warpY);
+        // MFAM_ROCK_STRATIFIED: Sculpted Canyon-Wall Navajo Sandstone & Cleft Banded Slate!
+        //   ZERO straight horizontal stripes AND ZERO mud-crack Voronoi nets!
+        //   Built from heavily domain-warped pinching 2D sedimentary rock lenses, diagonal Zion
+        //   cross-bedding wedges, jagged spalled cliff overhangs, vertical dark desert-varnish streaks
+        //   and rich mineralogical color variation across both X and Y!
+        vec2 wBig = vec2(fbmTile(uv, ivec2(2, 2), 4, s + 31u) - 0.5,
+                         fbmTile(uv, ivec2(2, 2), 4, s + 32u) - 0.5) * 0.30;
+        vec2 wMed = vec2(fbmTile(fract(uv + wBig * 0.5), ivec2(5, 5), 4, s + 33u) - 0.5,
+                         fbmTile(fract(uv + wBig * 0.5), ivec2(5, 5), 4, s + 39u) - 0.5) * 0.11;
+        vec2 wuv  = fract(uv + wBig + wMed);
 
-        // Non-periodic multi-thickness sedimentary bedding strata (thick sandstone cap beds + thin recessed shale!)
-        int nBeds = max(8, int(round(G.structure.x * 2.2)));
-        float strataMacro = fbmTile(vec2(0.17, yS), ivec2(2, nBeds), 4, s + 35u);
-        float strataFine  = fbmTile(vec2(0.63, yS), ivec2(2, nBeds * 3), 3, s + 36u);
-        // Cross-bedding diagonal aeolian laminations inside thick sandstone beds
-        float crossBed = gradNoiseTile(vec2(uv.x * 0.35 + yS * 1.4, yS), ivec2(4, nBeds * 2), s + 38u);
-        // Crisp recessed horizontal bedding partings (sharp dark shale seams where strataMacro crosses thresholds)
-        float bedQuant = floor(strataMacro * 5.0) / 5.0;
-        float bedFrac  = fract(strataMacro * 5.0);
-        float parting  = exp(-pow(min(bedFrac, 1.0 - bedFrac) / 0.065, 2.0));
-        float ledgeH   = smoothstep(0.05, 0.22, bedFrac) * (0.45 + 0.55 * bedQuant);
+        // Organic rugged cliff spall & chiseled rock relief (NO polygon tile outlines!)
+        float spall1 = ridgedTile(wuv, ivec2(3, 5), 5, s + 37u);
+        float spall2 = ridgedTile(fract(uv - wBig * 0.55 + wMed), ivec2(7, 9), 4, s + 34u);
+        float sandGrit = fbmTile(uv, ivec2(48, 48), 3, s + 40u);
 
-        // Jagged vertical & stepped tectonic joint fractures breaking the beds into real rock blocks!
-        vec2 jUV = fract(uv + vec2((wX - 0.5) * 0.055, warpY * 0.55));
-        vec4 vJoint = voronoiExactTile(jUV, ivec2(max(3, int(round(G.scales.x * 0.48))), max(4, nBeds / 3)), s + 34u);
-        float joint = (1.0 - smoothstep(0.004, 0.032, vJoint.y)) * max(0.45, G.structure.z) * smoothstep(0.28, 0.72, wMacro);
-        float spall = ridgedTile(jUV, ivec2(7, 14), 4, s + 37u);
-        float sandGrit = fbmTile(uv, ivec2(52, 52), 3, s + 40u);
+        // Non-periodic pinching 2D sedimentary lenses + diagonal Zion aeolian cross-bedding!
+        float dipField = (fbmTile(uv, ivec2(2, 2), 3, s + 41u) - 0.5) * 0.45;
+        float yLocal   = fract(uv.y + wBig.y * 0.95 + wMed.y * 0.65 + uv.x * dipField * 0.35);
+        int nBeds = max(5, int(round(G.structure.x * 1.25)));
+        float strata2D = fbmTile(vec2(fract(uv.x + wBig.x * 0.85), yLocal), ivec2(3, nBeds), 4, s + 35u);
+        float crossLam = ridgedTile(vec2(fract(uv.x * 1.2 + yLocal * 0.65 + wMed.x), yLocal), ivec2(3, nBeds * 2), 4, s + 38u);
 
-        // Rich sedimentary mineral color variation (iron-oxide bands, warm ochre beds, dark shale seams)
-        vec3 bedCol = mix(cB, cA, clamp(0.15 + 0.62 * bedQuant + 0.23 * strataFine, 0.0, 1.0));
-        bedCol = mix(bedCol, cC, smoothstep(0.58, 0.88, strataFine * 0.55 + crossBed * 0.45) * 0.55);
-        bedCol *= (0.82 + 0.28 * vJoint.w) * (0.88 + 0.22 * sandGrit);
-        bedCol *= (1.0 - 0.52 * parting - 0.45 * joint);
-        albedo = bedCol + (bn1 - 0.5) * 0.022;
+        // Discontinuous weathered sandstone rock ledges (chip & pinch organically across X!)
+        float bedQuant = floor(strata2D * 3.5) / 3.5;
+        float bedFrac  = fract(strata2D * 3.5);
+        float parting  = exp(-pow(min(bedFrac, 1.0 - bedFrac) / 0.048, 2.0)) * smoothstep(0.32, 0.82, spall1);
+        float ledgeH   = smoothstep(0.05, 0.32, bedFrac) * (0.35 + 0.65 * bedQuant);
 
-        height = clamp(0.18 + 0.34 * ledgeH + 0.14 * strataFine + 0.16 * spall + 0.12 * vJoint.w
-                       + 0.06 * sandGrit - 0.38 * parting - 0.36 * joint, 0.0, 1.0);
-        rough = clamp(roughBase + 0.18 * parting + 0.20 * joint - 0.08 * ledgeH + (bn2 - 0.5) * 0.04, 0.38, 0.98);
-        met = mix(metBase, metVein, smoothstep(0.84, 0.96, strataFine) * 0.35);
-        nStr *= 1.15;
+        // Sparse vertical tectonic joint fractures (ONLY 1-2 jagged vertical clefts, NOT a Voronoi tile grid!)
+        float vertJoint = smoothstep(0.87, 0.985, ridgedTile(vec2(fract(uv.x + wBig.x * 0.5), uv.y * 0.5), ivec2(3, 2), 4, s + 45u))
+                        * smoothstep(0.35, 0.78, fbmTile(uv, ivec2(3, 3), 3, s + 46u)) * max(0.55, G.structure.z);
+
+        // Iconic vertical dark manganese desert-varnish rainwater streaks & pale mineral pockets!
+        float varnish = smoothstep(0.50, 0.84, fbmTile(vec2(fract(uv.x + wMed.x * 0.6), uv.y * 0.35), ivec2(12, 2), 4, s + 42u))
+                      * smoothstep(0.24, 0.78, fbmTile(uv, ivec2(3, 3), 3, s + 43u));
+        float bleach  = smoothstep(0.56, 0.86, fbmTile(fract(uv - wBig * 0.6), ivec2(4, 3), 4, s + 44u));
+        float ochrePatch = smoothstep(0.48, 0.84, fbmTile(fract(uv + wBig * 0.7), ivec2(3, 4), 3, s + 47u));
+
+        // Rich multi-mineral canyon palette across BOTH horizontal & vertical axes!
+        vec3 bedCol = mix(cB * 0.74, cA * 1.18, clamp(0.16 + 0.44 * bedQuant + 0.24 * strata2D + 0.16 * spall1, 0.0, 1.0));
+        bedCol = mix(bedCol, cC * 1.10, smoothstep(0.48, 0.86, crossLam * 0.55 + ochrePatch * 0.45) * 0.54);
+        bedCol = mix(bedCol, mix(cA, vec3(0.86, 0.78, 0.64), 0.50), bleach * 0.48);
+        bedCol = mix(bedCol, cB * 0.30, varnish * 0.62); // Dark vertical manganese desert varnish!
+        bedCol *= (0.68 + 0.54 * (0.58 * spall1 + 0.42 * spall2)) * (0.90 + 0.20 * sandGrit);
+        bedCol *= (1.0 - 0.52 * vertJoint - 0.42 * parting);
+        albedo = bedCol + (bn1 - 0.5) * 0.020;
+
+        height = clamp(0.10 + 0.32 * spall1 + 0.24 * ledgeH + 0.18 * spall2 + 0.10 * crossLam + 0.06 * sandGrit
+                       - 0.46 * vertJoint - 0.32 * parting, 0.0, 1.0);
+        rough = clamp(roughBase + 0.18 * vertJoint + 0.14 * parting - 0.14 * varnish - 0.08 * spall1 + (bn2 - 0.5) * 0.04, 0.34, 0.98);
+        met = mix(metBase, metVein, smoothstep(0.82, 0.96, crossLam) * 0.35);
+        nStr *= 1.65;
     } else if (G.family == 3u) {
-        // MFAM_MINERAL_ORE: Dark Fractured Host Stone Cut by Sharp Crystalline / Metallic Ore Veins!
-        vec2 w1 = vec2(fbmTile(uv, ivec2(4, 4), 4, s + 43u) - 0.5,
-                       fbmTile(uv, ivec2(4, 4), 4, s + 44u) - 0.5) * 0.14;
+        // MFAM_MINERAL_ORE: High-Contrast Fractured Host Rock Cut by Asymmetric Hydrothermal Ore Lodes!
+        //   Clean dark fractured rock slabs contrasted against bold diagonal mineral/quartz veins (not uniform web!)
+        vec2 w1 = vec2(fbmTile(uv, ivec2(3, 3), 4, s + 43u) - 0.5,
+                       fbmTile(uv, ivec2(3, 3), 4, s + 44u) - 0.5) * 0.22;
         vec2 wuv = fract(uv + w1);
-        vec4 vHost = voronoiExactTile(wuv, ivec2(5, 5), s + 41u);
-        float hostRdg = ridgedTile(wuv, ivec2(6, 6), 4, s + 47u);
+        vec4 vHost = voronoiExactTile(wuv, ivec2(4, 4), s + 41u);
+        float hostRdg = ridgedTile(wuv, ivec2(5, 5), 4, s + 47u);
         float fineR   = fbmTile(uv, ivec2(40, 40), 3, s + 48u);
 
-        // Crisp branching hydrothermal quartz/ore fissures + embedded faceted crystal clusters!
-        int vf = max(3, int(round(G.veins.x)));
-        float vPath1 = ridgedTile(wuv, ivec2(vf, vf), 4, s + 45u);
-        float vPath2 = ridgedTile(fract(uv - w1 * 0.65), ivec2(vf * 2, vf * 2), 3, s + 46u);
-        float vEdge  = 1.0 - smoothstep(0.005, 0.045, vHost.y);
-        float thr    = 0.78 - clamp(G.veins.z, 0.15, 0.65) * 0.22;
-        float oreVein = max(smoothstep(thr, 0.94, vPath1), max(smoothstep(thr + 0.06, 0.96, vPath2) * 0.80, vEdge * smoothstep(0.55, 0.85, vHost.z)));
-        float selvage = smoothstep(thr - 0.14, thr + 0.02, vPath1) * (1.0 - oreVein);
+        // Directional diagonal hydrothermal fracture corridor (creates bold thick main lode + clean rock islands!)
+        float corridor = smoothstep(0.28, 0.74, fbmTile(fract(uv + w1 * 0.9), ivec2(2, 3), 4, s + 49u));
+        int vf = max(2, int(round(G.veins.x * 0.75)));
+        vec2 diagUV = fract(vec2(wuv.x + wuv.y * 0.55, wuv.y - wuv.x * 0.35));
+        float vPath1 = ridgedTile(diagUV, ivec2(vf, vf), 4, s + 45u);
+        float vPath2 = ridgedTile(fract(uv - w1 * 0.7), ivec2(vf * 2, vf * 2), 3, s + 46u);
+        float thr    = 0.80 - clamp(G.veins.z, 0.15, 0.65) * 0.20;
+        float mainLode = smoothstep(thr, 0.94, vPath1) * (0.35 + 0.65 * corridor);
+        float subVein  = smoothstep(thr + 0.08, 0.97, vPath2) * 0.72 * corridor;
+        float oreVein  = clamp(max(mainLode, subVein), 0.0, 1.0);
+        float selvage  = smoothstep(thr - 0.14, thr + 0.02, vPath1) * (1.0 - oreVein) * corridor;
 
-        vec4 vCry = voronoiExactTile(uv, ivec2(24, 24), s + 42u);
+        vec4 vCry = voronoiExactTile(uv, ivec2(20, 20), s + 42u);
         float ore = clamp(oreVein, 0.0, 1.0);
 
-        vec3 hostCol = mix(cA, cB, clamp(vHost.z * 0.45 + hostRdg * 0.40 + fineR * 0.15, 0.0, 1.0)) * (0.76 + 0.36 * vHost.w);
-        hostCol = mix(hostCol, hostCol * 0.48, selvage * 0.75);
-        vec3 oreCol  = cC * (0.65 + 0.72 * vCry.w);
+        vec3 hostCol = mix(cA * 0.76, cB * 1.12, clamp(vHost.z * 0.48 + hostRdg * 0.36 + fineR * 0.16, 0.0, 1.0)) * (0.72 + 0.44 * vHost.w);
+        hostCol = mix(hostCol, hostCol * 0.42, selvage * 0.80);
+        vec3 oreCol  = cC * (0.62 + 0.78 * vCry.w);
         albedo = mix(hostCol, oreCol, ore) + (bn1 - 0.5) * 0.020;
 
-        height = clamp(mix(0.20 + 0.34 * hostRdg + 0.16 * vHost.w + 0.06 * fineR,
+        height = clamp(mix(0.18 + 0.34 * hostRdg + 0.22 * vHost.w + 0.06 * fineR,
                            0.62 + 0.38 * vCry.w, ore), 0.0, 1.0);
         rough  = clamp(mix(roughBase, 0.10 + 0.18 * (1.0 - vCry.w), ore) + (bn2 - 0.5) * 0.04, 0.08, 0.96);
         met    = mix(metBase, metVein, ore);
         if ((G.flags & 1u) != 0u) emissive = ore * G.colC.w;
-        nStr *= 1.15;
+        nStr *= 1.35;
     } else if (G.family == 4u) {
         // MFAM_SOIL_ORGANIC: Quixel-Style Forest Floor — Dark Rich Humus + 3D River Pebbles
         //                    + Fallen Pine Needles/Twigs + Fallen Dead Leaves + Plush Cushion Moss!
@@ -457,34 +536,51 @@ void main() {
         rough  = clamp(roughBase + 0.16 * crack - 0.10 * curl + (bn2 - 0.5) * 0.04, 0.48, 0.98);
         nStr *= 1.25;
     } else if (G.family == 6u) {
-        // MFAM_SOIL_RIPPLED: Silky Photorealistic Sahara Wind-Rippled Sand / Volcanic Tephra!
-        // Real sand has nearly uniform warm albedo + delicate shallow asymmetric normal ripples + tiny quartz glints!
-        float warp1 = fbmTile(uv, ivec2(3, 5), 4, s + 71u);
-        float warp2 = fbmTile(uv, ivec2(6, 12), 3, s + 74u);
-        float rFreq = max(10.0, round(G.structure.x * 1.85));
-        float phA = (uv.y + uv.x * 0.14 + G.structure.y * 0.42 * (warp1 - 0.5)) * 6.2831853 * rFreq;
-        float phB = (uv.y - uv.x * 0.08 + G.structure.y * 0.36 * (warp2 - 0.5)) * 6.2831853 * (rFreq + 3.0);
-        float ripA = 0.5 + 0.5 * sin(phA + 0.44 * sin(phA));
-        float ripB = 0.5 + 0.5 * sin(phB + 0.38 * sin(phB));
-        float crest = mix(ripA, ripB, smoothstep(0.28, 0.74, warp1) * 0.48);
+        // MFAM_SOIL_RIPPLED: Bifurcating Non-Periodic Aeolian Sahara Sand / Volcanic Tephra!
+        //   ZERO straight horizontal sine tracks! Uses complex-phasor Gabor/Phacelle wavelets with
+        //   swirling wind-flow angle, sweeping smooth slip-faces, rich heavy-mineral trough streaks
+        //   & clustered wind-lag grit/cinder deflation hollows!
+        vec2 windWarp = vec2(fbmTile(uv, ivec2(2, 2), 4, s + 71u) - 0.5,
+                             fbmTile(uv, ivec2(2, 2), 4, s + 74u) - 0.5) * 0.22;
+        vec2 ruv = fract(uv + windWarp);
+        // Sweeping wind-flow direction curve (±55 deg across the tile!)
+        float flowAng = (fbmTile(uv, ivec2(2, 2), 3, s + 77u) - 0.5) * 1.65 + 0.24;
 
-        // Fine physical silica sand grain texture + wind-sorted coarser crest grains
-        float sandGrain1 = gradNoiseTile(uv, ivec2(96, 96), s + 73u);
-        float sandGrain2 = gradNoiseTile(uv, ivec2(180, 180), s + 76u);
-        float glint = step(0.952, gradNoiseTile(uv, ivec2(148, 148), s + 75u));
+        // Primary bifurcating wind-ripples + secondary finer oblique cross-ripples!
+        float cyc = clamp(G.structure.x * 0.22, 1.25, 2.20);
+        vec2 rip1 = aeolianRipplesTile(ruv, ivec2(3, 4), cyc, flowAng, s + 70u);
+        vec2 rip2 = aeolianRipplesTile(fract(uv - windWarp * 0.6), ivec2(5, 6), cyc * 1.45, flowAng + 0.42, s + 78u);
+        // Smooth leeward slip-face patches where wind-blown sand drifts partly bury ripples!
+        float driftSheet = smoothstep(0.18, 0.84, fbmTile(uv, ivec2(2, 3), 4, s + 79u));
+        float macroUndul = fbmTile(fract(uv + windWarp * 0.4), ivec2(2, 2), 4, s + 80u);
+        float crest = mix(rip1.x, rip2.x, 0.34 * (1.0 - rip1.y)) * (0.34 + 0.66 * driftSheet)
+                    + (1.0 - driftSheet) * (0.28 + 0.24 * macroUndul);
 
-        // Rare subtle flat wind-embedded grit pebbles ONLY on gravelly/volcanic tephra (not clean Sahara dunes!)
-        float pebProb = clamp((G.structure.w - 0.20) * 0.55, 0.0, 0.35);
-        vec4 peb = scatterShapesTile(uv, ivec2(22, 22), pebProb, 0.20, 0.15, 6.28, s + 72u);
-        float pebM = peb.y * (1.0 - crest * 0.60);
+        // Multi-scale silica/volcanic grain texture + wind-sorted heavy-mineral trough streaks & glints!
+        float sandGrain1   = gradNoiseTile(uv, ivec2(84, 84), s + 73u);
+        float sandGrain2   = gradNoiseTile(uv, ivec2(170, 170), s + 76u);
+        float mineralDrift = fbmTile(fract(uv + windWarp * 0.75), ivec2(3, 5), 4, s + 81u);
+        float darkStreak   = smoothstep(0.56, 0.88, fbmTile(fract(uv - windWarp * 0.5), ivec2(4, 3), 4, s + 82u));
+        float glint        = step(0.950, gradNoiseTile(uv, ivec2(148, 148), s + 75u));
 
-        // Subtle, natural low-contrast sand albedo (lighting & shadows come from normal + AO, NOT zebra stripes!)
-        vec3 sandCol = mix(cB * 0.96, cA * 1.03, clamp(0.32 + 0.48 * crest + 0.12 * sandGrain1 + 0.08 * sandGrain2, 0.0, 1.0));
-        vec3 pebCol  = mix(cC * 0.62, cC * 1.08, peb.z);
-        albedo = mix(sandCol, pebCol, pebM) + vec3(0.08) * glint * (1.0 - pebM) + (bn1 - 0.5) * 0.014;
-        height = clamp(0.36 + 0.36 * crest + 0.12 * sandGrain1 + 0.06 * sandGrain2 + 0.22 * peb.x * pebM, 0.0, 1.0);
-        rough  = clamp(roughBase - 0.06 * crest - 0.18 * pebM - 0.38 * glint + (bn2 - 0.5) * 0.04, 0.28, 0.96);
-        nStr *= 0.72;
+        // Clustered wind-lag gravel / volcanic scoria lapilli accumulating inside deflation hollows & troughs!
+        float lagZone = smoothstep(0.32, 0.78, fbmTile(uv, ivec2(3, 3), 3, s + 85u));
+        float pebProb = clamp(0.14 + (G.structure.w - 0.10) * 0.55, 0.12, 0.54) * (0.35 + 0.65 * lagZone);
+        vec4 peb1 = scatterShapesTile(uv, ivec2(16, 16), pebProb * 0.65, 0.22, 0.16, 6.28, s + 72u);
+        vec4 peb2 = scatterShapesTile(uv, ivec2(30, 30), pebProb, 0.18, 0.14, 6.28, s + 86u);
+        float pebM = max(peb1.y, peb2.y * 0.88) * smoothstep(0.76, 0.16, crest);
+        float pebH = max(peb1.x, peb2.x * 0.72);
+        float pebId = (peb1.x >= peb2.x * 0.7) ? peb1.z : peb2.z;
+
+        // Rich aeolian mineral sand palette: warm sun-lit golden/pale crests, deeper ochre/basalt troughs & wind-drifts!
+        vec3 sandCol = mix(cB * 0.78, cA * 1.12, clamp(0.14 + 0.48 * crest + 0.22 * mineralDrift + 0.16 * macroUndul, 0.0, 1.0));
+        sandCol = mix(sandCol, cC * 0.66, darkStreak * 0.32 * (1.0 - 0.45 * crest));
+        sandCol *= (0.92 + 0.14 * sandGrain1 + 0.07 * sandGrain2);
+        vec3 pebCol  = mix(cC * 0.44, cA * 0.92, pebId);
+        albedo = mix(sandCol, pebCol, pebM) + vec3(0.09) * glint * (1.0 - pebM) + (bn1 - 0.5) * 0.014;
+        height = clamp(0.18 + 0.44 * crest + 0.20 * macroUndul + 0.08 * sandGrain1 + 0.04 * sandGrain2 + 0.24 * pebH * pebM, 0.0, 1.0);
+        rough  = clamp(roughBase - 0.10 * crest - 0.20 * pebM - 0.38 * glint + 0.08 * darkStreak + (bn2 - 0.5) * 0.04, 0.26, 0.96);
+        nStr *= 1.12;
     } else if (G.family == 7u) {
         // MFAM_ICE_FROST: Glossy Conchoidal Glacier Ice Scallops + Sapphire Shear Fractures + Powder Snow!
         vec2 w1 = vec2(fbmTile(uv, ivec2(3, 3), 4, s + 83u) - 0.5,
@@ -532,28 +628,37 @@ void main() {
             rough  = clamp(0.58 + 0.24 * peelStrip + 0.20 * lent + (bn2 - 0.5) * 0.05, 0.42, 0.96);
             nStr *= 0.95;
         } else {
-            // Deeply Fissured Anastomosing Oak / Sequoia / Banyan Bark (exact-edge diamond vertical furrows!)
-            float warpX = (fbmTile(uv, ivec2(4, 3), 4, s + 91u) - 0.5) * max(0.08, G.structure.y);
-            vec2 buv = fract(uv + vec2(warpX, 0.0));
-            vec4 vFurrow = voronoiExactTile(buv, ivec2(max(7, int(round(G.scales.x * 0.85))), 3), s + 92u);
-            float fiber1 = ridgedTile(buv, ivec2(26, 5), 3, s + 93u);
-            float fiber2 = fbmTile(buv, ivec2(48, 12), 3, s + 96u);
-            float crossCrk = smoothstep(0.76, 0.92, ridgedTile(buv, ivec2(8, 22), 2, s + 95u)) * 0.45;
+            // Deeply Fissured Hierarchical Plated Oak / Sequoia / Banyan Bark + Lichen Crusts & Moss!
+            float warpX = (fbmTile(uv, ivec2(3, 4), 4, s + 91u) - 0.5) * max(0.10, G.structure.y * 1.15);
+            float warpY = (fbmTile(uv, ivec2(4, 3), 3, s + 97u) - 0.5) * 0.04;
+            vec2 buv = fract(uv + vec2(warpX, warpY));
+            vec4 vFurrow = voronoiExactTile(buv, ivec2(max(7, int(round(G.scales.x * 0.82))), 3), s + 92u);
+            vec4 vPlate  = voronoiExactTile(fract(buv + vec2(0.17, 0.31)), ivec2(max(12, int(round(G.scales.x * 1.45))), 6), s + 98u);
+            float fiber1 = ridgedTile(buv, ivec2(28, 5), 3, s + 93u);
+            float fiber2 = fbmTile(buv, ivec2(54, 14), 3, s + 96u);
+            float crossCrk = smoothstep(0.74, 0.92, ridgedTile(buv, ivec2(6, 20), 3, s + 95u)) * 0.55;
 
-            float fiss = (1.0 - smoothstep(0.010, 0.11, vFurrow.y)) * G.structure.z;
-            float plate = smoothstep(0.04, 0.20, vFurrow.y);
-            float hPl = clamp(0.10 + 0.46 * plate * (0.55 + 0.45 * vFurrow.w) + 0.26 * fiber1 + 0.12 * fiber2
-                              - 0.42 * fiss - 0.16 * crossCrk * plate, 0.0, 1.0);
-            float moss = smoothstep(0.58 - G.micro.y * 0.34, 0.80 - G.micro.y * 0.24, fbmTile(uv, ivec2(6, 6), 3, s + 94u))
+            float fiss  = (1.0 - smoothstep(0.010, 0.125, vFurrow.y)) * G.structure.z;
+            float subF  = (1.0 - smoothstep(0.008, 0.075, vPlate.y)) * 0.42 * G.structure.z;
+            float plate = smoothstep(0.03, 0.18, vFurrow.y);
+            float plateVar = 0.65 + 0.35 * vPlate.z;
+            float hPl = clamp(0.08 + 0.44 * plate * (0.48 + 0.32 * vFurrow.w + 0.20 * vPlate.w) * plateVar
+                              + 0.24 * fiber1 + 0.12 * fiber2 - 0.42 * fiss - 0.18 * subF - 0.18 * crossCrk * plate, 0.0, 1.0);
+
+            // Velvety moss tucked in deep moist fissures + pale crustose lichen flecks on weathered convex plates!
+            float moss = smoothstep(0.56 - G.micro.y * 0.34, 0.78 - G.micro.y * 0.24, fbmTile(uv, ivec2(6, 6), 3, s + 94u))
                        * smoothstep(0.54, 0.18, hPl);
+            float lichenN = fbmTile(uv, ivec2(10, 10), 4, s + 99u);
+            float lichen  = smoothstep(0.73, 0.85, lichenN) * smoothstep(0.45, 0.72, hPl) * (1.0 - moss);
 
-            vec3 plateCol = mix(cA * 0.72, cA * 1.24, fiber1 * 0.52 + vFurrow.w * 0.28 + fiber2 * 0.20);
-            vec3 bark = mix(plateCol, cB * 0.58, clamp(fiss * 0.92 + crossCrk * 0.45, 0.0, 0.96));
+            vec3 plateCol = mix(cA * 0.68, cA * 1.28, clamp(fiber1 * 0.42 + vPlate.z * 0.30 + vFurrow.w * 0.16 + fiber2 * 0.12, 0.0, 1.0));
+            vec3 bark = mix(plateCol, cB * 0.52, clamp(fiss * 0.92 + subF * 0.52 + crossCrk * 0.48, 0.0, 0.96));
+            bark = mix(bark, mix(vec3(0.56, 0.62, 0.50), cC, 0.30), lichen * 0.58);
             albedo = mix(bark, cC, moss * 0.85) + (bn1 - 0.5) * 0.020;
             height = hPl;
-            rough  = clamp(roughBase + 0.16 * fiss - 0.06 * fiber1 + (bn2 - 0.5) * 0.04, 0.58, 0.98);
+            rough  = clamp(roughBase + 0.16 * fiss + 0.08 * subF - 0.06 * fiber1 + (bn2 - 0.5) * 0.04, 0.58, 0.98);
             if ((G.flags & 1u) != 0u) emissive = moss * G.colC.w;
-            nStr *= 1.15;
+            nStr *= 1.22;
         }
     } else {
         // MFAM_WOOD_FIBER: Realistic Cathedral Growth-Ring Timber + Longitudinal Tracheids + Vessel Pores!
@@ -774,35 +879,52 @@ void main() {
     float nStr = F.surface.w;
 
     if (F.family == 0u) {
-        // FFAM_BROADLEAF_SPRAY: Procedurally evolved 4-mode morphogenetic twig architecture!
-        //   Mode 0: 15-leaf forked alternate broadleaf (oak/maple/birch)
-        //   Mode 1: 18-leaflet compound pinnate acacia/locust/ash feather-twig
-        //   Mode 2: 9-blade radiating palmate fan-spray (chestnut/exotic fan)
-        //   Mode 3: 13-blade slender willow/olive/bamboo lance cascade
+        // FFAM_BROADLEAF_SPRAY: SOTA 4 SpeedTree-Style 3-Level Bifurcating Woody Branch Cluster!
+        //   Mode 0: 28-leaf multi-shoot oak/maple/birch branchlet + inter-leaf drop-shadow AO
+        //   Mode 1: 26-leaflet compound pinnate acacia/locust/ash feather-twig
+        //   Mode 2: 11-blade radiating palmate fan-spray (chestnut/exotic fan)
+        //   Mode 3: 22-blade slender willow/olive/bamboo lance cascade
         int twigMode = int(mod(floor(F.layoutP.x + 0.5), 4.0));
-        float twigX = (uv.x - 0.5) + 0.025 * sin(uv.y * 9.0 + float(F.seed));
-        float dTwig = max(abs(twigX) - 0.011 * (1.2 - 0.75 * uv.y), max(0.02 - uv.y, uv.y - 0.88));
-        vec2 pL = vec2((uv.x - 0.48) * 0.82 + (uv.y - 0.24) * 0.57, -(uv.x - 0.48) * 0.57 + (uv.y - 0.24) * 0.82);
-        vec2 pR = vec2((uv.x - 0.52) * 0.82 - (uv.y - 0.28) * 0.57,  (uv.x - 0.52) * 0.57 + (uv.y - 0.28) * 0.82);
-        float dSubL = max(abs(pL.x) - 0.008 * (1.0 - pL.y), max(-pL.y, pL.y - 0.34));
-        float dSubR = max(abs(pR.x) - 0.008 * (1.0 - pR.y), max(-pR.y, pR.y - 0.34));
+        float twigX = (uv.x - 0.5) + 0.028 * sin(uv.y * 8.5 + float(F.seed));
+        float dTwig = max(abs(twigX) - 0.011 * (1.25 - 0.78 * uv.y), max(0.02 - uv.y, uv.y - 0.90));
+        // 4 curved bifurcating secondary woody shoots (L1, R1, L2, R2) + visible woody knots!
+        vec2 pL1 = vec2((uv.x - 0.49) * 0.78 + (uv.y - 0.18) * 0.62, -(uv.x - 0.49) * 0.62 + (uv.y - 0.18) * 0.78);
+        vec2 pR1 = vec2((uv.x - 0.51) * 0.78 - (uv.y - 0.22) * 0.62,  (uv.x - 0.51) * 0.62 + (uv.y - 0.22) * 0.78);
+        vec2 pL2 = vec2((uv.x - 0.49) * 0.86 + (uv.y - 0.44) * 0.51, -(uv.x - 0.49) * 0.51 + (uv.y - 0.44) * 0.86);
+        vec2 pR2 = vec2((uv.x - 0.51) * 0.86 - (uv.y - 0.48) * 0.51,  (uv.x - 0.51) * 0.51 + (uv.y - 0.48) * 0.86);
+        float dS1 = min(max(abs(pL1.x) - 0.0075 * (1.0 - pL1.y), max(-pL1.y, pL1.y - 0.38)),
+                        max(abs(pR1.x) - 0.0075 * (1.0 - pR1.y), max(-pR1.y, pR1.y - 0.38)));
+        float dS2 = min(max(abs(pL2.x) - 0.0060 * (1.0 - pL2.y), max(-pL2.y, pL2.y - 0.30)),
+                        max(abs(pR2.x) - 0.0060 * (1.0 - pR2.y), max(-pR2.y, pR2.y - 0.30)));
         float dWood = (twigMode == 2) ? max(abs(twigX) - 0.012, max(0.02 - uv.y, uv.y - 0.44))
-                                      : min(dTwig, min(dSubL, dSubR));
-        float bestA = 1.0 - smoothstep(-0.007, 0.007, dWood);
-        float bestH = bestA * 0.40;
-        float bestT = 0.06;
-        vec3  bestC = mix(vec3(0.22, 0.15, 0.10), cBase * 0.42, 0.28);
-        float bestR = 0.78;
+                                      : min(dTwig, min(dS1, dS2));
+        float bestA = 1.0 - smoothstep(-0.006, 0.006, dWood);
+        float bestH = bestA * 0.38;
+        float bestT = 0.05;
+        vec3  bestC = mix(vec3(0.20, 0.14, 0.09), cBase * 0.38, 0.24) * (0.85 + 0.30 * bioN);
+        float bestR = 0.82;
 
-        int nLeaves = (twigMode == 0) ? 15 : ((twigMode == 1) ? 18 : ((twigMode == 2) ? 9 : 13));
-        const vec4 kPos0[15] = vec4[15](
-            vec4(0.50, 0.76,  0.02, 0.24), vec4(0.46, 0.66, -0.58, 0.25), vec4(0.54, 0.67,  0.56, 0.25),
-            vec4(0.46, 0.50, -0.84, 0.26), vec4(0.54, 0.51,  0.82, 0.26), vec4(0.47, 0.34, -1.04, 0.25),
-            vec4(0.53, 0.35,  1.02, 0.25), vec4(0.30, 0.56, -0.32, 0.24), vec4(0.70, 0.57,  0.30, 0.24),
-            vec4(0.24, 0.42, -0.78, 0.24), vec4(0.76, 0.43,  0.76, 0.24), vec4(0.32, 0.24, -1.22, 0.23),
-            vec4(0.68, 0.25,  1.20, 0.23), vec4(0.38, 0.74, -0.34, 0.22), vec4(0.62, 0.75,  0.32, 0.22)
+        int nLeaves = (twigMode == 0) ? 28 : ((twigMode == 1) ? 24 : ((twigMode == 2) ? 11 : 22));
+        const vec4 kPos0[28] = vec4[28](
+            // Outer lower & side shoots (back layer -> shadowed slightly by upper leaves!)
+            vec4(0.24, 0.34, -1.18, 0.21), vec4(0.76, 0.36,  1.16, 0.21),
+            vec4(0.18, 0.48, -0.84, 0.22), vec4(0.82, 0.50,  0.82, 0.22),
+            vec4(0.28, 0.22, -1.42, 0.19), vec4(0.72, 0.24,  1.40, 0.19),
+            vec4(0.36, 0.28, -0.96, 0.22), vec4(0.64, 0.30,  0.94, 0.22),
+            vec4(0.22, 0.62, -0.52, 0.21), vec4(0.78, 0.64,  0.50, 0.21),
+            // Mid bifurcated shoot sprays
+            vec4(0.34, 0.44, -0.68, 0.23), vec4(0.66, 0.46,  0.66, 0.23),
+            vec4(0.45, 0.38, -1.02, 0.22), vec4(0.55, 0.40,  1.00, 0.22),
+            vec4(0.30, 0.56, -0.38, 0.22), vec4(0.70, 0.58,  0.36, 0.22),
+            vec4(0.44, 0.54, -0.78, 0.23), vec4(0.56, 0.56,  0.76, 0.23),
+            vec4(0.34, 0.70, -0.44, 0.21), vec4(0.66, 0.72,  0.42, 0.21),
+            // Upper sunlit terminal shoot crown (foreground layer!)
+            vec4(0.46, 0.68, -0.58, 0.22), vec4(0.54, 0.69,  0.56, 0.22),
+            vec4(0.40, 0.78, -0.32, 0.20), vec4(0.60, 0.79,  0.30, 0.20),
+            vec4(0.47, 0.80, -0.22, 0.20), vec4(0.53, 0.81,  0.20, 0.20),
+            vec4(0.50, 0.84,  0.02, 0.21), vec4(0.50, 0.58,  0.06, 0.20)
         );
-        for (int i = 0; i < 18; ++i) {
+        for (int i = 0; i < 28; ++i) {
             if (i >= nLeaves) break;
             vec2 org;
             float ang, scl, asp = F.shape.x, lobes = F.shape.w;
@@ -812,54 +934,64 @@ void main() {
                 scl = kPos0[i].w;
             } else if (twigMode == 1) {
                 // Compound pinnate acacia/locust leaflets along central + 2 diverging side petioles!
-                int shoot = i / 6;
-                int k = i % 6;
-                float t = (float(k / 2) + 0.35) / 3.2;
+                int shoot = i / 8;
+                int k = i % 8;
+                float t = (float(k / 2) + 0.30) / 4.2;
                 float side = (k % 2 == 0) ? -1.0 : 1.0;
                 if (shoot == 0) {
-                    org = vec2(0.50 + side * 0.02, 0.34 + t * 0.52);
-                    ang = side * (0.95 - 0.35 * t);
+                    org = vec2(0.50 + side * 0.02, 0.30 + t * 0.58);
+                    ang = side * (0.98 - 0.36 * t);
                 } else {
                     float sgn = (shoot == 1) ? -1.0 : 1.0;
-                    org = vec2(0.50 + sgn * (0.08 + t * 0.28), 0.22 + t * 0.38);
-                    ang = sgn * 0.55 + side * 0.85;
+                    org = vec2(0.50 + sgn * (0.07 + t * 0.32), 0.18 + t * 0.44);
+                    ang = sgn * 0.54 + side * 0.86;
                 }
-                scl = 0.20 * (1.0 - 0.22 * t);
-                asp = clamp(F.shape.x * 0.62, 0.18, 0.36);
+                scl = 0.19 * (1.0 - 0.22 * t);
+                asp = clamp(F.shape.x * 0.58, 0.16, 0.34);
                 lobes = 1.0;
             } else if (twigMode == 2) {
-                // Palmate radiating fan of 9 deeply veined blades!
-                float fr = (float(i) / 8.0) - 0.5;
+                // Palmate radiating fan of 11 deeply veined blades!
+                float fr = (float(i) / 10.0) - 0.5;
                 org = vec2(0.50 + fr * 0.08, 0.40 - abs(fr) * 0.06);
-                ang = fr * 2.55;
-                scl = 0.44 * (1.0 - 0.38 * abs(fr));
-                asp = clamp(F.shape.x * 0.52, 0.16, 0.32);
+                ang = fr * 2.65;
+                scl = 0.44 * (1.0 - 0.36 * abs(fr));
+                asp = clamp(F.shape.x * 0.48, 0.15, 0.30);
                 lobes = 1.0;
             } else {
                 // Graceful weeping narrow willow / bamboo lance cascade!
-                float fr = float(i) / 12.0;
+                float fr = float(i) / 21.0;
                 float side = (i % 2 == 0) ? -1.0 : 1.0;
-                org = vec2(0.50 + side * (0.04 + 0.14 * sin(fr * 3.14159)), 0.14 + 0.72 * fr);
-                ang = side * (0.48 + 0.55 * (1.0 - fr));
-                scl = 0.36 * (0.85 + 0.25 * sin(fr * 3.14159));
-                asp = clamp(F.shape.x * 0.38, 0.12, 0.24);
+                org = vec2(0.50 + side * (0.03 + 0.16 * sin(fr * 3.14159)), 0.10 + 0.78 * fr);
+                ang = side * (0.44 + 0.58 * (1.0 - fr));
+                scl = 0.34 * (0.82 + 0.28 * sin(fr * 3.14159));
+                asp = clamp(F.shape.x * 0.35, 0.11, 0.22);
                 lobes = 1.0;
             }
-            float jitterA = (hash12(vec2(float(i), 1.0), F.seed) - 0.5) * 0.22;
+            float jitterA = (hash12(vec2(float(i), 1.0), F.seed) - 0.5) * 0.28;
             ang += jitterA;
-            scl *= (0.90 + 0.20 * hash12(vec2(float(i), 2.0), F.seed));
+            scl *= (0.84 + 0.32 * hash12(vec2(float(i), 2.0), F.seed));
             vec2 d = (uv - org) / scl;
             float ca = cos(ang), sa = sin(ang);
             vec2 lp = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
             vec4 lf = evalParamLeaf(lp, float(i) * 0.19 + 0.11, asp, F.shape.y, F.shape.z, lobes);
-            if (lf.x > 0.02 && (lf.x >= bestA * 0.72 || i == 0)) {
+            // Soft inter-leaf drop-shadow AO cast onto underlying leaves & woody branchlets!
+            vec4 lfSh = evalParamLeaf(lp + vec2(0.05, 0.06), float(i) * 0.19 + 0.11, asp, F.shape.y, F.shape.z, lobes);
+            if (lfSh.x > 0.05 && lf.x < 0.5) {
+                bestC *= (1.0 - 0.28 * lfSh.x * bestA);
+            }
+            if (lf.x > 0.02) {
+                float layerDepth = float(i) / float(nLeaves);
                 float bl = clamp(lf.x, 0.0, 1.0);
                 float leafVar = hash12(vec2(float(i), 3.0), F.seed);
-                vec3 lc = mix(cBase, cTip, clamp(lf.w * 0.58 + bioN * 0.24 + leafVar * 0.26, 0.0, 1.0));
-                lc *= (0.78 + 0.38 * leafVar);
-                lc = mix(lc, cVein, smoothstep(0.45, 0.85, lf.y) * 0.48);
+                float warmFleck = smoothstep(0.84, 0.96, leafVar);
+                // Natural SpeedTree-style per-leaf age/sunlight variation (deep inner AO -> bright sunlit outer tips!)
+                vec3 lc = mix(cBase * (0.76 + 0.24 * layerDepth), cTip * 1.08,
+                              clamp(lf.w * 0.52 + bioN * 0.20 + layerDepth * 0.24 + leafVar * 0.18, 0.0, 1.0));
+                lc = mix(lc, lc * vec3(1.24, 1.04, 0.68), warmFleck * 0.65); // Occasional sun-kissed ochre leaf!
+                lc *= (0.80 + 0.34 * leafVar);
+                lc = mix(lc, cVein, smoothstep(0.45, 0.85, lf.y) * 0.46);
                 bestC = mix(bestC, lc, bl);
-                bestH = mix(bestH, lf.y * (0.82 + 0.18 * float(i) / float(nLeaves)), bl);
+                bestH = mix(bestH, lf.y * (0.72 + 0.28 * layerDepth), bl);
                 bestT = mix(bestT, lf.z, bl);
                 bestR = mix(bestR, F.surface.x + 0.16 * (1.0 - lf.y), bl);
                 bestA = max(bestA, lf.x);
@@ -869,63 +1001,74 @@ void main() {
         height = bestH; rough = bestR; alpha = bestA; transOrEmiss = bestT;
 
     } else if (F.family == 1u) {
-        // FFAM_CONIFER_NEEDLES: Lush, dense 7-shoot feathered evergreen bough with overlapping needle plumes!
-        float bestA = 0.0, bestH = 0.25;
-        vec3 bestC = vec3(0.22, 0.15, 0.10);
+        // FFAM_CONIFER_NEEDLES: Organic Asymmetric 9-Shoot Evergreen Pine/Redwood Bough
+        //   with fine slender layered needles, deep inner shoot AO, and fresh sunlit shoot tips!
+        float bestA = 0.0, bestH = 0.22;
+        vec3 bestC = vec3(0.24, 0.16, 0.10);
 
-        const vec4 kTwigs[7] = vec4[7](
-            vec4(0.50, 0.04,  0.00, 0.90),
-            vec4(0.48, 0.14, -0.58, 0.64),
-            vec4(0.52, 0.16,  0.56, 0.64),
-            vec4(0.48, 0.36, -0.50, 0.54),
-            vec4(0.52, 0.38,  0.48, 0.54),
-            vec4(0.49, 0.58, -0.40, 0.38),
-            vec4(0.51, 0.60,  0.38, 0.38)
+        const vec4 kTwigs[9] = vec4[9](
+            vec4(0.50, 0.03,  0.03, 0.88),
+            vec4(0.49, 0.12, -0.78, 0.62),
+            vec4(0.52, 0.15,  0.72, 0.65),
+            vec4(0.48, 0.30, -0.56, 0.58),
+            vec4(0.51, 0.34,  0.60, 0.56),
+            vec4(0.49, 0.50, -0.44, 0.46),
+            vec4(0.52, 0.52,  0.46, 0.44),
+            vec4(0.32, 0.34, -0.26, 0.42),
+            vec4(0.68, 0.36,  0.28, 0.42)
         );
-        for (int tw = 0; tw < 7; ++tw) {
+        for (int tw = 0; tw < 9; ++tw) {
+            float jA = (hash12(vec2(float(tw), 5.0), F.seed) - 0.5) * 0.20;
+            float jL = 0.88 + 0.22 * hash12(vec2(float(tw), 6.0), F.seed);
             vec2 o = kTwigs[tw].xy;
-            float a = kTwigs[tw].z;
-            float L = kTwigs[tw].w;
+            float a = kTwigs[tw].z + jA;
+            float L = kTwigs[tw].w * jL;
             vec2 d = (uv - o) / L;
             float ca = cos(a), sa = sin(a);
             vec2 tp = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
-            float dt = max(abs(tp.x) - 0.018 * (1.1 - 0.6 * clamp(tp.y, 0.0, 1.0)), max(-tp.y, tp.y - 0.94));
-            float ta = 1.0 - smoothstep(-0.012, 0.012, dt);
-            if (ta > bestA) { bestC = vec3(0.24, 0.16, 0.10); bestH = 0.42; bestA = ta; }
+            // Natural slight organic bow along each woody shoot
+            tp.x += 0.035 * sin(tp.y * 4.2 + float(tw) * 1.7);
+            float dt = max(abs(tp.x) - 0.015 * (1.15 - 0.65 * clamp(tp.y, 0.0, 1.0)), max(-tp.y, tp.y - 0.92));
+            float ta = 1.0 - smoothstep(-0.010, 0.010, dt);
+            if (ta > bestA) { bestC = vec3(0.26, 0.17, 0.10) * (0.85 + 0.30 * bioN); bestH = 0.38; bestA = ta; }
 
-            if (tp.y > -0.04 && tp.y < 1.08 && abs(tp.x) < 0.46) {
-                const float kPairs = 16.0;
+            if (tp.y > -0.04 && tp.y < 1.06 && abs(tp.x) < 0.44) {
+                const float kPairs = 22.0;
                 float yScaled = tp.y * kPairs;
                 int baseI = int(floor(yScaled));
                 for (int di = -2; di <= 2; ++di) {
                     int idx = baseI + di;
-                    if (idx < 0 || idx > 15) continue;
-                    float fy = (float(idx) + 0.45) / kPairs;
-                    float env = 0.55 + 0.45 * sin(clamp(fy, 0.0, 1.0) * 2.6 + 0.35);
-                    float nLen = 0.35 * env;
+                    if (idx < 0 || idx > 22) continue;
+                    float fy = (float(idx) + 0.42) / kPairs;
+                    float env = 0.48 + 0.52 * sin(clamp(fy, 0.0, 1.0) * 2.75 + 0.25);
+                    float nLen = 0.34 * env * (0.82 + 0.34 * hash12(vec2(float(idx), float(tw)), F.seed));
                     for (int side = -1; side <= 1; side += 2) {
-                        float j = (hash12(vec2(float(idx + tw * 19), float(side + 2)), F.seed) - 0.5) * 0.24;
-                        float na = float(side) * (0.48 + 0.30 * (1.0 - fy) + j);
-                        vec2 nd = (tp - vec2(0.0, fy)) / max(nLen, 0.08);
+                        float j = (hash12(vec2(float(idx + tw * 23), float(side + 2)), F.seed) - 0.5) * 0.36;
+                        float na = float(side) * (0.42 + 0.40 * (1.0 - fy) + j);
+                        vec2 nd = (tp - vec2(0.0, fy)) / max(nLen, 0.07);
                         float cn = cos(na), sn = sin(na);
                         vec2 np = vec2(cn * nd.x - sn * nd.y, sn * nd.x + cn * nd.y);
+                        // Gentle natural needle curve + crisp slender needle taper!
+                        np.x += 0.07 * np.y * np.y * float(side);
                         float nt = clamp(np.y, 0.0, 1.0);
-                        float hw = 0.22 * (1.0 - 0.68 * nt);
+                        float hw = 0.115 * (1.0 - 0.78 * nt);
                         float dn = max(abs(np.x) - hw, max(-np.y, np.y - 1.0));
-                        float aN = 1.0 - smoothstep(-0.032, 0.032, dn);
-                        if (aN > bestA * 0.80) {
-                            float nVar = hash12(vec2(float(idx), float(tw * 3 + side)), F.seed);
-                            vec3 nc = mix(cBase, cTip, clamp(pow(nt, 0.92) * 0.72 + bioN * 0.18 + nVar * 0.18, 0.0, 1.0));
+                        float aN = 1.0 - smoothstep(-0.024, 0.024, dn);
+                        if (aN > bestA * 0.72) {
+                            float nVar = hash12(vec2(float(idx), float(tw * 5 + side)), F.seed);
+                            float shootAO = 0.62 + 0.38 * smoothstep(0.05, 0.82, nt) * (0.68 + 0.32 * fy);
+                            vec3 nc = mix(cBase * 0.76, cTip * 1.08, clamp(pow(nt, 0.85) * 0.68 + fy * 0.20 + nVar * 0.20, 0.0, 1.0));
+                            nc *= shootAO * (0.82 + 0.34 * nVar);
                             bestC = mix(bestC, nc, aN);
-                            bestH = mix(bestH, 0.36 + 0.56 * (1.0 - abs(np.x) / max(hw, 0.01)), aN);
+                            bestH = mix(bestH, 0.34 + 0.58 * (1.0 - abs(np.x) / max(hw, 0.01)) * (0.7 + 0.3 * nt), aN);
                             bestA = max(bestA, aN);
                         }
                     }
                 }
             }
         }
-        albedo = mix(mix(cBase, cTip, 0.40), bestC, smoothstep(0.05, 0.45, bestA)) + (bn1 - 0.5) * 0.02;
-        height = bestH; rough = F.surface.x; alpha = bestA; transOrEmiss = F.colTip.w * 0.75;
+        albedo = mix(mix(cBase, cTip, 0.36), bestC, smoothstep(0.05, 0.42, bestA)) + (bn1 - 0.5) * 0.022;
+        height = bestH; rough = F.surface.x; alpha = bestA; transOrEmiss = F.colTip.w * 0.82;
 
     } else if (F.family == 2u) {
         // FFAM_PALM_FERN_FROND: Arching central rachis + symmetric pinnate feather leaflets!
@@ -941,20 +1084,24 @@ void main() {
             float len = 0.46 * max(env, 0.16);
             float ox = 0.5 - 0.04 * sin(fy * 3.14159) * F.layoutP.z;
             for (int side = -1; side <= 1; side += 2) {
-                float ang = float(side) * (1.12 - 0.35 * fy);
+                float ang = float(side) * (1.14 - 0.38 * fy);
                 vec2 d = (uv - vec2(ox, fy)) / max(len, 0.08);
                 float ca = cos(ang), sa = sin(ang);
                 vec2 lp = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
+                // Natural arching droop along each fern pinna + delicate compound sub-pinnule serration!
+                lp.x += 0.08 * lp.y * lp.y * float(side);
                 float t = clamp(lp.y, 0.0, 1.0);
-                float hw = 0.14 * sin(pow(t, 0.65) * 3.14159) * (1.0 - 0.2 * t);
+                float subLobe = 0.78 + 0.26 * pow(max(0.0, sin(t * 28.0)), 0.75);
+                float hw = 0.155 * sin(pow(t, 0.65) * 3.14159) * (1.0 - 0.20 * t) * subLobe;
                 float dl = max(abs(lp.x) - hw, max(-lp.y, lp.y - 1.0));
-                float la = 1.0 - smoothstep(-0.015, 0.015, dl);
-                if (la > bestA * 0.8) {
-                    float rib = exp(-pow(lp.x / 0.025, 2.0));
-                    vec3 lc = mix(cBase, cTip, t * 0.75 + bioN * 0.25);
-                    lc = mix(lc, cVein, rib * 0.45);
+                float la = 1.0 - smoothstep(-0.014, 0.014, dl);
+                if (la > bestA * 0.75) {
+                    float rib = exp(-pow(lp.x / 0.022, 2.0));
+                    float pinnaAO = 0.72 + 0.28 * smoothstep(0.05, 0.65, t);
+                    vec3 lc = mix(cBase * 0.85, cTip * 1.06, clamp(t * 0.72 + bioN * 0.24, 0.0, 1.0)) * pinnaAO;
+                    lc = mix(lc, cVein, rib * 0.48);
                     bestC = mix(bestC, lc, la);
-                    bestH = mix(bestH, 0.28 + 0.52 * rib, la);
+                    bestH = mix(bestH, 0.28 + 0.54 * rib + 0.12 * subLobe, la);
                     bestA = max(bestA, la);
                 }
             }
@@ -963,56 +1110,68 @@ void main() {
         height = bestH; rough = F.surface.x; alpha = bestA; transOrEmiss = F.colTip.w;
 
     } else if (F.family == 3u) {
-        // FFAM_FLOWER_BLOSSOM: Parametric N-petal radial flower (daisy, rose, orchid, bell, xeno!)
+        // FFAM_FLOWER_BLOSSOM: Organic Layered Double-Ring Ruffled Petals + Delicate Veins + Golden Pollen Stamen!
         vec2 p = (uv - 0.5) * 2.0; // [-1, 1]
         float r = length(p);
         float a = atan(p.y, p.x) + F.layoutP.y;
-        float nP = max(3.0, round(F.layoutP.x));
-        float rCore = clamp(F.layoutP.w, 0.08, 0.28);
+        float nP = max(4.0, round(F.layoutP.x));
+        float rCore = clamp(F.layoutP.w, 0.08, 0.26);
 
-        // Evaluate 1 or 2 staggered petal rings
-        float petalA = 0.0, petalH = 0.0, petalGrad = 0.0, petalVein = 0.0;
-        int rings = (F.shape.w > 1.5) ? 2 : 1;
-        for (int ring = 0; ring < rings; ++ring) {
-            float phase = float(ring) * (3.14159265 / nP);
-            float scaleR = (ring == 0) ? 0.94 : 0.76;
-            float angCell = mod(a + phase + 6.2831853, 6.2831853 / nP) - (3.14159265 / nP);
-            // Local polar petal coords
-            float halfSector = (3.14159265 / nP) * clamp(F.shape.x * 1.35, 0.35, 1.05);
-            float rn = clamp((r - rCore * 0.55) / max(scaleR - rCore * 0.55, 0.1), 0.0, 1.15);
-            float wProf = sin(pow(clamp(rn, 0.0, 1.0), clamp(F.shape.z, 0.35, 1.35)) * 3.14159265);
-            // Optional heart-shaped tip notch!
-            float notch = F.shape.y * exp(-pow(angCell / max(halfSector * 0.28, 0.04), 2.0)) * smoothstep(0.65, 1.0, rn);
-            float maxR = scaleR - notch;
+        // Always render 2 staggered natural petal rings with per-petal organic length/ruffle asymmetry!
+        float petalA = 0.0, petalH = 0.0, petalGrad = 0.0, petalVein = 0.0, petalShade = 1.0;
+        for (int ring = 0; ring < 2; ++ring) {
+            float phase = float(ring) * (3.14159265 / nP) + 0.12 * float(ring);
+            float sector = 6.2831853 / nP;
+            float aShifted = a + phase + 6.2831853;
+            float pIdx = floor(aShifted / sector);
+            float pRnd = hash12(vec2(pIdx, float(ring) * 7.0 + 3.0), F.seed);
+            float angCell = mod(aShifted, sector) - sector * 0.5 + (pRnd - 0.5) * 0.08;
+            float scaleR = ((ring == 0) ? 0.94 : 0.74) * (0.90 + 0.16 * pRnd);
+            // Gentle wavy petal ruffle along the outer rim
+            float ruffle = 0.038 * sin(angCell * nP * 3.5 + pRnd * 6.28) * smoothstep(0.45, 0.95, r / max(scaleR, 0.1));
+            float halfSector = (sector * 0.5) * clamp(F.shape.x * 1.42, 0.42, 1.12);
+            float rn = clamp((r - rCore * 0.48) / max(scaleR - rCore * 0.48, 0.1), 0.0, 1.18);
+            float wProf = sin(pow(clamp(rn, 0.0, 1.0), clamp(F.shape.z, 0.35, 1.25)) * 3.14159265);
+            float notch = F.shape.y * exp(-pow(angCell / max(halfSector * 0.28, 0.04), 2.0)) * smoothstep(0.62, 1.0, rn);
+            float maxR = scaleR + ruffle - notch;
             float dAng = abs(angCell) - halfSector * wProf;
-            float dRad = max(rCore * 0.4 - r, r - maxR);
-            float pa = (1.0 - smoothstep(-0.025, 0.025, dAng)) * (1.0 - smoothstep(-0.025, 0.025, dRad));
-            if (pa > petalA * 0.85) {
-                float pv = 0.5 + 0.5 * cos(angCell * nP * 4.0);
-                float ph = 0.35 + 0.35 * sin(clamp(rn, 0.0, 1.0) * 3.14159) + 0.18 * pv + float(ring) * 0.12;
+            float dRad = max(rCore * 0.36 - r, r - maxR);
+            float pa = (1.0 - smoothstep(-0.024, 0.024, dAng)) * (1.0 - smoothstep(-0.024, 0.024, dRad));
+            if (pa > 0.05 && (ring == 1 || petalA < 0.5)) {
+                // Fine curved radiating translucent petal venation + delicate petal cupping!
+                float vCoord = (angCell / max(halfSector * max(wProf, 0.15), 0.05)) * 5.0;
+                float fineVein = 0.5 + 0.5 * cos(vCoord * 3.14159 + rn * 2.2);
+                float midCrease = exp(-pow(angCell / max(halfSector * 0.12, 0.02), 2.0));
+                float cupH = 0.30 + 0.34 * sin(clamp(rn, 0.0, 1.0) * 3.14159) + 0.16 * fineVein - 0.08 * midCrease + float(ring) * 0.16;
+                float ringAO = (ring == 0) ? (0.76 + 0.24 * smoothstep(0.35, 0.85, rn)) : (0.86 + 0.14 * smoothstep(0.15, 0.70, rn));
+                float bl = clamp(pa, 0.0, 1.0);
                 petalA = max(petalA, pa);
-                petalH = mix(petalH, ph, pa);
-                petalGrad = mix(petalGrad, clamp(rn, 0.0, 1.0), pa);
-                petalVein = mix(petalVein, pv, pa);
+                petalH = mix(petalH, cupH, bl);
+                petalGrad = mix(petalGrad, clamp(rn, 0.0, 1.0), bl);
+                petalVein = mix(petalVein, fineVein * 0.72 + midCrease * 0.28, bl);
+                petalShade = mix(petalShade, ringAO * (0.90 + 0.18 * pRnd), bl);
             }
         }
-        // Central stamen / pollen disk with Fibonacci-like stipples
-        float coreA = 1.0 - smoothstep(rCore - 0.02, rCore + 0.02, r);
-        float stipple = 0.5 + 0.5 * sin(r * 65.0) * cos(a * 16.0);
-        vec3 petalCol = mix(cBase, cTip, smoothstep(0.15, 0.92, petalGrad));
-        // Nectar throat highlight near center
-        petalCol = mix(cVein * 0.85, petalCol, smoothstep(0.0, 0.28, petalGrad));
-        petalCol *= (0.90 + 0.14 * petalVein);
-        vec3 coreCol = cVein * (0.68 + 0.45 * stipple);
+        // Rich textured pollen disk + delicate radiating golden stamen filaments
+        float coreA = 1.0 - smoothstep(rCore - 0.022, rCore + 0.022, r);
+        float fibStipple = 0.5 + 0.5 * sin(r * 78.0 + a * 5.0) * cos(a * 13.0 - r * 36.0);
+        float stamenRay = smoothstep(0.75, 0.96, cos(a * 18.0 + sin(r * 16.0)))
+                        * smoothstep(rCore * 0.85, rCore * 1.15, r) * (1.0 - smoothstep(rCore * 1.25, rCore * 1.68, r));
+        vec3 petalCol = mix(cBase, cTip, smoothstep(0.12, 0.92, petalGrad));
+        // Soft luminous nectar throat near flower center
+        petalCol = mix(mix(cVein, cBase * 0.72, 0.40), petalCol, smoothstep(0.0, 0.32, petalGrad));
+        petalCol *= petalShade * (0.88 + 0.18 * petalVein);
+        petalCol = mix(petalCol, cVein * 1.25, stamenRay * 0.75);
+        vec3 coreCol = mix(cVein * 0.55, cVein * 1.32, smoothstep(0.18, 0.88, fibStipple)) * (0.72 + 0.35 * smoothstep(rCore, 0.0, r));
 
         alpha = max(petalA, coreA);
         vec3 col = mix(petalCol, coreCol, coreA);
         albedo = mix(cBase, col, smoothstep(0.05, 0.45, alpha)) + (bn1 - 0.5) * 0.02;
-        height = mix(petalH, 0.72 + 0.26 * stipple, coreA);
-        rough  = mix(F.surface.x, 0.65, coreA);
+        height = mix(petalH, 0.74 + 0.24 * fibStipple, coreA);
+        rough  = mix(F.surface.x, 0.68, coreA);
         transOrEmiss = ((F.flags & 1u) != 0u)
-                     ? clamp(coreA * F.colVein.w + petalA * (1.0 - petalGrad) * 0.65 * F.colVein.w, 0.0, 1.0)
-                     : clamp(mix(F.colTip.w, 0.15, coreA), 0.05, 0.95);
+                     ? clamp(coreA * F.colVein.w + petalA * (1.0 - petalGrad) * 0.68 * F.colVein.w, 0.0, 1.0)
+                     : clamp(mix(F.colTip.w, 0.14, coreA), 0.05, 0.95);
 
     } else if (F.family == 4u) {
         // FFAM_MUSHROOM_CAP: Radial mushroom / biolum alien umbrella cap with glowing spots & gills!
@@ -1058,17 +1217,24 @@ void main() {
             transOrEmiss = ((F.flags & 1u) != 0u) ? clamp((0.25 + 0.75 * uv.y) * F.colVein.w, 0.0, 1.0) : 0.45;
             nStr = 0.85;
         } else {
-            // Organic cactus/agave skin: subtle waxy bloom + fine spine areoles (3D ribs are real geometry!)
+            // Organic cactus/agave skin: waxy glaucous ribs + raised fuzzy areole cushions + starburst spine tufts!
             float ribs = max(4.0, round(F.shape.x));
             float ribWave = 0.5 + 0.5 * cos(uv.x * 6.2831853 * ribs);
-            float spineGridX = abs(fract(uv.x * ribs) - 0.5);
-            float spineGridY = abs(fract(uv.y * F.shape.z) - 0.5);
-            float areole = (1.0 - smoothstep(0.04, 0.11, length(vec2(spineGridX, spineGridY)))) * F.surface.z;
+            vec2 cell = vec2(fract(uv.x * ribs) - 0.5, fract(uv.y * F.shape.z) - 0.5);
+            float cr = length(cell);
+            float ca = atan(cell.y, cell.x);
+            float areole = (1.0 - smoothstep(0.035, 0.095, cr)) * F.surface.z;
+            // Delicate radiating star-burst cactus spines emerging from each wool areole along the rib crest!
+            float spineRays = pow(max(0.0, cos(ca * 7.0 + 0.6)), 10.0)
+                            * smoothstep(0.03, 0.06, cr) * (1.0 - smoothstep(0.14, 0.28, cr)) * F.surface.z;
             float waxy = vnoise(uv * 16.0, F.seed + 77u);
-            vec3 body = mix(cBase, cTip, ribWave * 0.55 + waxy * 0.35 + bioN * 0.10);
-            albedo = mix(body, cVein, areole * 0.85) + (bn1 - 0.5) * 0.025;
-            height = clamp(0.32 + 0.46 * ribWave + 0.22 * areole, 0.0, 1.0);
-            rough  = clamp(F.surface.x + 0.12 * waxy - 0.08 * ribWave, 0.34, 0.92);
+            float speckles = vnoise(uv * 54.0, F.seed + 83u);
+            vec3 body = mix(cBase * 0.84, cTip * 1.06, clamp(ribWave * 0.52 + waxy * 0.30 + speckles * 0.18, 0.0, 1.0));
+            // Subtle dusty sage-blue waxy bloom tucked inside shaded rib valleys
+            body = mix(body, body * vec3(0.88, 1.04, 1.08), (1.0 - ribWave) * waxy * 0.35);
+            albedo = mix(body, cVein * 0.92, clamp(areole * 0.88 + spineRays * 0.72, 0.0, 1.0)) + (bn1 - 0.5) * 0.022;
+            height = clamp(0.26 + 0.46 * ribWave + 0.26 * areole + 0.12 * spineRays, 0.0, 1.0);
+            rough  = clamp(F.surface.x + 0.14 * waxy + 0.18 * areole - 0.10 * ribWave, 0.32, 0.94);
             alpha  = 1.0;
             transOrEmiss = F.colTip.w;
         }

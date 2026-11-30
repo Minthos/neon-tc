@@ -128,10 +128,11 @@ static_assert(sizeof(FoliageGenomeGPU) == 112, "FoliageGenomeGPU layout check");
 // Unified First-Principles Morphogenetic Botany DNA (ONE Grammar for ALL Flora!)
 // -----------------------------------------------------------------------------
 enum OrganKind : uint8_t {
-    ORG_SOLID_LOFT    = 0,
-    ORG_KEELED_CARD   = 1,
-    ORG_SPRAY_CLUMP   = 2,
-    ORG_CRYSTAL_PRISM = 3,
+    ORG_SOLID_LOFT     = 0,
+    ORG_KEELED_CARD    = 1,
+    ORG_SPRAY_CLUMP    = 2,
+    ORG_CRYSTAL_PRISM  = 3,
+    ORG_SPACE_COLONIZE = 4, // Runions 2007 / Palubicki 2009 3D Space Colonization + da Vinci Pipe Model
 };
 
 struct MorphoStage {
@@ -228,6 +229,15 @@ struct TerrainDNA {
     float duneAngle       = 0.45f;
     float craterWeight    = 0.05f;
     float calderaRadius   = 0.0f;
+
+    // Runevision Phacelle Noise & Advanced Terrain Erosion Filter parameters
+    float erosionStrength = 0.22f;  // Overall erosion amplitude relative to erosionScale (0 = disabled)
+    float erosionScale    = 22.0f;  // Primary gully wavelength in world meters
+    float erosionDetail   = 1.55f;  // pow_inv stacked-mask exponent controlling dendritic branching density
+    float gullyWeight     = 0.50f;  // Gully vs peak-sharpening ratio (lower = sharper alpine peaks)
+    float ridgeRounding   = 0.08f;  // Ridge crest edge rounding (0 = razor-sharp arêtes)
+    float creaseRounding  = 0.03f;  // Valley/gully crease edge rounding (0 = sharp V-chutes)
+    int   erosionOctaves  = 5;      // Phacelle erosion octaves (0..5)
 };
 
 constexpr int PLANET_SURFACE_MATS = 6;

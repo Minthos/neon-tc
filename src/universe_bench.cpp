@@ -162,6 +162,8 @@ struct UniverseApp {
     VkQueryPool tsPool = VK_NULL_HANDLE;
     VkSampler sampAniso = VK_NULL_HANDLE;
     VkSampler sampShadow = VK_NULL_HANDLE;
+    VkSampler sampLinearClamp = VK_NULL_HANDLE;
+    VkSampler sampNearestClamp = VK_NULL_HANDLE;
 
     VkRenderPass rp = VK_NULL_HANDLE, rpShadow = VK_NULL_HANDLE;
     VkImage colorImg = VK_NULL_HANDLE, depthImg = VK_NULL_HANDLE, shadowImg = VK_NULL_HANDLE;
@@ -169,10 +171,30 @@ struct UniverseApp {
     VkImageView colorView = VK_NULL_HANDLE, depthView = VK_NULL_HANDLE, shadowView = VK_NULL_HANDLE;
     VkFramebuffer fb = VK_NULL_HANDLE, fbShadow = VK_NULL_HANDLE;
 
+    // Wave 1 & 3: HDR Post-Processing (4-Mip Karis Bloom + Half-Res Depth GTAO/Contact Shadows + AgX) & 512x512 Geomorphology Map!
+    VkImage ldrImg = VK_NULL_HANDLE, terrainHeightImg = VK_NULL_HANDLE, aoImg = VK_NULL_HANDLE;
+    VkDeviceMemory ldrMem = VK_NULL_HANDLE, terrainHeightMem = VK_NULL_HANDLE, aoMem = VK_NULL_HANDLE;
+    VkImageView ldrView = VK_NULL_HANDLE, terrainHeightView = VK_NULL_HANDLE, aoView = VK_NULL_HANDLE;
+    static constexpr int BLOOM_MIPS = 4;
+    VkImage bloomImg[BLOOM_MIPS] = {};
+    VkDeviceMemory bloomMem[BLOOM_MIPS] = {};
+    VkImageView bloomView[BLOOM_MIPS] = {};
+    int bloomW[BLOOM_MIPS] = {FB_W / 2, FB_W / 4, FB_W / 8, FB_W / 16};
+    int bloomH[BLOOM_MIPS] = {FB_H / 2, FB_H / 4, FB_H / 8, FB_H / 16};
+    float activeTerrainHalfExtent = 0.0f;
+
     struct Buf { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; uint64_t size = 0; };
-    Buf uboWorld, ssboMats, rbFb;
+    Buf uboWorld, ssboMats, rbFb, stgHeight;
     Buf vbOpaque, ibOpaque, vbCutout, ibCutout;
     uint32_t numOpaqueIdx = 0, numCutoutIdx = 0;
+
+    // Wave 2: GPU-Instanced 3D Bezier Meadow Grass Carpet
+    static constexpr uint32_t MAX_GRASS_BLADES = 65536u;
+    Buf bufGrass, bufGrassInd;
+    VkDescriptorSetLayout dslGrass = VK_NULL_HANDLE;
+    VkPipelineLayout plGrass = VK_NULL_HANDLE;
+    VkDescriptorSet dsGrass = VK_NULL_HANDLE;
+    VkPipeline pipeGrassCull = VK_NULL_HANDLE, pipeGrass = VK_NULL_HANDLE;
 
     VkDescriptorPool descPool = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
@@ -180,6 +202,11 @@ struct UniverseApp {
     VkDescriptorSet ds = VK_NULL_HANDLE;
     VkPipeline pipeSky = VK_NULL_HANDLE, pipeOpaque = VK_NULL_HANDLE, pipeCutout = VK_NULL_HANDLE;
     VkPipeline pipeShadowOpaque = VK_NULL_HANDLE, pipeShadowCutout = VK_NULL_HANDLE;
+
+    VkDescriptorSetLayout dslBloom = VK_NULL_HANDLE, dslPost = VK_NULL_HANDLE, dslGtao = VK_NULL_HANDLE;
+    VkPipelineLayout plBloom = VK_NULL_HANDLE, plPost = VK_NULL_HANDLE, plGtao = VK_NULL_HANDLE;
+    VkDescriptorSet dsBloomDown[BLOOM_MIPS] = {}, dsBloomUp[BLOOM_MIPS - 1] = {}, dsPost = VK_NULL_HANDLE, dsGtao = VK_NULL_HANDLE;
+    VkPipeline pipeBloomDown = VK_NULL_HANDLE, pipeBloomUp = VK_NULL_HANDLE, pipePostAgx = VK_NULL_HANDLE, pipeGtao = VK_NULL_HANDLE;
 
     jtc::JtcDirectBC7GpuEncoder encoder;
     univ::GpuUniverseSynth synth;
@@ -331,7 +358,20 @@ struct UniverseApp {
         ssci.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
         VK_CHECK(vkCreateSampler(dev, &ssci, nullptr, &sampShadow));
 
-        // Offscreen 1080p Color + Depth Framebuffer & 2048x2048 Shadow Map
+        // Linear clamp sampler for HDR bloom pyramid, post-processing & 512x512 terrain geomorphology map
+        VkSamplerCreateInfo lsci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        lsci.magFilter = VK_FILTER_LINEAR; lsci.minFilter = VK_FILTER_LINEAR;
+        lsci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        lsci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        lsci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        lsci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        VK_CHECK(vkCreateSampler(dev, &lsci, nullptr, &sampLinearClamp));
+
+        // Nearest clamp sampler for crisp non-interpolated depth buffer sampling (GTAO + Contact Shadows)
+        lsci.magFilter = VK_FILTER_NEAREST; lsci.minFilter = VK_FILTER_NEAREST;
+        VK_CHECK(vkCreateSampler(dev, &lsci, nullptr, &sampNearestClamp));
+
+        // Offscreen 1080p HDR Color + Depth Framebuffer, 2048x2048 Shadow Map, Bloom Pyramid, GTAO & 512x512 Geomorphology Map
         auto makeFbImg = [&](uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags u, VkImageAspectFlags asp,
                              VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
             VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -349,9 +389,25 @@ struct UniverseApp {
             vi.subresourceRange = {asp, 0, 1, 0, 1};
             VK_CHECK(vkCreateImageView(dev, &vi, nullptr, &view));
         };
-        makeFbImg(FB_W, FB_H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        makeFbImg(FB_W, FB_H, VK_FORMAT_R16G16B16A16_SFLOAT,
+                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                   VK_IMAGE_ASPECT_COLOR_BIT, colorImg, colorMem, colorView);
-        makeFbImg(FB_W, FB_H, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        makeFbImg(FB_W, FB_H, VK_FORMAT_R8G8B8A8_UNORM,
+                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                  VK_IMAGE_ASPECT_COLOR_BIT, ldrImg, ldrMem, ldrView);
+        makeFbImg(FB_W / 2, FB_H / 2, VK_FORMAT_R8G8_UNORM,
+                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                  VK_IMAGE_ASPECT_COLOR_BIT, aoImg, aoMem, aoView);
+        for (int i = 0; i < BLOOM_MIPS; ++i) {
+            makeFbImg(uint32_t(bloomW[i]), uint32_t(bloomH[i]), VK_FORMAT_R16G16B16A16_SFLOAT,
+                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                      VK_IMAGE_ASPECT_COLOR_BIT, bloomImg[i], bloomMem[i], bloomView[i]);
+        }
+        makeFbImg(512, 512, VK_FORMAT_R32G32B32A32_SFLOAT,
+                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                  VK_IMAGE_ASPECT_COLOR_BIT, terrainHeightImg, terrainHeightMem, terrainHeightView);
+        makeFbImg(FB_W, FB_H, VK_FORMAT_D32_SFLOAT,
+                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                   VK_IMAGE_ASPECT_DEPTH_BIT, depthImg, depthMem, depthView);
         makeFbImg(SHADOW_RES, SHADOW_RES, VK_FORMAT_D32_SFLOAT,
                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -393,19 +449,26 @@ struct UniverseApp {
         }
 
         VkAttachmentDescription atts[2] = {};
-        atts[0].format = VK_FORMAT_R8G8B8A8_UNORM; atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[0].format = VK_FORMAT_R16G16B16A16_SFLOAT; atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
         atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        atts[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; atts[0].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        atts[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; atts[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         atts[1].format = VK_FORMAT_D32_SFLOAT; atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
-        atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; atts[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        atts[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; atts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; atts[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        atts[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; atts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
         VkAttachmentReference cRef{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         VkAttachmentReference dRef{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
         VkSubpassDescription sp{};
         sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         sp.colorAttachmentCount = 1; sp.pColorAttachments = &cRef; sp.pDepthStencilAttachment = &dRef;
+        VkSubpassDependency mDep{};
+        mDep.srcSubpass = 0; mDep.dstSubpass = VK_SUBPASS_EXTERNAL;
+        mDep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        mDep.dstStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        mDep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        mDep.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
         rpci.attachmentCount = 2; rpci.pAttachments = atts; rpci.subpassCount = 1; rpci.pSubpasses = &sp;
+        rpci.dependencyCount = 1; rpci.pDependencies = &mDep;
         VK_CHECK(vkCreateRenderPass(dev, &rpci, nullptr, &rp));
 
         VkImageView fbViews[2] = {colorView, depthView};
@@ -420,52 +483,183 @@ struct UniverseApp {
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         rbFb     = create_buf(uint64_t(FB_W) * uint64_t(FB_H) * 4ull, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        stgHeight = create_buf(512ull * 512ull * 4ull * sizeof(float), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        bufGrass  = create_buf(uint64_t(MAX_GRASS_BLADES) * sizeof(univ::GrassBladeGPU),
+                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        bufGrassInd = create_buf(16ull,
+                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
-        // Descriptors (0: WorldUBO, 1: MatSSBO, 2: AnisoSampler, 3: BC7 TexPool[], 4: ShadowMap)
-        VkDescriptorSetLayoutBinding binds[5] = {
+        // Descriptors (0: WorldUBO, 1: MatSSBO, 2: AnisoSampler, 3: BC7 TexPool[], 4: ShadowMap, 5: TerrainHeightMap, 6: GrassSSBO)
+        VkDescriptorSetLayoutBinding binds[7] = {
             {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_SAMPLER,                1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          MAX_TEXTURES, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
         };
-        VkDescriptorBindingFlags bFlags[5] = {0, 0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0};
+        VkDescriptorBindingFlags bFlags[7] = {0, 0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, 0, 0};
         VkDescriptorSetLayoutBindingFlagsCreateInfo fciD{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-        fciD.bindingCount = 5; fciD.pBindingFlags = bFlags;
+        fciD.bindingCount = 7; fciD.pBindingFlags = bFlags;
         VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dslci.pNext = &fciD; dslci.bindingCount = 5; dslci.pBindings = binds;
+        dslci.pNext = &fciD; dslci.bindingCount = 7; dslci.pBindings = binds;
         VK_CHECK(vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl));
 
         VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         plci.setLayoutCount = 1; plci.pSetLayouts = &dsl;
         VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &pipeLayout));
 
+        // Grass compute cull layout (0: WorldUBO, 1: TerrainHeightMap, 2: GrassOutSSBO, 3: IndirectCmdSSBO)
+        {
+            VkDescriptorSetLayoutBinding bG[4] = {
+                {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            };
+            VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            ci.bindingCount = 4; ci.pBindings = bG;
+            VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &dslGrass));
+            VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            pl.setLayoutCount = 1; pl.pSetLayouts = &dslGrass;
+            VK_CHECK(vkCreatePipelineLayout(dev, &pl, nullptr, &plGrass));
+        }
+
+        // Post-processing compute descriptor layouts (Bloom + AgX Composite)
+        {
+            VkDescriptorSetLayoutBinding bB[2] = {
+                {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            };
+            VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            ci.bindingCount = 2; ci.pBindings = bB;
+            VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &dslBloom));
+            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+            VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            pl.setLayoutCount = 1; pl.pSetLayouts = &dslBloom;
+            pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &pcr;
+            VK_CHECK(vkCreatePipelineLayout(dev, &pl, nullptr, &plBloom));
+
+            VkDescriptorSetLayoutBinding bP[5] = {
+                {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            };
+            ci.bindingCount = 5; ci.pBindings = bP;
+            VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &dslPost));
+            pl.pSetLayouts = &dslPost;
+            VK_CHECK(vkCreatePipelineLayout(dev, &pl, nullptr, &plPost));
+
+            VkDescriptorSetLayoutBinding bA[3] = {
+                {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            };
+            ci.bindingCount = 3; ci.pBindings = bA;
+            VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &dslGtao));
+            pl.pSetLayouts = &dslGtao;
+            VK_CHECK(vkCreatePipelineLayout(dev, &pl, nullptr, &plGtao));
+        }
+
         VkDescriptorPoolSize psz[] = {
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         2},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         2},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         6},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         8},
             {VK_DESCRIPTOR_TYPE_SAMPLER,                2},
             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          MAX_TEXTURES},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 26},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          16},
         };
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dpci.maxSets = 2; dpci.poolSizeCount = 5; dpci.pPoolSizes = psz;
+        dpci.maxSets = 24; dpci.poolSizeCount = 6; dpci.pPoolSizes = psz;
         VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &descPool));
         VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         dsai.descriptorPool = descPool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &dsl;
         VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &ds));
 
-        // Bind static buffer/sampler/shadow descriptors
+        // Allocate post-processing descriptor sets & bind static HDR/Bloom/LDR views
+        for (int i = 0; i < BLOOM_MIPS; ++i) {
+            dsai.pSetLayouts = &dslBloom;
+            VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &dsBloomDown[i]));
+            VkDescriptorImageInfo iSrc{sampLinearClamp, (i == 0) ? colorView : bloomView[i - 1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo iDst{VK_NULL_HANDLE, bloomView[i], VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet wb[2] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsBloomDown[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iSrc, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsBloomDown[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iDst, nullptr, nullptr},
+            };
+            vkUpdateDescriptorSets(dev, 2, wb, 0, nullptr);
+        }
+        for (int i = 0; i < BLOOM_MIPS - 1; ++i) {
+            dsai.pSetLayouts = &dslBloom;
+            VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &dsBloomUp[i]));
+            VkDescriptorImageInfo iSrc{sampLinearClamp, bloomView[i + 1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo iDst{VK_NULL_HANDLE, bloomView[i], VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet wb[2] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsBloomUp[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iSrc, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsBloomUp[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iDst, nullptr, nullptr},
+            };
+            vkUpdateDescriptorSets(dev, 2, wb, 0, nullptr);
+        }
+        {
+            dsai.pSetLayouts = &dslPost;
+            VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &dsPost));
+            VkDescriptorImageInfo iH{sampLinearClamp, colorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo iB{sampLinearClamp, bloomView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo iO{VK_NULL_HANDLE, ldrView, VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo iA{sampLinearClamp, aoView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo iD{sampNearestClamp, depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet wp[5] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPost, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iH, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPost, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iB, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPost, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iO, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPost, 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iA, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPost, 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iD, nullptr, nullptr},
+            };
+            vkUpdateDescriptorSets(dev, 5, wp, 0, nullptr);
+
+            dsai.pSetLayouts = &dslGtao;
+            VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &dsGtao));
+            VkDescriptorBufferInfo bUg{uboWorld.buf, 0, sizeof(univ::WorldUniformGPU)};
+            VkDescriptorImageInfo iAoDst{VK_NULL_HANDLE, aoView, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet wa[3] = {
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGtao, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bUg, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGtao, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iD, nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGtao, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iAoDst, nullptr, nullptr},
+            };
+            vkUpdateDescriptorSets(dev, 3, wa, 0, nullptr);
+        }
+
+        // Bind static buffer/sampler/shadow/heightmap/grass descriptors
         VkDescriptorBufferInfo bU{uboWorld.buf, 0, sizeof(univ::WorldUniformGPU)};
         VkDescriptorBufferInfo bM{ssboMats.buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo bGr{bufGrass.buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo bGi{bufGrassInd.buf, 0, VK_WHOLE_SIZE};
         VkDescriptorImageInfo iS{sampAniso, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
         VkDescriptorImageInfo iSh{sampShadow, shadowView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet ws[4] = {
+        VkDescriptorImageInfo iHm{sampLinearClamp, terrainHeightView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet ws[6] = {
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bM, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &iS, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iSh, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iHm, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bGr, nullptr},
         };
-        vkUpdateDescriptorSets(dev, 4, ws, 0, nullptr);
+        vkUpdateDescriptorSets(dev, 6, ws, 0, nullptr);
+
+        dsai.pSetLayouts = &dslGrass;
+        VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &dsGrass));
+        VkWriteDescriptorSet wg[4] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGrass, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGrass, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iHm, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGrass, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bGr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGrass, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bGi, nullptr},
+        };
+        vkUpdateDescriptorSets(dev, 4, wg, 0, nullptr);
 
         // Compile graphics pipelines (Sky, Opaque, Cutout + Opaque/Cutout Shadow Map Passes)
         auto mkMod = [&](const std::vector<uint32_t>& code) {
@@ -543,8 +737,27 @@ struct UniverseApp {
         pipeSky          = make_gfx(univ::SHADER_UNIV_SKY_VERT,    univ::build_univ_sky_frag(),          "univ_sky",   false, false, VK_CULL_MODE_NONE, rp,       FB_W,       FB_H,       false);
         pipeOpaque       = make_gfx(univ::SHADER_UNIV_OBJ_VERT,    univ::build_univ_obj_frag(false),     "univ_opq",   true,  true,  VK_CULL_MODE_NONE, rp,       FB_W,       FB_H,       false);
         pipeCutout       = make_gfx(univ::SHADER_UNIV_OBJ_VERT,    univ::build_univ_obj_frag(true),      "univ_cut",   true,  true,  VK_CULL_MODE_NONE, rp,       FB_W,       FB_H,       false);
+        pipeGrass        = make_gfx(univ::SHADER_UNIV_GRASS_VERT,  univ::build_univ_grass_frag(),        "univ_grass", false, true,  VK_CULL_MODE_NONE, rp,       FB_W,       FB_H,       false);
         pipeShadowOpaque = make_gfx(univ::SHADER_UNIV_SHADOW_VERT, "",                                   "univ_sh_op", true,  true,  VK_CULL_MODE_NONE, rpShadow, SHADOW_RES, SHADOW_RES, true);
         pipeShadowCutout = make_gfx(univ::SHADER_UNIV_SHADOW_VERT, univ::build_univ_shadow_cutout_frag(),"univ_sh_ct", true,  true,  VK_CULL_MODE_NONE, rpShadow, SHADOW_RES, SHADOW_RES, true);
+
+        // Compile HDR Bloom, AgX Post-Processing & GPU Grass Cull compute pipelines
+        auto make_comp = [&](const char* src, const char* tag, VkPipelineLayout layout) -> VkPipeline {
+            auto spv = compile_glsl(src, shaderc_glsl_compute_shader, tag);
+            VkShaderModule sm = mkMod(spv);
+            VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
+            ci.layout = layout;
+            VkPipeline p = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p));
+            vkDestroyShaderModule(dev, sm, nullptr);
+            return p;
+        };
+        pipeBloomDown = make_comp(univ::SHADER_UNIV_BLOOM_DOWN, "univ_bloom_down.comp", plBloom);
+        pipeBloomUp   = make_comp(univ::SHADER_UNIV_BLOOM_UP,   "univ_bloom_up.comp",   plBloom);
+        pipePostAgx   = make_comp(univ::SHADER_UNIV_POST_AGX,   "univ_post_agx.comp",   plPost);
+        pipeGtao      = make_comp(univ::SHADER_UNIV_GTAO,       "univ_gtao.comp",       plGtao);
+        pipeGrassCull = make_comp(univ::SHADER_UNIV_GRASS_CULL, "univ_grass_cull.comp", plGrass);
 
         encoder.init(pd, dev, qFam, queue, 512);
         synth.init(pd, dev, qFam, queue, 512, encoder.scratch_y0_view(), encoder.scratch_y1_view());
@@ -555,13 +768,37 @@ struct UniverseApp {
         for (auto& t : worldTex) destroy_bc7_tex(t);
         synth.destroy();
         encoder.destroy();
-        for (auto p : {pipeSky, pipeOpaque, pipeCutout, pipeShadowOpaque, pipeShadowCutout})
+        for (auto p : {pipeSky, pipeOpaque, pipeCutout, pipeGrass, pipeShadowOpaque, pipeShadowCutout,
+                       pipeBloomDown, pipeBloomUp, pipePostAgx, pipeGtao, pipeGrassCull})
             if (p) vkDestroyPipeline(dev, p, nullptr);
+        if (plGtao) vkDestroyPipelineLayout(dev, plGtao, nullptr);
+        if (dslGtao) vkDestroyDescriptorSetLayout(dev, dslGtao, nullptr);
+        if (plGrass) vkDestroyPipelineLayout(dev, plGrass, nullptr);
+        if (dslGrass) vkDestroyDescriptorSetLayout(dev, dslGrass, nullptr);
+        if (plPost) vkDestroyPipelineLayout(dev, plPost, nullptr);
+        if (dslPost) vkDestroyDescriptorSetLayout(dev, dslPost, nullptr);
+        if (plBloom) vkDestroyPipelineLayout(dev, plBloom, nullptr);
+        if (dslBloom) vkDestroyDescriptorSetLayout(dev, dslBloom, nullptr);
         if (pipeLayout) vkDestroyPipelineLayout(dev, pipeLayout, nullptr);
         if (dsl) vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
         if (descPool) vkDestroyDescriptorPool(dev, descPool, nullptr);
         destroy_buf(vbOpaque); destroy_buf(ibOpaque); destroy_buf(vbCutout); destroy_buf(ibCutout);
-        destroy_buf(uboWorld); destroy_buf(ssboMats); destroy_buf(rbFb);
+        destroy_buf(uboWorld); destroy_buf(ssboMats); destroy_buf(rbFb); destroy_buf(stgHeight);
+        destroy_buf(bufGrass); destroy_buf(bufGrassInd);
+        if (aoView) vkDestroyImageView(dev, aoView, nullptr);
+        if (aoImg) vkDestroyImage(dev, aoImg, nullptr);
+        if (aoMem) vkFreeMemory(dev, aoMem, nullptr);
+        if (terrainHeightView) vkDestroyImageView(dev, terrainHeightView, nullptr);
+        if (terrainHeightImg) vkDestroyImage(dev, terrainHeightImg, nullptr);
+        if (terrainHeightMem) vkFreeMemory(dev, terrainHeightMem, nullptr);
+        for (int i = 0; i < BLOOM_MIPS; ++i) {
+            if (bloomView[i]) vkDestroyImageView(dev, bloomView[i], nullptr);
+            if (bloomImg[i]) vkDestroyImage(dev, bloomImg[i], nullptr);
+            if (bloomMem[i]) vkFreeMemory(dev, bloomMem[i], nullptr);
+        }
+        if (ldrView) vkDestroyImageView(dev, ldrView, nullptr);
+        if (ldrImg) vkDestroyImage(dev, ldrImg, nullptr);
+        if (ldrMem) vkFreeMemory(dev, ldrMem, nullptr);
         if (fbShadow) vkDestroyFramebuffer(dev, fbShadow, nullptr);
         if (rpShadow) vkDestroyRenderPass(dev, rpShadow, nullptr);
         if (shadowView) vkDestroyImageView(dev, shadowView, nullptr);
@@ -575,6 +812,8 @@ struct UniverseApp {
         if (depthView) vkDestroyImageView(dev, depthView, nullptr);
         if (depthImg) vkDestroyImage(dev, depthImg, nullptr);
         if (depthMem) vkFreeMemory(dev, depthMem, nullptr);
+        if (sampNearestClamp) vkDestroySampler(dev, sampNearestClamp, nullptr);
+        if (sampLinearClamp) vkDestroySampler(dev, sampLinearClamp, nullptr);
         if (sampShadow) vkDestroySampler(dev, sampShadow, nullptr);
         if (sampAniso) vkDestroySampler(dev, sampAniso, nullptr);
         if (tsPool) vkDestroyQueryPool(dev, tsPool, nullptr);
@@ -671,6 +910,48 @@ struct UniverseApp {
             upload_buf(vbCutout, m.cutoutVerts.data(), m.cutoutVerts.size() * sizeof(univ::UnivVert));
             upload_buf(ibCutout, m.cutoutIdx.data(),   m.cutoutIdx.size() * sizeof(uint32_t));
         }
+
+        // Upload 512x512x4 RGBA32F geomorphology map (Height, Thermal Talus, D8 Flow, RidgeMap)!
+        activeTerrainHalfExtent = (m.terrainHeight512.size() == 512u * 512u * 4u) ? m.terrainHalfExtent : 0.0f;
+        if (m.terrainHeight512.size() == 512u * 512u * 4u) {
+            upload_buf(stgHeight, m.terrainHeight512.data(), 512ull * 512ull * 4ull * sizeof(float));
+        } else {
+            std::vector<float> flat(512u * 512u * 4u, 0.0f);
+            for (size_t i = 0; i < 512u * 512u; ++i) {
+                flat[i * 4u + 0u] = -1e4f;
+                flat[i * 4u + 3u] = 0.5f;
+            }
+            upload_buf(stgHeight, flat.data(), 512ull * 512ull * 4ull * sizeof(float));
+        }
+        VK_CHECK(vkResetCommandBuffer(cmdBuf, 0));
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        VK_CHECK(vkBeginCommandBuffer(cmdBuf, &bi));
+        auto imgBar = [&](VkImage img, VkImageLayout oldL, VkImageLayout newL,
+                          VkAccessFlags srcA, VkAccessFlags dstA,
+                          VkPipelineStageFlags srcS, VkPipelineStageFlags dstS) {
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.srcAccessMask = srcA; b.dstAccessMask = dstA;
+            b.oldLayout = oldL; b.newLayout = newL;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = img; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cmdBuf, srcS, dstS, 0, 0, nullptr, 0, nullptr, 1, &b);
+        };
+        imgBar(terrainHeightImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy rg{};
+        rg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rg.imageExtent = {512, 512, 1};
+        vkCmdCopyBufferToImage(cmdBuf, stgHeight.buf, terrainHeightImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rg);
+        imgBar(terrainHeightImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+               VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        VK_CHECK(vkEndCommandBuffer(cmdBuf));
+        VK_CHECK(vkResetFences(dev, 1, &fence));
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1; si.pCommandBuffers = &cmdBuf;
+        VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+        VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
     }
 
     double render_world_frame(const univ::PlanetGenome& g, univ::Vec3 eye, univ::Vec3 target,
@@ -705,6 +986,44 @@ struct UniverseApp {
         u.compDir[0]=g.companionDir[0]; u.compDir[1]=g.companionDir[1]; u.compDir[2]=g.companionDir[2];
         u.compDir[3]=g.hasCompanion ? g.companionRadius : 0.0f;
         u.compColor[0]=g.companionColor[0]; u.compColor[1]=g.companionColor[1]; u.compColor[2]=g.companionColor[2]; u.compColor[3]=g.hasLiquid ? g.liquidLevel : -999.0f;
+        u.extraParams[0] = activeTerrainHalfExtent;
+        u.extraParams[1] = (activeTerrainHalfExtent > 1.0f && g.atmoDensity > 0.35f) ? 0.85f : 0.0f;
+        u.extraParams[2] = 0.0f; u.extraParams[3] = 0.0f;
+
+        // Wave 2: Derive biome-authentic GPU Bezier meadow grass DNA directly from PlanetGenome physics!
+        u.grassParams[0] = 0.0f; u.grassParams[1] = 0.65f; u.grassParams[2] = 40.0f; u.grassParams[3] = 0.0f;
+        u.grassBaseCol[0] = 0.09f; u.grassBaseCol[1] = 0.24f; u.grassBaseCol[2] = 0.06f; u.grassBaseCol[3] = 0.0f;
+        u.grassTipCol[0]  = 0.28f; u.grassTipCol[1]  = 0.50f; u.grassTipCol[2]  = 0.11f; u.grassTipCol[3]  = 0.65f;
+        if (activeTerrainHalfExtent > 1.0f && g.floraDensity > 0.05f && g.atmoDensity > 0.25f && g.physics.insolation >= 0.22f) {
+            if (g.terrain.duneAmp > 2.0f && g.hasLiquid) {
+                // Sahara Oasis: lush shoreline reeds/sedge tightly hugging the damp turquoise water!
+                u.grassParams[0] = 0.85f; u.grassParams[1] = 0.70f; u.grassParams[2] = g.liquidLevel + 2.2f;
+                u.grassBaseCol[0] = 0.12f; u.grassBaseCol[1] = 0.25f; u.grassBaseCol[2] = 0.07f; u.grassBaseCol[3] = 1.85f;
+                u.grassTipCol[0]  = 0.34f; u.grassTipCol[1]  = 0.44f; u.grassTipCol[2]  = 0.14f; u.grassTipCol[3]  = 0.80f;
+            } else if (g.liquidEmissive > 0.5f) {
+                // Basalt Caldera: hardy dark Icelandic mossy sedge on highland ledges
+                u.grassParams[0] = 0.24f; u.grassParams[1] = 0.38f; u.grassParams[2] = g.highlandStart + 8.0f;
+                u.grassBaseCol[0] = 0.08f; u.grassBaseCol[1] = 0.14f; u.grassBaseCol[2] = 0.05f; u.grassBaseCol[3] = 0.0f;
+                u.grassTipCol[0]  = 0.22f; u.grassTipCol[1]  = 0.28f; u.grassTipCol[2]  = 0.09f; u.grassTipCol[3]  = 0.90f;
+            } else if (g.physics.xenobiology > 0.35f) {
+                // Xeno Twilight: alien indigo-to-bioluminescent-cyan meadow fronds!
+                u.grassParams[0] = 0.74f; u.grassParams[1] = 0.78f; u.grassParams[2] = g.highlandStart + 20.0f; u.grassParams[3] = 1.45f;
+                u.grassBaseCol[0] = 0.08f; u.grassBaseCol[1] = 0.12f; u.grassBaseCol[2] = 0.24f; u.grassBaseCol[3] = 0.0f;
+                u.grassTipCol[0]  = 0.18f; u.grassTipCol[1]  = 0.85f; u.grassTipCol[2]  = 0.95f; u.grassTipCol[3]  = 0.55f;
+            } else if (g.physics.hydrosphere < 0.18f) {
+                // Red Rock Mesa: sparse golden-ochre desert bunchgrass & sagebrush tufts
+                u.grassParams[0] = 0.28f; u.grassParams[1] = 0.44f; u.grassParams[2] = g.highlandStart + 14.0f;
+                u.grassBaseCol[0] = 0.18f; u.grassBaseCol[1] = 0.17f; u.grassBaseCol[2] = 0.07f; u.grassBaseCol[3] = 0.0f;
+                u.grassTipCol[0]  = 0.46f; u.grassTipCol[1]  = 0.38f; u.grassTipCol[2]  = 0.15f; u.grassTipCol[3]  = 0.70f;
+            } else {
+                // Alpine Valley, Guilin Karst, Mangrove Atoll: lush emerald-to-sunlit-gold meadows!
+                u.grassParams[0] = std::clamp(0.68f + 0.22f * g.floraDensity, 0.55f, 0.92f);
+                u.grassParams[1] = 0.56f + 0.26f * std::clamp(g.physics.hydrosphere, 0.0f, 1.0f);
+                u.grassParams[2] = (g.highlandStart < 30.0f) ? (g.highlandStart + 2.5f) : 65.0f;
+                u.grassBaseCol[0] = 0.07f; u.grassBaseCol[1] = 0.22f; u.grassBaseCol[2] = 0.05f; u.grassBaseCol[3] = 0.0f;
+                u.grassTipCol[0]  = 0.26f; u.grassTipCol[1]  = 0.48f; u.grassTipCol[2]  = 0.10f; u.grassTipCol[3]  = 0.65f;
+            }
+        }
         upload_buf(uboWorld, &u, sizeof(u));
 
         VK_CHECK(vkResetCommandBuffer(cmdBuf, 0));
@@ -741,7 +1060,36 @@ struct UniverseApp {
             vkCmdEndRenderPass(cmdBuf);
         }
 
-        // Pass 2: Main 1080p HDR PBR Render Pass with 16-tap Vogel-Disk PCF Shadows
+        // Pass 1b: GPU Compute Grass Carpet Scatter & Frustum Cull (zero CPU geometry!)
+        uint32_t initInd[4] = {27u, 0u, 0u, 0u};
+        vkCmdUpdateBuffer(cmdBuf, bufGrassInd.buf, 0, sizeof(initInd), initInd);
+        {
+            VkBufferMemoryBarrier b0{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            b0.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b0.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            b0.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b0.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b0.buffer = bufGrassInd.buf; b0.offset = 0; b0.size = VK_WHOLE_SIZE;
+            vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 0, nullptr, 1, &b0, 0, nullptr);
+        }
+        if (u.grassParams[0] > 0.01f) {
+            vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeGrassCull);
+            vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, plGrass, 0, 1, &dsGrass, 0, nullptr);
+            vkCmdDispatch(cmdBuf, 16u, 16u, 1u); // 256x256 candidate blades
+        }
+        {
+            VkBufferMemoryBarrier b1[2] = {};
+            b1[0] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, bufGrass.buf, 0, VK_WHOLE_SIZE};
+            b1[1] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+                     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, bufGrassInd.buf, 0, VK_WHOLE_SIZE};
+            vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                                 0, 0, nullptr, 2, b1, 0, nullptr);
+        }
+
+        // Pass 2: Main 1080p HDR PBR Render Pass with 16-tap Vogel-Disk PCF Shadows + GPU Bezier Grass!
         VkClearValue clr[2] = {};
         clr[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
         clr[1].depthStencil = {1.0f, 0};
@@ -760,6 +1108,10 @@ struct UniverseApp {
             vkCmdBindIndexBuffer(cmdBuf, ibOpaque.buf, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmdBuf, numOpaqueIdx, 1, 0, 0, 0);
         }
+        if (u.grassParams[0] > 0.01f) {
+            vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeGrass);
+            vkCmdDrawIndirect(cmdBuf, bufGrassInd.buf, 0, 1, 16);
+        }
         if (numCutoutIdx > 0) {
             vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeCutout);
             vkCmdBindVertexBuffers(cmdBuf, 0, 1, &vbCutout.buf, &zero);
@@ -767,13 +1119,75 @@ struct UniverseApp {
             vkCmdDrawIndexed(cmdBuf, numCutoutIdx, 1, 0, 0, 0);
         }
         vkCmdEndRenderPass(cmdBuf);
+
+        // Pass 3: 4-Mip Karis-Weighted HDR Bloom + AgX Punchy Filmic Tone Mapping!
+        auto imgBar = [&](VkImage img, VkImageLayout oldL, VkImageLayout newL,
+                          VkAccessFlags srcA, VkAccessFlags dstA,
+                          VkPipelineStageFlags srcS, VkPipelineStageFlags dstS) {
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.srcAccessMask = srcA; b.dstAccessMask = dstA;
+            b.oldLayout = oldL; b.newLayout = newL;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = img; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cmdBuf, srcS, dstS, 0, 0, nullptr, 0, nullptr, 1, &b);
+        };
+
+        // Pass 3a: Half-Res Depth-Buffer GTAO + Screen-Space Micro Sun Contact Shadows (960x540)
+        imgBar(aoImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+               0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeGtao);
+        vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, plGtao, 0, 1, &dsGtao, 0, nullptr);
+        struct GtaoPC { int W, H; float aoRad, csDist; } gpc{int(FB_W / 2), int(FB_H / 2), 1.45f, 0.85f};
+        vkCmdPushConstants(cmdBuf, plGtao, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &gpc);
+        vkCmdDispatch(cmdBuf, uint32_t((FB_W / 2 + 7) / 8), uint32_t((FB_H / 2 + 7) / 8), 1);
+        imgBar(aoImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+
+        // Pass 3b: Bloom downsample pyramid (1920x1080 HDR -> 960 -> 480 -> 240 -> 120)
+        vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeBloomDown);
+        for (int i = 0; i < BLOOM_MIPS; ++i) {
+            imgBar(bloomImg[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                   0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, plBloom, 0, 1, &dsBloomDown[i], 0, nullptr);
+            int pc[4] = {bloomW[i], bloomH[i], (i == 0) ? 1 : 0, 0};
+            vkCmdPushConstants(cmdBuf, plBloom, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc);
+            vkCmdDispatch(cmdBuf, uint32_t((bloomW[i] + 7) / 8), uint32_t((bloomH[i] + 7) / 8), 1);
+            imgBar(bloomImg[i], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
+
+        // Bloom tent-filter upsample pyramid (120 -> 240 -> 480 -> 960)
+        vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeBloomUp);
+        for (int i = BLOOM_MIPS - 2; i >= 0; --i) {
+            imgBar(bloomImg[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, plBloom, 0, 1, &dsBloomUp[i], 0, nullptr);
+            int pc[4] = {bloomW[i], bloomH[i], 0, 0};
+            vkCmdPushConstants(cmdBuf, plBloom, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc);
+            vkCmdDispatch(cmdBuf, uint32_t((bloomW[i] + 7) / 8), uint32_t((bloomH[i] + 7) / 8), 1);
+            imgBar(bloomImg[i], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
+
+        // Final HDR + Bloom -> AgX Punchy Filmic Composite -> ldrImg (R8G8B8A8_UNORM)
+        imgBar(ldrImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+               0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, pipePostAgx);
+        vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, plPost, 0, 1, &dsPost, 0, nullptr);
+        struct PostPC { int W, H; float bloomStr, exposure; } ppc{FB_W, FB_H, 0.045f, 1.22f};
+        vkCmdPushConstants(cmdBuf, plPost, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &ppc);
+        vkCmdDispatch(cmdBuf, uint32_t((FB_W + 7) / 8), uint32_t((FB_H + 7) / 8), 1);
+        imgBar(ldrImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
         vkCmdWriteTimestamp(cmdBuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 1);
 
         if (outRGBA) {
             VkBufferImageCopy r{};
             r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             r.imageExtent = {FB_W, FB_H, 1};
-            vkCmdCopyImageToBuffer(cmdBuf, colorImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbFb.buf, 1, &r);
+            vkCmdCopyImageToBuffer(cmdBuf, ldrImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbFb.buf, 1, &r);
         }
         VK_CHECK(vkEndCommandBuffer(cmdBuf));
         VK_CHECK(vkResetFences(dev, 1, &fence));
@@ -941,7 +1355,9 @@ int main(int argc, char** argv) {
                           float strata, float strataSh,
                           float karst, float karstSc,
                           float duneA, float duneF, float duneAng,
-                          float crater, float caldera) {
+                          float crater, float caldera,
+                          float eroStr, float eroSc, float eroDet,
+                          float gullyW, float rRound, float cRound, int eroOct = 5) {
             univ::TerrainDNA t{};
             t.upliftAmp = amp; t.baseFreq = freq; t.warpAmp = warp; t.ridgeWeight = ridge;
             t.riverDepth = rivD; t.riverFreq = rivF; t.valleyPower = valPow;
@@ -949,6 +1365,9 @@ int main(int argc, char** argv) {
             t.karstWeight = karst; t.karstScale = karstSc;
             t.duneAmp = duneA; t.duneFreq = duneF; t.duneAngle = duneAng;
             t.craterWeight = crater; t.calderaRadius = caldera;
+            t.erosionStrength = eroStr; t.erosionScale = eroSc; t.erosionDetail = eroDet;
+            t.gullyWeight = gullyW; t.ridgeRounding = rRound; t.creaseRounding = cRound;
+            t.erosionOctaves = eroOct;
             return t;
         };
 
@@ -956,49 +1375,58 @@ int main(int argc, char** argv) {
             // Row 1: Earth Alpine, Karst & Red-Rock Geology
             {0xEA17000100001111ull, "Alpine Valley",   "Earth: Glacial Valley & Taiga",
              {0.34f, 0.58f, 0.78f, 0.80f, 0.35f, 0.50f, 0.00f, 0.00f},
-             make_td(26.0f, 0.011f, 0.60f, 0.72f, 0.52f, 0.0085f, 2.35f, 0.0f, 0.5f, 0.00f, 0.022f, 0.0f, 0.03f, 0.4f, 0.00f, 0.0f),
-             24.0f, 3.6f, -26.0f, 8.2f},
+             make_td(28.0f, 0.011f, 0.55f, 0.68f, 0.48f, 0.0085f, 2.25f, 0.0f, 0.5f, 0.00f, 0.022f, 0.0f, 0.03f, 0.4f, 0.00f, 0.0f,
+                     0.22f, 25.0f, 1.60f, 0.54f, 0.12f, 0.03f, 5),
+             28.0f, 11.5f, -32.0f, 5.5f},
 
             {0xEA17000200002222ull, "Guilin Karst",    "Earth: Limestone Towers & Bamboo",
              {0.58f, 0.82f, 0.82f, 0.72f, 0.25f, 0.50f, 0.00f, 0.00f},
-             make_td(28.0f, 0.010f, 0.55f, 0.30f, 0.48f, 0.009f,  1.65f, 0.0f, 0.5f, 0.82f, 0.024f, 0.0f, 0.03f, 0.4f, 0.00f, 0.0f),
+             make_td(28.0f, 0.010f, 0.50f, 0.30f, 0.46f, 0.009f,  1.65f, 0.0f, 0.5f, 0.82f, 0.024f, 0.0f, 0.03f, 0.4f, 0.00f, 0.0f,
+                     0.15f, 19.0f, 1.40f, 0.58f, 0.18f, 0.05f, 5),
              26.0f, 4.2f, -24.0f, 9.5f},
 
             {0xEA17000300003333ull, "Red Rock Mesa",   "Earth: Stratified Canyon & Cacti",
              {0.82f, 0.14f, 0.65f, 0.75f, 0.42f, 0.50f, 0.00f, 0.00f},
-             make_td(24.0f, 0.012f, 0.40f, 0.35f, 0.62f, 0.009f,  0.85f, 6.5f, 0.84f, 0.00f, 0.022f, 0.0f, 0.03f, 0.4f, 0.02f, 0.0f),
-             24.0f, 3.4f, -24.0f, 7.6f},
+             make_td(25.0f, 0.011f, 0.40f, 0.35f, 0.58f, 0.009f,  0.85f, 6.5f, 0.84f, 0.00f, 0.022f, 0.0f, 0.03f, 0.4f, 0.02f, 0.0f,
+                     0.20f, 25.0f, 1.48f, 0.56f, 0.18f, 0.06f, 5),
+             24.0f, 3.6f, -24.0f, 7.6f},
 
             // Row 2: Earth Dunes, Tropical Coast & Volcanic Caldera
             {0xEA17000400004444ull, "Sahara Oasis",    "Earth: Barchan Sand Dunes & Palms",
              {0.92f, 0.16f, 0.68f, 0.22f, 0.92f, 0.50f, 0.00f, 0.00f},
-             make_td(8.5f,  0.008f, 0.22f, 0.08f, 0.00f, 0.008f,  1.80f, 0.0f, 0.5f, 0.00f, 0.022f, 8.2f, 0.032f, 0.52f, 0.00f, 0.0f),
+             make_td(8.5f,  0.008f, 0.22f, 0.08f, 0.00f, 0.008f,  1.80f, 0.0f, 0.5f, 0.00f, 0.022f, 8.2f, 0.032f, 0.52f, 0.00f, 0.0f,
+                     0.00f, 20.0f, 1.00f, 0.50f, 0.10f, 0.10f, 0),
              26.0f, 4.4f, -24.0f, 4.5f},
 
             {0xEA17000500005555ull, "Mangrove Atoll",  "Earth: Turquoise Lagoon & Banyans",
              {0.76f, 0.84f, 0.82f, 0.35f, 0.35f, 0.50f, 0.00f, 0.00f},
-             make_td(15.0f, 0.012f, 0.50f, 0.25f, 0.58f, 0.011f,  1.90f, 0.0f, 0.5f, 0.18f, 0.020f, 0.0f, 0.03f, 0.4f, 0.00f, 0.0f),
+             make_td(15.0f, 0.012f, 0.50f, 0.25f, 0.55f, 0.011f,  1.90f, 0.0f, 0.5f, 0.18f, 0.020f, 0.0f, 0.03f, 0.4f, 0.00f, 0.0f,
+                     0.13f, 20.0f, 1.30f, 0.58f, 0.20f, 0.16f, 4),
              24.0f, 3.6f, -24.0f, 6.5f},
 
             {0xEA17000600006666ull, "Basalt Caldera",  "Earth: Icelandic Volcanic Gorge",
              {0.46f, 0.45f, 0.72f, 0.88f, 0.55f, 0.50f, 0.00f, 0.88f},
-             make_td(23.0f, 0.013f, 0.70f, 0.65f, 0.40f, 0.010f,  1.15f, 4.0f, 0.55f, 0.00f, 0.022f, 0.0f, 0.03f, 0.4f, 0.12f, 52.0f),
+             make_td(24.0f, 0.012f, 0.62f, 0.62f, 0.40f, 0.010f,  1.15f, 4.0f, 0.55f, 0.00f, 0.022f, 0.0f, 0.03f, 0.4f, 0.12f, 52.0f,
+                     0.20f, 22.0f, 1.55f, 0.55f, 0.12f, 0.04f, 5),
              26.0f, 4.4f, -22.0f, 6.2f},
 
             // Row 3: Smooth Extrapolations Beyond Earth!
             {0xE000000700007777ull, "Cryo Glacier",    "Extrap: Methane-Ice & Spires Moon",
              {0.08f, 0.48f, 0.55f, 0.76f, 0.68f, 0.32f, 0.00f, 0.00f},
-             make_td(24.0f, 0.011f, 0.55f, 0.82f, 0.45f, 0.009f,  2.40f, 0.0f, 0.5f, 0.00f, 0.022f, 2.2f, 0.042f, 0.75f, 0.28f, 0.0f),
-             24.0f, 3.6f, -24.0f, 7.6f},
+             make_td(26.0f, 0.011f, 0.50f, 0.72f, 0.45f, 0.009f,  2.35f, 0.0f, 0.5f, 0.00f, 0.022f, 2.2f, 0.042f, 0.75f, 0.22f, 0.0f,
+                     0.20f, 25.0f, 1.65f, 0.52f, 0.11f, 0.03f, 5),
+             26.0f, 6.2f, -26.0f, 5.8f},
 
             {0xE000000800008888ull, "Xeno Twilight",   "Extrap: Biolum Karst & Lanterns",
              {0.45f, 0.78f, 0.90f, 0.82f, 0.28f, 0.26f, 0.95f, 0.00f},
-             make_td(26.0f, 0.011f, 0.65f, 0.45f, 0.45f, 0.009f,  1.55f, 0.0f, 0.5f, 0.68f, 0.023f, 0.0f, 0.03f, 0.4f, 0.10f, 0.0f),
+             make_td(26.0f, 0.011f, 0.60f, 0.45f, 0.45f, 0.009f,  1.55f, 0.0f, 0.5f, 0.68f, 0.023f, 0.0f, 0.03f, 0.4f, 0.10f, 0.0f,
+                     0.17f, 21.0f, 1.50f, 0.56f, 0.14f, 0.04f, 5),
              25.0f, 3.8f, -24.0f, 8.4f},
 
             {0xE000000900009999ull, "Airless Ore",     "Extrap: Cratered Regolith Moon",
              {0.35f, 0.00f, 0.00f, 0.48f, 0.00f, 0.20f, 0.00f, 0.00f},
-             make_td(18.0f, 0.013f, 0.30f, 0.32f, 0.00f, 0.008f,  1.40f, 0.0f, 0.5f, 0.00f, 0.022f, 0.0f, 0.03f, 0.4f, 0.98f, 0.0f),
+             make_td(18.0f, 0.013f, 0.30f, 0.32f, 0.00f, 0.008f,  1.40f, 0.0f, 0.5f, 0.00f, 0.022f, 0.0f, 0.03f, 0.4f, 0.98f, 0.0f,
+                     0.00f, 20.0f, 1.00f, 0.50f, 0.10f, 0.10f, 0),
              24.0f, 3.4f, -24.0f, 6.2f},
         };
 

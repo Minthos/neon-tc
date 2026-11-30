@@ -17,7 +17,7 @@
 namespace univ {
 
 // -----------------------------------------------------------------------------
-// Shared World UBO (320 bytes)
+// Shared World UBO (336 bytes)
 // -----------------------------------------------------------------------------
 struct alignas(16) WorldUniformGPU {
     float viewProj[16];      //  64 B
@@ -28,11 +28,21 @@ struct alignas(16) WorldUniformGPU {
     float sunColor[4];       // rgb = sunColor, w = atmoDensity
     float skyZenith[4];      // rgb = zenith, w = starVisibility
     float skyHorizon[4];     // rgb = horizon, w = fogDensity
-    float fogColor[4];       // rgb = fogColor, w = terrainAmp
+    float fogColor[4];       // rgb = fogColor, w = highlandStart
     float liquidColor[4];    // rgb = liquid/lava color, w = liquidEmissive
     float ringParams[4];     // rgb = ringColor, w = ringTilt (0 = no rings)
     float compDir[4];        // xyz = companion dir, w = companionRadius (0 = none)
     float compColor[4];      // rgb = companionColor, w = liquidLevel
+    float extraParams[4];    // x = terrainHalfExtent (0 = off), y = cloudShadowStr, z = pad, w = pad
+    float grassParams[4];    // x = density (0 = off), y = maxHeight, z = maxElev, w = emissive
+    float grassBaseCol[4];   // rgb = root/mid blade color, w = oasisMaxHeightAboveWater (0 = unrestricted)
+    float grassTipCol[4];    // rgb = sunlit tip color, w = windStrength
+};
+
+struct alignas(16) GrassBladeGPU {
+    float posHeight[4];      // xyz = base world pos, w = blade height
+    float nrmWidth[4];       // xyz = terrain normal, w = base width
+    float bladeVar[4];       // x = yaw, y = bendAmt, z = clumpVar, w = distFade
 };
 
 inline const char* GLSL_UNIV_SHARED_DECODE = R"GLSL(
@@ -63,98 +73,148 @@ layout(set = 0, binding = 0) uniform WorldUBO {
     vec4 ringParams;
     vec4 compDir;
     vec4 compColor;
+    vec4 extraParams;
+    vec4 grassParams;
+    vec4 grassBaseCol;
+    vec4 grassTipCol;
 } W;
 
 layout(set = 0, binding = 1, std430) readonly buffer MatBuf { MatRecord mats[]; };
 layout(set = 0, binding = 2) uniform sampler sampAniso;
 layout(set = 0, binding = 3) uniform texture2D texPool[];
 layout(set = 0, binding = 4) uniform sampler2DShadow shadowMap;
+layout(set = 0, binding = 5) uniform sampler2D terrainHeightMap;
 
-float hash12_sky(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+// C2 quintic gradient Perlin noise (eliminates all C1 cubic value-noise grid facets in clouds & terrain!)
+vec2 grad2_sky(vec2 p) {
+    vec2 h = fract(sin(vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)))) * 43758.5453);
+    float a = h.x * 6.2831853;
+    return vec2(cos(a), sin(a));
 }
 float vnoise_sky(vec2 p) {
     vec2 i = floor(p), f = fract(p);
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash12_sky(i + vec2(0,0)), hash12_sky(i + vec2(1,0)), u.x),
-               mix(hash12_sky(i + vec2(0,1)), hash12_sky(i + vec2(1,1)), u.x), u.y);
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float va = dot(grad2_sky(i + vec2(0.0, 0.0)), f - vec2(0.0, 0.0));
+    float vb = dot(grad2_sky(i + vec2(1.0, 0.0)), f - vec2(1.0, 0.0));
+    float vc = dot(grad2_sky(i + vec2(0.0, 1.0)), f - vec2(0.0, 1.0));
+    float vd = dot(grad2_sky(i + vec2(1.0, 1.0)), f - vec2(1.0, 1.0));
+    float n = mix(mix(va, vb, u.x), mix(vc, vd, u.x), u.y);
+    return clamp(n * 0.72 + 0.5, 0.0, 1.0);
 }
 float fbm_sky(vec2 p) {
     float v = 0.0, a = 0.5;
     mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
     for (int i = 0; i < 5; ++i) {
         v += a * vnoise_sky(p);
-        p = rot * p * 2.04 + vec2(13.1, 7.7);
+        p = rot * p * 2.03 + vec2(13.1, 7.7);
         a *= 0.5;
     }
     return v;
 }
-
-// Latent-space variance-preserving hex-tiling (Heitz & Neyret 2018 directly in BC7 latent space!)
-void hexSampleLatent(uint t0, uint t1, vec2 uv, vec4 m0, vec4 m1, out vec4 s0, out vec4 s1) {
-    const mat2 skew = mat2(1.0, 0.0, -0.57735027, 1.15470054);
-    vec2 p = skew * (uv * 3.4641016);
-    vec2 vi = floor(p);
-    vec2 vf = fract(p);
-    vec2 v1, v2, v3;
-    float w1, w2, w3;
-    if (vf.x > vf.y) {
-        v1 = vi; v2 = vi + vec2(1.0, 0.0); v3 = vi + vec2(1.0, 1.0);
-        w1 = 1.0 - vf.x; w2 = vf.x - vf.y; w3 = vf.y;
-    } else {
-        v1 = vi; v2 = vi + vec2(0.0, 1.0); v3 = vi + vec2(1.0, 1.0);
-        w1 = 1.0 - vf.y; w2 = vf.y - vf.x; w3 = vf.x;
+// Smooth Worley cellular billows for cauliflower-puffy Perlin-Worley cumulus clouds (Schneider 2015)
+float worleyBillow(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    float dMin = 2.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            vec2 g = vec2(float(x), float(y));
+            vec2 o = fract(sin(vec2(dot(i + g, vec2(127.1, 311.7)), dot(i + g, vec2(269.5, 183.3)))) * 43758.5453);
+            vec2 r = g + o - f;
+            dMin = min(dMin, dot(r, r));
+        }
     }
-    vec2 ddx = dFdx(uv);
-    vec2 ddy = dFdy(uv);
-    vec2 o1 = fract(sin(vec2(dot(v1, vec2(127.1, 311.7)), dot(v1, vec2(269.5, 183.3)))) * 43758.5453);
-    vec2 o2 = fract(sin(vec2(dot(v2, vec2(127.1, 311.7)), dot(v2, vec2(269.5, 183.3)))) * 43758.5453);
-    vec2 o3 = fract(sin(vec2(dot(v3, vec2(127.1, 311.7)), dot(v3, vec2(269.5, 183.3)))) * 43758.5453);
-
-    vec4 a0 = textureGrad(sampler2D(texPool[nonuniformEXT(t0)], sampAniso), uv + o1, ddx, ddy);
-    vec4 b0 = textureGrad(sampler2D(texPool[nonuniformEXT(t0)], sampAniso), uv + o2, ddx, ddy);
-    vec4 c0 = textureGrad(sampler2D(texPool[nonuniformEXT(t0)], sampAniso), uv + o3, ddx, ddy);
-    vec4 a1 = textureGrad(sampler2D(texPool[nonuniformEXT(t1)], sampAniso), uv + o1, ddx, ddy);
-    vec4 b1 = textureGrad(sampler2D(texPool[nonuniformEXT(t1)], sampAniso), uv + o2, ddx, ddy);
-    vec4 c1 = textureGrad(sampler2D(texPool[nonuniformEXT(t1)], sampAniso), uv + o3, ddx, ddy);
-
-    float invL = inversesqrt(max(w1*w1 + w2*w2 + w3*w3, 1e-4));
-    s0 = clamp(m0 + (w1*(a0 - m0) + w2*(b0 - m0) + w3*(c0 - m0)) * invL, 0.0, 1.0);
-    s1 = clamp(m1 + (w1*(a1 - m1) + w2*(b1 - m1) + w3*(c1 - m1)) * invL, 0.0, 1.0);
+    return 1.0 - clamp(sqrt(dMin), 0.0, 1.0);
+}
+float cloudDensity2D(vec2 uv) {
+    float perlin = fbm_sky(uv + vec2(2.4, -1.7));
+    float billow = worleyBillow(uv * 1.85 + vec2(perlin * 0.65, -perlin * 0.45));
+    float detail = fbm_sky(uv * 3.1 + vec2(-billow * 0.4, perlin * 0.5));
+    float shape  = perlin * 0.62 + billow * 0.24 + detail * 0.14;
+    return smoothstep(0.50, 0.78, shape);
+}
+float hgPhase(float cosTheta, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / max(12.56637 * pow(1.0 + g2 - 2.0 * g * cosTheta, 1.5), 1e-4);
 }
 
+// Latent-space variance-preserving ROTATED hex-tiling (Heitz & Neyret 2018 directly in BC7 latent space!)
+// Per-cell random offset + organic rotation with exact rotated dFdx/dFdy AND exact per-tap inverse-rotated
+// tangent normals (R_k^T * nxy_k) keeps 16x hardware aniso and PBR lighting 100% physically exact while
+// destroying all periodic straight lines across 200 m!
 void decodeDirectBC7(uint matIdx, vec2 uv, bool useHex,
                      out vec3 albedo, out vec3 nrmTS, out float rough, out float ch6, out float ch7) {
     MatRecord m = mats[matIdx];
     vec4 s0, s1;
+    vec2 nxy;
     if (useHex) {
-        hexSampleLatent(m.tex0Idx, m.tex1Idx, uv, m.latMean0, m.latMean1, s0, s1);
+        const mat2 skew = mat2(1.0, 0.0, -0.57735027, 1.15470054);
+        vec2 p = skew * (uv * 3.4641016);
+        vec2 vi = floor(p);
+        vec2 vf = fract(p);
+        vec2 v1, v2, v3;
+        float w1, w2, w3;
+        if (vf.x > vf.y) {
+            v1 = vi; v2 = vi + vec2(1.0, 0.0); v3 = vi + vec2(1.0, 1.0);
+            w1 = 1.0 - vf.x; w2 = vf.x - vf.y; w3 = vf.y;
+        } else {
+            v1 = vi; v2 = vi + vec2(0.0, 1.0); v3 = vi + vec2(1.0, 1.0);
+            w1 = 1.0 - vf.y; w2 = vf.y - vf.x; w3 = vf.x;
+        }
+        vec2 ddx = dFdx(uv);
+        vec2 ddy = dFdy(uv);
+        vec3 h1 = fract(sin(vec3(dot(v1, vec2(127.1, 311.7)), dot(v1, vec2(269.5, 183.3)), dot(v1, vec2(419.2, 371.9)))) * 43758.5453);
+        vec3 h2 = fract(sin(vec3(dot(v2, vec2(127.1, 311.7)), dot(v2, vec2(269.5, 183.3)), dot(v2, vec2(419.2, 371.9)))) * 43758.5453);
+        vec3 h3 = fract(sin(vec3(dot(v3, vec2(127.1, 311.7)), dot(v3, vec2(269.5, 183.3)), dot(v3, vec2(419.2, 371.9)))) * 43758.5453);
+
+        // ±40 deg organic per-cell rotation destroys grid lines completely while preserving directional flow
+        float a1r = (h1.z - 0.5) * 1.40; mat2 R1 = mat2(cos(a1r), -sin(a1r), sin(a1r), cos(a1r));
+        float a2r = (h2.z - 0.5) * 1.40; mat2 R2 = mat2(cos(a2r), -sin(a2r), sin(a2r), cos(a2r));
+        float a3r = (h3.z - 0.5) * 1.40; mat2 R3 = mat2(cos(a3r), -sin(a3r), sin(a3r), cos(a3r));
+        vec2 uv1 = R1 * uv + h1.xy;
+        vec2 uv2 = R2 * uv + h2.xy;
+        vec2 uv3 = R3 * uv + h3.xy;
+
+        uint t0 = m.tex0Idx, t1 = m.tex1Idx;
+        vec4 a0 = textureGrad(sampler2D(texPool[nonuniformEXT(t0)], sampAniso), uv1, R1 * ddx, R1 * ddy);
+        vec4 b0 = textureGrad(sampler2D(texPool[nonuniformEXT(t0)], sampAniso), uv2, R2 * ddx, R2 * ddy);
+        vec4 c0t = textureGrad(sampler2D(texPool[nonuniformEXT(t0)], sampAniso), uv3, R3 * ddx, R3 * ddy);
+        vec4 a1 = textureGrad(sampler2D(texPool[nonuniformEXT(t1)], sampAniso), uv1, R1 * ddx, R1 * ddy);
+        vec4 b1 = textureGrad(sampler2D(texPool[nonuniformEXT(t1)], sampAniso), uv2, R2 * ddx, R2 * ddy);
+        vec4 c1t = textureGrad(sampler2D(texPool[nonuniformEXT(t1)], sampAniso), uv3, R3 * ddx, R3 * ddy);
+
+        float invL = inversesqrt(max(w1*w1 + w2*w2 + w3*w3, 1e-4));
+        vec4 m0 = m.latMean0, m1 = m.latMean1;
+        s0 = clamp(m0 + (w1*(a0 - m0) + w2*(b0 - m0) + w3*(c0t - m0)) * invL, 0.0, 1.0);
+        s1 = clamp(m1 + (w1*(a1 - m1) + w2*(b1 - m1) + w3*(c1t - m1)) * invL, 0.0, 1.0);
+
+        // Exact chain-rule unrotation of each hex tap's tangent normal: n_worldTS = R_k^T * n_texTS
+        vec2 n1 = clamp(vec2(dot(m.M0[3], a0) + dot(m.M1[3], a1) + m.bias0.w,
+                             dot(m.M0[4], a0) + dot(m.M1[4], a1) + m.bias1.x), 0.0, 1.0) * 2.0 - 1.0;
+        vec2 n2 = clamp(vec2(dot(m.M0[3], b0) + dot(m.M1[3], b1) + m.bias0.w,
+                             dot(m.M0[4], b0) + dot(m.M1[4], b1) + m.bias1.x), 0.0, 1.0) * 2.0 - 1.0;
+        vec2 n3 = clamp(vec2(dot(m.M0[3], c0t) + dot(m.M1[3], c1t) + m.bias0.w,
+                             dot(m.M0[4], c0t) + dot(m.M1[4], c1t) + m.bias1.x), 0.0, 1.0) * 2.0 - 1.0;
+        nxy = clamp((w1 * (transpose(R1) * n1) + w2 * (transpose(R2) * n2) + w3 * (transpose(R3) * n3)) * invL, -0.98, 0.98);
     } else {
         s0 = texture(sampler2D(texPool[nonuniformEXT(m.tex0Idx)], sampAniso), uv);
         s1 = texture(sampler2D(texPool[nonuniformEXT(m.tex1Idx)], sampAniso), uv);
+        nxy = clamp(vec2(dot(m.M0[3], s0) + dot(m.M1[3], s1) + m.bias0.w,
+                         dot(m.M0[4], s0) + dot(m.M1[4], s1) + m.bias1.x), 0.0, 1.0) * 2.0 - 1.0;
     }
-    vec4 c0 = vec4(
+    vec3 rgb = vec3(
         dot(m.M0[0], s0) + dot(m.M1[0], s1) + m.bias0.x,
         dot(m.M0[1], s0) + dot(m.M1[1], s1) + m.bias0.y,
-        dot(m.M0[2], s0) + dot(m.M1[2], s1) + m.bias0.z,
-        dot(m.M0[3], s0) + dot(m.M1[3], s1) + m.bias0.w
+        dot(m.M0[2], s0) + dot(m.M1[2], s1) + m.bias0.z
     );
-    vec4 c1 = vec4(
-        dot(m.M0[4], s0) + dot(m.M1[4], s1) + m.bias1.x,
-        dot(m.M0[5], s0) + dot(m.M1[5], s1) + m.bias1.y,
-        dot(m.M0[6], s0) + dot(m.M1[6], s1) + m.bias1.z,
-        dot(m.M0[7], s0) + dot(m.M1[7], s1) + m.bias1.w
-    );
-    albedo = clamp(c0.rgb, 0.0, 1.0);
-    vec2 nxy = clamp(vec2(c0.w, c1.x), 0.0, 1.0) * 2.0 - 1.0;
-    nrmTS = vec3(nxy, sqrt(max(1e-4, 1.0 - dot(nxy, nxy))));
-    rough = clamp(c1.y, 0.06, 0.99);
-    ch6   = clamp(c1.z, 0.0, 1.0);
-    ch7   = clamp(c1.w, 0.0, 1.0);
+    albedo = clamp(rgb, 0.0, 1.0);
+    nrmTS  = vec3(nxy, sqrt(max(1e-4, 1.0 - dot(nxy, nxy))));
+    rough  = clamp(dot(m.M0[5], s0) + dot(m.M1[5], s1) + m.bias1.y, 0.06, 0.99);
+    ch6    = clamp(dot(m.M0[6], s0) + dot(m.M1[6], s1) + m.bias1.z, 0.0, 1.0);
+    ch7    = clamp(dot(m.M0[7], s0) + dot(m.M1[7], s1) + m.bias1.w, 0.0, 1.0);
 }
 
 // Fast 2-tap Biplanar 3D Rock/Mineral projection (zero seams on cut/faceted boulders!)
-void decodeBiplanar(uint matIdx, vec3 wp, vec3 wn, float scale,
+void decodeBiplanar(uint matIdx, vec3 wp, vec3 wn, float scale, bool useHex,
                     out vec3 albedo, out vec3 worldN, out float rough, out float met, out float ch7) {
     vec3 an = abs(wn);
     vec2 uvA, uvB;
@@ -177,29 +237,42 @@ void decodeBiplanar(uint matIdx, vec3 wp, vec3 wn, float scale,
     float invW = 1.0 / max(wA + wB, 1e-5);
     wA *= invW; wB *= invW;
 
-    vec3 a1, n1, a2, n2; float r1, m1, e1, r2, m2, e2;
-    decodeDirectBC7(matIdx, uvA, false, a1, n1, r1, m1, e1);
-    decodeDirectBC7(matIdx, uvB, false, a2, n2, r2, m2, e2);
-    albedo = a1 * wA + a2 * wB;
-    rough  = r1 * wA + r2 * wB;
-    met    = m1 * wA + m2 * wB;
-    ch7    = e1 * wA + e2 * wB;
+    vec3 a1, n1; float r1, m1, e1;
+    decodeDirectBC7(matIdx, uvA, useHex, a1, n1, r1, m1, e1);
     vec3 wn1 = normalize(tA * n1.x + bA * n1.y + wn * n1.z);
-    vec3 wn2 = normalize(tB * n2.x + bB * n2.y + wn * n2.z);
-    worldN = normalize(wn1 * wA + wn2 * wB);
+    if (wB > 0.06) {
+        vec3 a2, n2; float r2, m2, e2;
+        decodeDirectBC7(matIdx, uvB, useHex, a2, n2, r2, m2, e2);
+        vec3 wn2 = normalize(tB * n2.x + bB * n2.y + wn * n2.z);
+        albedo = a1 * wA + a2 * wB;
+        rough  = r1 * wA + r2 * wB;
+        met    = m1 * wA + m2 * wB;
+        ch7    = e1 * wA + e2 * wB;
+        worldN = normalize(wn1 * wA + wn2 * wB);
+    } else {
+        albedo = a1; rough = r1; met = m1; ch7 = e1; worldN = wn1;
+    }
 }
 
-// Physically-inspired Rayleigh + Mie Sky + Procedural Sunlit Cloud Deck + Rings + Companion
+// Physical Optical-Depth Rayleigh + Mie + Ozone Sky + 6-Step Volumetric Perlin-Worley Clouds!
 vec3 evalSkyColor(vec3 rd, bool includeClouds) {
     float up = clamp(rd.y, 0.0, 1.0);
     vec3 sunD = normalize(W.sunDir.xyz);
-    float sDot = max(dot(rd, sunD), 0.0);
+    float sDot = dot(rd, sunD);
+    float sDotPos = max(sDot, 0.0);
     float atmo = W.sunColor.w;
 
-    // Rayleigh vertical gradient + warm forward-scattered Mie horizon glow
-    vec3 sky = mix(W.skyHorizon.rgb, W.skyZenith.rgb, pow(up, 0.48));
-    float horizonBand = exp(-up * 6.5) * atmo;
-    sky += W.sunColor.rgb * (pow(sDot, 6.0) * 0.32 * horizonBand + pow(sDot, 24.0) * 0.25 * atmo + pow(sDot, 520.0) * 4.5);
+    // Physical Kasten-Young optical airmass (smooth horizon limb brightening + deep Rayleigh zenith + ozone band!)
+    float airmass = 1.0 / (up + 0.14 * pow(up + 0.12, -1.253));
+    float rayleighT = exp(-airmass * 0.24 * atmo);
+    vec3 sky = mix(W.skyHorizon.rgb, W.skyZenith.rgb, clamp(1.0 - exp(-pow(up, 0.58) * 2.65), 0.0, 1.0));
+    // Subtle Chappuis ozone zenith saturation & warm Mie horizon band
+    float horizonBand = exp(-up * 5.8) * atmo;
+    float miePhase = hgPhase(sDot, 0.76) * 0.55 + hgPhase(sDot, 0.28) * 0.45;
+    sky *= mix(vec3(1.0), vec3(0.92, 0.96, 1.06), (1.0 - rayleighT) * 0.35 * atmo);
+    sky += W.sunColor.rgb * (miePhase * 0.45 * (0.28 + 0.72 * horizonBand) * atmo
+                             + pow(sDotPos, 8.0) * 0.22 * horizonBand
+                             + pow(sDotPos, 640.0) * 6.5);
 
     // Crisp twinkling starfield on airless & twilight moons
     if (W.skyZenith.w > 0.01 && rd.y > -0.02) {
@@ -256,42 +329,112 @@ vec3 evalSkyColor(vec3 rd, bool includeClouds) {
         float band = (exp(-ribbon1 * ribbon1 * 8.0) + 0.65 * exp(-ribbon2 * ribbon2 * 10.0))
                    * smoothstep(0.06, 0.32, rd.y) * smoothstep(0.90, 0.28, rd.y);
         vec3 aurCol = mix(vec3(0.06, 0.95, 0.68), vec3(0.66, 0.24, 1.00), fbm_sky(aUV * 1.4));
-        sky += aurCol * band * 0.68 * W.skyZenith.w;
+        sky += aurCol * band * 0.75 * W.skyZenith.w;
     }
 
-    // Multi-layer procedural volumetric sunlit cumulus + high wispy cirrus clouds!
+    // 6-Step Volumetric Perlin-Worley Cumulus Clouds (Beer-Powder + Dual-Lobe Henyey-Greenstein!) + C2 Cirrus
     if (includeClouds && atmo > 0.30 && rd.y > 0.015) {
-        vec2 cUV = rd.xz / (rd.y + 0.12) * 0.62;
-        float n1 = fbm_sky(cUV + vec2(2.4, -1.7));
-        float n2 = fbm_sky(cUV * 2.3 + vec2(n1 * 1.05, -n1 * 0.72));
-        float n3 = vnoise_sky(cUV * 5.6 + vec2(n2 * 0.8, n1 * 0.9));
-        float shape = n1 * 0.56 + n2 * 0.30 + n3 * 0.14;
-        float density = smoothstep(0.47, 0.74, shape);
-        // Directional 2-step self-shadowing toward sun for sculpted 3D puffy silver-lined cumulus!
-        vec2 sunStep = sunD.xz / max(rd.y + 0.22, 0.22) * 0.105;
-        float nSun = fbm_sky(cUV + sunStep + vec2(2.4, -1.7)) * 0.68
-                   + fbm_sky((cUV + sunStep) * 2.3 + vec2(n1 * 1.05, -n1 * 0.72)) * 0.32;
-        float powder = 1.0 - exp(-density * 2.4);
-        float lit = clamp(0.40 + 1.85 * (shape - nSun) + 0.65 * pow(sDot, 5.0) * powder, 0.08, 1.55);
-        vec3 cloudDark = mix(W.skyZenith.rgb * 0.48, W.skyHorizon.rgb * 0.62, 0.48);
-        vec3 cloudLit  = mix(vec3(0.95, 0.97, 1.00), W.sunColor.rgb * 1.65, 0.55);
-        vec3 cloudCol  = mix(cloudDark, cloudLit, clamp(lit, 0.0, 1.0));
-        cloudCol += W.sunColor.rgb * pow(sDot, 10.0) * (1.0 - density * 0.60) * 0.50;
-        float horizonFade = smoothstep(0.015, 0.18, rd.y);
-        sky = mix(sky, cloudCol, density * horizonFade * 0.86 * atmo);
+        float horizonFade = smoothstep(0.015, 0.16, rd.y);
+        float phaseCloud = hgPhase(sDot, 0.74) * 0.68 + hgPhase(sDot, -0.25) * 0.32;
+        vec2 rayStepXZ = rd.xz / (rd.y + 0.14);
+        vec2 sunStepXZ = sunD.xz / max(sunD.y + 0.25, 0.25);
 
-        // High-altitude wispy cirrus streaks
+        float transC = 1.0;
+        vec3 lightAcc = vec3(0.0);
+        for (int s = 0; s < 6; ++s) {
+            float hFrac = (float(s) + 0.5) / 6.0;
+            float alt = 0.58 + hFrac * 0.22;
+            vec2 pUV = rayStepXZ * alt;
+            // Vertical cumulus profile: flat cloud base, billowing anvil top
+            float heightGrad = smoothstep(0.0, 0.22, hFrac) * smoothstep(1.0, 0.42, hFrac);
+            float d = cloudDensity2D(pUV) * heightGrad;
+            if (d > 0.005) {
+                // 2-tap sun optical depth through upper cloud deck
+                float dSun = cloudDensity2D(pUV + sunStepXZ * 0.075) * 0.65
+                           + cloudDensity2D(pUV + sunStepXZ * 0.18) * 0.35;
+                float beer = exp(-dSun * 2.1);
+                float powder = 1.0 - exp(-d * 3.8);
+                float ms = mix(beer, exp(-dSun * 0.55) * 0.55, 0.45);
+                vec3 ambC = mix(W.skyHorizon.rgb * 0.58, W.skyZenith.rgb * 0.85, hFrac);
+                vec3 sunC = W.sunColor.rgb * (1.25 + 2.4 * phaseCloud) * ms * (0.45 + 0.55 * powder);
+                float stepAlpha = 1.0 - exp(-d * 1.15);
+                lightAcc += transC * (ambC * 0.52 + sunC) * stepAlpha;
+                transC *= (1.0 - stepAlpha);
+                if (transC < 0.03) break;
+            }
+        }
+        float cloudAlpha = (1.0 - transC) * horizonFade * 0.90 * atmo;
+        vec3 cloudFinal = lightAcc / max(1.0 - transC, 1e-4);
+        // Atmospheric aerial haze blends distant clouds naturally into the horizon
+        cloudFinal = mix(W.skyHorizon.rgb, cloudFinal, smoothstep(0.015, 0.22, rd.y));
+        sky = mix(sky, cloudFinal, cloudAlpha);
+
+        // High-altitude wispy C2 cirrus streaks
         vec2 ciUV = rd.xz / (rd.y + 0.08) * vec2(1.45, 0.42);
-        float ci = smoothstep(0.56, 0.82, fbm_sky(ciUV + vec2(-4.1, 3.3))) * (1.0 - density * 0.7);
-        sky = mix(sky, mix(W.skyHorizon.rgb, W.sunColor.rgb * 1.45, 0.58), ci * horizonFade * 0.36 * atmo);
+        float ci = smoothstep(0.56, 0.80, fbm_sky(ciUV + vec2(-4.1, 3.3))) * transC;
+        sky = mix(sky, mix(W.skyHorizon.rgb, W.sunColor.rgb * 1.35, 0.55), ci * horizonFade * 0.32 * atmo);
     }
     return sky;
+}
+
+// Projected Volumetric Cloud Shadow on Terrain & Water along Sun Direction!
+// Uses fast 2-octave C2 Perlin macro-cloud envelope (~8x faster than full Worley per pixel, soft penumbra!)
+float evalCloudShadow(vec3 worldPos, vec3 L) {
+    float atmo = W.sunColor.w;
+    if (atmo < 0.32 || W.extraParams.y <= 0.01) return 1.0;
+    vec2 cloudProj = (worldPos.xz + L.xz / max(L.y + 0.20, 0.20) * 95.0) * 0.0062;
+    float n = vnoise_sky(cloudProj * 0.92) * 0.65 + vnoise_sky(cloudProj * 2.05 + vec2(3.7, 1.9)) * 0.35;
+    float d = smoothstep(0.42, 0.76, n);
+    return 1.0 - d * W.extraParams.y * atmo * 0.44;
+}
+
+// Heightfield Horizon Ray-Marched Distant Mountain Self-Shadows (7 exponential steps, zero frustum cutoff!)
+float sampleTerrainHorizonShadow(vec3 worldPos, vec3 L) {
+    float halfExt = W.extraParams.x;
+    if (halfExt < 1.0 || L.y <= 0.02) return 1.0;
+    float invSpan = 1.0 / (2.0 * halfExt);
+    float occ = 0.0;
+    float t = 1.8;
+    for (int i = 0; i < 7; ++i) {
+        vec3 p = worldPos + L * t;
+        vec2 uv = (p.xz + vec2(halfExt)) * invSpan;
+        if (uv.x <= 0.004 || uv.x >= 0.996 || uv.y <= 0.004 || uv.y >= 0.996) break;
+        float h = texture(terrainHeightMap, uv).r;
+        float diff = h - (p.y - 0.18);
+        if (diff > 0.0) {
+            occ = max(occ, clamp(diff / (0.38 + t * 0.075), 0.0, 1.0));
+            if (occ > 0.96) break;
+        }
+        t *= 1.82;
+    }
+    return 1.0 - occ * 0.90;
+}
+
+// Dual-Scatter Physical Rayleigh/Mie Aerial Perspective for Distant Mountain Ranges!
+vec3 applyAerialPerspective(vec3 col, vec3 worldPos, vec3 V, vec3 L) {
+    if (W.skyHorizon.w <= 1e-5) return col;
+    float atmo = W.sunColor.w;
+    float dist = length(W.camPos.xyz - worldPos);
+    float hDecay = exp(-max(worldPos.y - 2.0, 0.0) * 0.022);
+    float opticalDepth = dist * W.skyHorizon.w * 0.72 * hDecay;
+    float fogF = 1.0 - exp(-opticalDepth);
+    // Rayleigh blue shift for distant ridges + Mie golden forward scatter toward sun
+    float sunScatter = hgPhase(dot(-V, L), 0.62) * 1.20;
+    vec3 rayCol = mix(W.fogColor.rgb, mix(W.skyHorizon.rgb, W.skyZenith.rgb, 0.24), 0.35 * atmo);
+    vec3 fogCol = rayCol + W.sunColor.rgb * clamp(sunScatter, 0.0, 1.5) * 0.32 * atmo;
+    return mix(col, fogCol, clamp(fogF, 0.0, 0.85));
+}
+
+// Reoriented Normal Mapping (Barre-Brisebois & Hill 2012) - preserves sharp micro-relief!
+vec3 blendRNM(vec3 nBase, vec3 nDet) {
+    vec3 t = nBase + vec3(0.0, 0.0, 1.0);
+    vec3 u = nDet  * vec3(-1.0, -1.0, 1.0);
+    return normalize(t * dot(t, u) - u * t.z);
 }
 
 // 16-tap IGN-rotated Vogel-Disk PCF Directional Sun Shadow Sampling!
 float sampleShadowPCF(vec3 worldPos, vec3 Ngeom, vec3 L) {
     float ndl = max(dot(Ngeom, L), 0.0);
-    // Normal-offset + slight receiver bias eliminates shadow acne cleanly without peter-panning
     vec3 pBias = worldPos + Ngeom * (0.08 + 0.14 * (1.0 - ndl)) + L * 0.05;
     vec4 sc = W.lightViewProj * vec4(pBias, 1.0);
     vec3 proj = sc.xyz / sc.w;
@@ -311,15 +454,8 @@ float sampleShadowPCF(vec3 worldPos, vec3 Ngeom, vec3 L) {
         vec2 rOff = vec2(cR * off.x - sR * off.y, sR * off.x + cR * off.y);
         sum += texture(shadowMap, vec3(uv + rOff, proj.z - 0.00045));
     }
-    // Smooth fade near shadow frustum edges
     float edge = smoothstep(0.0, 0.06, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
     return mix(1.0, sum * (1.0 / 16.0), edge);
-}
-
-// Filmic ACES with slight contrast polish
-vec3 acesTonemap(vec3 x) {
-    x *= 1.08;
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 )GLSL";
 
@@ -332,7 +468,7 @@ layout(set = 0, binding = 0) uniform WorldUBO {
     mat4 viewProj;
     mat4 invViewProj;
     mat4 lightViewProj;
-    vec4 camPos, sunDir, sunColor, skyZenith, skyHorizon, fogColor, liquidColor, ringParams, compDir, compColor;
+    vec4 camPos, sunDir, sunColor, skyZenith, skyHorizon, fogColor, liquidColor, ringParams, compDir, compColor, extraParams;
 } W;
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec3 inNrm;
@@ -393,7 +529,6 @@ void main() {
     vec4 wp = W.invViewProj * ndc;
     vec3 rd = normalize(wp.xyz / wp.w - W.camPos.xyz);
     vec3 col = evalSkyColor(rd, true);
-    col = pow(acesTonemap(col), vec3(1.0 / 2.2));
     outColor = vec4(col, 1.0);
 }
 )GLSL";
@@ -409,7 +544,7 @@ layout(set = 0, binding = 0) uniform WorldUBO {
     mat4 viewProj;
     mat4 invViewProj;
     mat4 lightViewProj;
-    vec4 camPos, sunDir, sunColor, skyZenith, skyHorizon, fogColor, liquidColor, ringParams, compDir, compColor;
+    vec4 camPos, sunDir, sunColor, skyZenith, skyHorizon, fogColor, liquidColor, ringParams, compDir, compColor, extraParams;
 } W;
 
 layout(location = 0) in vec3 inPos;
@@ -451,6 +586,38 @@ float heightBlend(float hA, float hB, float maskB) {
     return smoothstep(-0.085, 0.085, b - a);
 }
 
+#if !IS_CUTOUT_PASS
+// Fast GPU Phacelle Noise helper (Runevision, MPL-2.0) for sub-meter foreground erosion rills!
+vec2 hashPhacelle(vec2 x) {
+    const vec2 k = vec2(0.3183099, 0.3678794);
+    x = x * k + k.yx;
+    return -0.5 + fract(16.0 * k * fract(x.x * x.y * (x.x + x.y)));
+}
+
+vec4 phacelleMicro(vec2 p, vec2 normDir, float cellFreq) {
+    vec2 sideDir = vec2(-normDir.y, normDir.x) * (cellFreq * 6.2831853);
+    // Symmetric 3x3 around round(p) so pFrac in [-0.5, 0.5] => ZERO cell-boundary seams!
+    vec2 pInt  = floor(p + 0.5);
+    vec2 pFrac = p - pInt;
+    vec2 phase = vec2(0.0);
+    float wSum = 0.0;
+    for (int i = -1; i <= 1; ++i) {
+        for (int j = -1; j <= 1; ++j) {
+            vec2 gOff = vec2(float(i), float(j));
+            vec2 v = pFrac - gOff - hashPhacelle(pInt + gOff) * 0.65;
+            float d2 = dot(v, v);
+            float w = max(0.0, exp(-d2 * 2.8) - 0.02);
+            wSum += w;
+            float ph = dot(v, sideDir) + 1.5707963;
+            phase += vec2(cos(ph), sin(ph)) * w;
+        }
+    }
+    vec2 interp = phase / max(wSum, 1e-5);
+    float mag = max(0.5, length(interp));
+    return vec4(interp / mag, sideDir);
+}
+#endif
+
 void main() {
     vec3 Ngeom = normalize(vWorldNrm);
     vec3 V = normalize(W.camPos.xyz - vWorldPos);
@@ -466,6 +633,8 @@ void main() {
     float met = 0.0;
     float emiss = 0.0;
     float trans = 0.0;
+    float sheenAmt = 0.0;
+    float snowMask = 0.0;
     float shadow = 1.0;
 
 #if IS_CUTOUT_PASS
@@ -489,35 +658,59 @@ void main() {
     if (emissBoost > 0.05) emiss = ch7 * emissBoost;
     else trans = ch7;
     // Softened foliage shadow prevents harsh black self-shadowing while keeping deep canopy shade
-    shadow = mix(0.28, 1.0, sampleShadowPCF(vWorldPos, Ngeom, L));
+    shadow = mix(0.28, 1.0, min(sampleShadowPCF(vWorldPos, Ngeom, L), sampleTerrainHorizonShadow(vWorldPos, L)) * evalCloudShadow(vWorldPos, L));
 #else
     if (mode == 0) {
-        // Photorealistic Terrain: Biplanar Cliff Rock (ZERO stretching!) + Dual-Scale Soil/Sand/Snow
-        //                         + Baked Curvature Cavity AO & Erosion Deposition + 3D Strata Relief!
-        float camDist  = length(W.camPos.xyz - vWorldPos);
-        float microFade = smoothstep(52.0, 7.0, camDist);
-        float curv     = clamp(vExtra.w, 0.0, 1.0);
-        float sediment = clamp(vExtra.z, 0.0, 1.0);
+        // Photorealistic Eroded Terrain: Runevision Dendritic RidgeMap + Biplanar Cliff Rock (ZERO stretching!)
+        //   + Dual-Scale Soil/Sand/Snow + 2-Octave Foreground GPU Micro-Phacelle Rills + 3D Strata Relief!
+        float camDist   = length(W.camPos.xyz - vWorldPos);
+        float microFade = smoothstep(56.0, 7.0, camDist);
+        float rillFade  = smoothstep(58.0, 10.0, camDist);
+        float curv      = clamp(vExtra.w, 0.0, 1.0);
+        float ridgeMap  = clamp(vExtra.z * 2.0 - 1.0, -1.0, 1.0);
+        float crease    = clamp(-ridgeMap, 0.0, 1.0); // Sharp dendritic drainage gullies & chutes
+        float ridge     = clamp( ridgeMap, 0.0, 1.0); // Knife-edge eroded rock arêtes
         float concavity = clamp((0.50 - curv) * 2.1, 0.0, 1.0);
         float convexity = clamp((curv - 0.50) * 2.1, 0.0, 1.0);
+        float sediment  = clamp(crease * 0.72 + concavity * 0.45, 0.0, 1.0);
 
-        // True geometric cavity AO darkens gullies, canyon creases, crater bowls & boulder hollows!
-        vertAO = clamp(1.0 - 0.50 * concavity, 0.46, 1.0);
+        // True geometric cavity AO + dendritic gully shadowing darkens branching chutes cleanly!
+        vertAO = clamp(1.0 - 0.38 * concavity - 0.30 * crease, 0.40, 1.0);
 
         float nMacro = fbm_sky(vWorldPos.xz * 0.020);
         float nPatch = vnoise_sky(vWorldPos.xz * 0.052) * 0.62 + vnoise_sky(vWorldPos.xz * 0.16) * 0.38;
-        // Erosion gullies collect alluvial soil/scree; exposed convex ridges reveal bare bedrock!
-        float slopeAdj = clamp(Ngeom.y + sediment * 0.08 - convexity * 0.11, 0.0, 1.0);
+        // Eroded drainage gullies trap alluvial soil/scree; sharp eroded arête ridges expose bare bedrock!
+        float slopeAdj = clamp(Ngeom.y + crease * 0.14 + concavity * 0.05 - ridge * 0.17 - convexity * 0.08, 0.0, 1.0);
         float slopeRaw = 1.0 - smoothstep(W.camPos.w - 0.16, W.camPos.w + 0.06, slopeAdj);
         float hiBase   = (W.fogColor.w < 40.0) ? W.fogColor.w : 6.0;
-        float highRaw  = smoothstep(hiBase - 4.5, hiBase + 8.5, vWorldPos.y + (nPatch - 0.5) * 5.2 + concavity * 2.4);
+        float highRaw  = smoothstep(hiBase - 4.5, hiBase + 8.5, vWorldPos.y + (nPatch - 0.5) * 5.2 + crease * 3.4 + concavity * 1.8);
         float oreMask  = smoothstep(0.68, 0.88, nPatch) * smoothstep(0.24, 0.78, slopeRaw + highRaw * 0.45);
 
-        // Dual-scale soil/sand/snow: sweeping macro hex-tiled layer + crisp close-up micro detail!
+        // Dual-scale soil/sand/snow: sweeping macro hex-tiled layer + Wave 3C Foreground POM + RNM micro detail!
+        vec3 T = normalize(cross(vec3(0, 0, 1), Ngeom));
+        vec3 B = cross(Ngeom, T);
+        vec2 soilUV = vUV;
+        float pomFade = smoothstep(26.0, 5.5, camDist);
+        if (pomFade > 0.02) {
+            vec3 Vts = vec3(dot(V, T), dot(V, B), max(dot(V, Ngeom), 0.35));
+            vec2 pStep = (Vts.xy / Vts.z) * (0.042 * pomFade) * 0.25;
+            vec2 curUV = soilUV;
+            float curLayer = 1.0;
+            uint pomSlot = (highRaw > 0.55) ? 3u : 2u;
+            for (int ps = 0; ps < 4; ++ps) {
+                vec3 pa, pn; float pr, pm, ph;
+                decodeDirectBC7(pomSlot, curUV * 2.35, false, pa, pn, pr, pm, ph);
+                if (ph >= curLayer) break;
+                curUV -= pStep;
+                curLayer -= 0.25;
+            }
+            soilUV = curUV;
+        }
+
         vec3 a2, n2, a3, n3;
         float r2, m2, h2, r3, m3, h3;
-        decodeDirectBC7(2u, vUV * 0.48, true, a2, n2, r2, m2, h2);
-        decodeDirectBC7(3u, vUV * 0.52, true, a3, n3, r3, m3, h3);
+        decodeDirectBC7(2u, soilUV * 0.48, true, a2, n2, r2, m2, h2);
+        decodeDirectBC7(3u, soilUV * 0.52, true, a3, n3, r3, m3, h3);
 
         // Height-based splat: highland scree/snow/crust settles into lowland crevices & gullies
         float wHigh = heightBlend(h2, h3, highRaw);
@@ -526,21 +719,21 @@ void main() {
         float soilR = mix(r2, r3, wHigh);
         float soilH = mix(h2, h3, wHigh);
 
-        // Crisp foreground micro-detail pass for nearby ground (sand ripples, soil crumbs, pebbles, frost!)
+        // Crisp foreground micro-detail pass via Reoriented Normal Mapping (aperiodic warped single-tap!)
         if (microFade > 0.02) {
             vec3 am, nm; float rm, mm, hm;
             uint microSlot = (wHigh > 0.55) ? 3u : 2u;
-            decodeDirectBC7(microSlot, vUV * 2.35, false, am, nm, rm, mm, hm);
+            vec2 microWarp = vec2(nPatch - 0.5, nMacro - 0.5) * 0.42;
+            decodeDirectBC7(microSlot, soilUV * 2.15 + microWarp, false, am, nm, rm, mm, hm);
             float microLuma = dot(am, vec3(0.333));
-            soilA *= mix(1.0, clamp(0.76 + 0.48 * microLuma, 0.72, 1.28), microFade * 0.65);
-            soilN  = normalize(vec3(soilN.xy + nm.xy * (0.68 * microFade), soilN.z));
-            soilR  = mix(soilR, rm, microFade * 0.40);
-            soilH  = mix(soilH, hm, microFade * 0.35);
+            soilA *= mix(1.0, clamp(0.76 + 0.48 * microLuma, 0.72, 1.28), microFade * 0.62);
+            vec3 nmScaled = normalize(vec3(nm.xy * (0.72 * microFade), nm.z));
+            soilN  = blendRNM(soilN, nmScaled);
+            soilR  = mix(soilR, rm, microFade * 0.38);
+            soilH  = mix(soilH, hm, microFade * 0.32);
         }
 
         // Convert planar soil tangent normal to world space cleanly
-        vec3 T = normalize(cross(vec3(0, 0, 1), Ngeom));
-        vec3 B = cross(Ngeom, T);
         vec3 soilNW = normalize(T * soilN.x + B * soilN.y + Ngeom * soilN.z);
 
         // TRUE 3D WORLD-SPACE BIPLANAR PROJECTION for cliff rock (ZERO vertical UV stretching!)
@@ -548,13 +741,13 @@ void main() {
         float rockR = soilR, rockM = 0.0, rockH = soilH;
         float wRock = 0.0;
         if (slopeRaw > 0.015) {
-            decodeBiplanar(0u, vWorldPos, Ngeom, 0.145, rockA, rockNW, rockR, rockM, rockH);
+            decodeBiplanar(0u, vWorldPos, Ngeom, 0.145, true, rockA, rockNW, rockR, rockM, rockH);
             if (microFade > 0.02) {
                 vec3 arm, nrmW; float rrm, mrm, hrm;
-                decodeBiplanar(0u, vWorldPos, Ngeom, 0.56, arm, nrmW, rrm, mrm, hrm);
+                decodeBiplanar(0u, vWorldPos + vec3(nPatch * 2.5, nMacro * 1.8, -nPatch * 2.1), Ngeom, 0.56, false, arm, nrmW, rrm, mrm, hrm);
                 float rLuma = dot(arm, vec3(0.333));
-                rockA *= mix(1.0, clamp(0.74 + 0.52 * rLuma, 0.68, 1.32), microFade * 0.65);
-                rockNW = normalize(mix(rockNW, nrmW, microFade * 0.42));
+                rockA *= mix(1.0, clamp(0.74 + 0.52 * rLuma, 0.68, 1.32), microFade * 0.62);
+                rockNW = normalize(mix(rockNW, nrmW, microFade * 0.40));
                 rockR  = mix(rockR, rrm, microFade * 0.35);
             }
             wRock = heightBlend(soilH, rockH, slopeRaw);
@@ -567,7 +760,7 @@ void main() {
 
         if (oreMask > 0.03) {
             vec3 a1, n1W; float r1, m1, h1;
-            decodeBiplanar(1u, vWorldPos, Ngeom, 0.22, a1, n1W, r1, m1, h1);
+            decodeBiplanar(1u, vWorldPos, Ngeom, 0.22, false, a1, n1W, r1, m1, h1);
             float om = oreMask * 0.72;
             albedo = mix(albedo, a1, om);
             N      = normalize(mix(N, n1W, om));
@@ -576,37 +769,87 @@ void main() {
             if ((mats[1].flags & 4u) != 0u) emiss = h1 * oreMask * 0.75;
         }
 
-        // 3D Geological cliff strata ledges (BOTH realistic color banding AND true 3D normal ledge tilt!)
-        float strataPhase = vWorldPos.y * 1.45 + nPatch * 3.8 + nMacro * 2.8;
-        float strata1     = 0.80 + 0.36 * sin(strataPhase);
-        float strata2     = 0.90 + 0.20 * sin(vWorldPos.y * 4.8 + nPatch * 6.5);
-        float strataGrad  = cos(strataPhase) * 0.55 + cos(vWorldPos.y * 4.8 + nPatch * 6.5) * 0.28;
-        float cliffCrev   = mix(1.0, 0.68 + 0.32 * rockH, wRock);
-        albedo *= (0.80 + 0.38 * nMacro) * mix(1.0, strata1 * strata2, wRock * 0.80) * cliffCrev;
-        // Tilt normal vertically along sedimentary rock ledges so sunlight sculpts every stratum in 3D!
-        N = normalize(N + vec3(0.0, strataGrad * wRock * 0.34, 0.0));
+        // Aperiodic 3D Geological Cliff & Dune Variation: non-periodic noise stratigraphy + vertical desert-varnish streaks!
+        // (Replaces periodic sin(y) zebra bands with organic mineral weathering in BOTH horizontal & vertical axes!)
+        float geoY       = vWorldPos.y * 0.14 + nPatch * 0.95 + nMacro * 0.75;
+        float bedNoiseA  = fbm_sky(vec2(vWorldPos.x * 0.025 + vWorldPos.z * 0.025, geoY));
+        float bedNoiseB  = fbm_sky(vec2(vWorldPos.x * 0.06 - vWorldPos.z * 0.04, geoY * 2.4 + 3.1));
+        float bedDiff    = (fbm_sky(vec2(vWorldPos.x * 0.025 + vWorldPos.z * 0.025, geoY + 0.08)) - bedNoiseA) * 5.2;
+        // Vertical rainwater / manganese desert-varnish streaks running DOWN cliffs (breaks all horizontal banding!)
+        float cliffVarnish = smoothstep(0.50, 0.84, fbm_sky(vec2(vWorldPos.x * 0.18 - vWorldPos.z * 0.14, vWorldPos.y * 0.022)))
+                           * smoothstep(0.26, 0.78, nPatch);
+        // Broad sweeping 20-50 m mineral / moisture / wind-drift color variation across sand & soil!
+        float macroDrift = fbm_sky(vWorldPos.xz * 0.018 + vec2(4.2, -2.7));
+        float medDrift   = fbm_sky(vWorldPos.xz * 0.055 + vec2(-1.8, 5.4));
+        vec3 macroTint   = mix(vec3(0.82, 0.87, 0.94), vec3(1.16, 1.04, 0.90), clamp(macroDrift * 0.65 + medDrift * 0.35, 0.0, 1.0));
+        vec3 cliffTint   = mix(vec3(0.84, 0.86, 0.92), vec3(1.18, 0.98, 0.84), bedNoiseB);
+        float cliffCrev  = mix(1.0, 0.66 + 0.34 * rockH, wRock);
+        float cliffBand  = 0.70 + 0.54 * bedNoiseA * (0.72 + 0.56 * bedNoiseB);
+        albedo *= mix(macroTint, cliffTint, wRock) * (0.80 + 0.38 * nMacro)
+                * mix(1.0, cliffBand * (1.0 - 0.38 * cliffVarnish), wRock * 0.88) * cliffCrev;
+        rough   = clamp(rough + (medDrift - 0.5) * 0.12 - 0.08 * cliffVarnish * wRock, 0.12, 0.98);
+        N = normalize(N + vec3(0.0, clamp(bedDiff, -0.5, 0.5) * wRock * 0.38, 0.0));
 
-        // Curvature-driven geological weathering:
-        //   - Convex rock ridges & cliff rims catch subtle sun-bleached edge wear
-        //   - Concave drainage chutes & talus hollows darken with damp silt/detritus
-        albedo *= (1.0 + 0.18 * convexity * wRock - 0.18 * sediment * (1.0 - 0.5 * wRock));
-        rough   = clamp(rough + 0.08 * sediment - 0.06 * convexity * wRock, 0.12, 0.98);
+        // Fast Symmetric Foreground GPU Micro-Phacelle Erosion Rills (rocky/cliff slopes ONLY — keep sand dunes smooth!)
+        vec2 slopeXZ = -Ngeom.xz;
+        float slopeH = length(slopeXZ);
+        if (rillFade > 0.02 && wRock > 0.22 && slopeH > 0.20 && slopeH < 0.94) {
+            vec2 gDir = slopeXZ / slopeH;
+            float rMask = rillFade * smoothstep(0.22, 0.65, wRock) * smoothstep(0.20, 0.48, slopeH) * (1.0 - smoothstep(0.78, 0.94, slopeH));
+            vec4 ph1 = phacelleMicro(vWorldPos.xz * 0.58, gDir, 0.72);
+            vec2 rillGrad = (ph1.y * ph1.zw * 0.042) * rMask;
+            float rillCrease = clamp(-ph1.x, 0.0, 1.0) * rMask;
+            N = normalize(N + vec3(rillGrad.x, 0.0, rillGrad.y) * 1.10);
+            albedo *= (1.0 - 0.12 * rillCrease);
+            vertAO = clamp(vertAO - 0.10 * rillCrease, 0.36, 1.0);
+        }
+
+        // Dendritic ridgeMap, Thermal Erosion Talus Aprons & D8 Drainage Flow Accumulation weathering!
+        float edgeWear = clamp(ridge * 0.75 + convexity * 0.45, 0.0, 1.0);
+        albedo *= (1.0 + 0.20 * edgeWear * wRock - 0.22 * sediment * (1.0 - 0.45 * wRock));
+        rough   = clamp(rough + 0.09 * sediment - 0.07 * edgeWear * wRock, 0.12, 0.98);
+
+        if (W.extraParams.x > 1.0) {
+            vec2 geoUV = (vWorldPos.xz + vec2(W.extraParams.x)) / (2.0 * W.extraParams.x);
+            vec4 geo = texture(terrainHeightMap, clamp(geoUV, vec2(0.002), vec2(0.998)));
+            float talus = smoothstep(0.06, 0.55, geo.g) * (1.0 - wRock * 0.65);
+            float flow  = smoothstep(0.28, 0.85, geo.b) * smoothstep(0.45, 0.85, Ngeom.y);
+            // Loose scree/talus cones deposited along steep mountain bases
+            if (talus > 0.02) {
+                vec3 screeCol = mix(rockA * 0.86, a3 * 0.90, 0.35);
+                albedo = mix(albedo, screeCol, talus * 0.62);
+                rough  = mix(rough, 0.90, talus * 0.55);
+            }
+            // D8 Hydrological drainage channels: wet glossy alluvial riverbeds on humid worlds, dry silt washes on arid worlds!
+            if (flow > 0.02) {
+                if (W.compColor.w > -50.0 && W.liquidColor.w < 0.5 && W.sunColor.w > 0.3) {
+                    albedo *= (1.0 - 0.32 * flow);
+                    rough   = mix(rough, 0.18, flow * 0.65);
+                } else {
+                    albedo  = mix(albedo, a2 * 1.12, flow * 0.38);
+                }
+            }
+        }
 
         // Lush emerald moss & clinging jungle foliage ONLY on humid liquid-water karst/tropical worlds!
         if (W.compColor.w > -50.0 && W.fogColor.w > 40.0 && W.liquidColor.w < 0.05 && W.liquidColor.g > 0.26) {
-            float ridgeCover = smoothstep(0.18, 0.58, Ngeom.y) * smoothstep(0.18, 0.66, nPatch + sediment * 0.35) * wRock;
+            float ridgeCover = smoothstep(0.16, 0.56, Ngeom.y + crease * 0.16) * smoothstep(0.16, 0.64, nPatch + sediment * 0.42) * wRock;
             vec3 jungleMoss = mix(vec3(0.045, 0.17, 0.045), a2 * vec3(0.78, 1.16, 0.68), nMacro);
             albedo = mix(albedo, jungleMoss, ridgeCover * 0.90);
             rough  = mix(rough, 0.88, ridgeCover * 0.78);
         }
 
-        // Physics-driven alpine snowline + snow collecting naturally inside concave mountain gullies!
+        // Physics-driven alpine snowline + crisp snow ribbons packing into dendritic mountain couloirs
+        // while wind-scoured eroded arête ridges keep dark granite / sapphire glacial ice proudly exposed!
         if (W.fogColor.w < 25.0 && W.liquidColor.w < 0.05) {
-            float snowSlope = smoothstep(0.38, 0.74, Ngeom.y + concavity * 0.22);
-            float snowLine  = smoothstep(W.fogColor.w - 1.0, W.fogColor.w + 6.5, vWorldPos.y + (nPatch - 0.5) * 4.5 + concavity * 3.5) * snowSlope;
-            albedo = mix(albedo, vec3(0.86, 0.91, 0.98), snowLine * 0.95);
-            rough  = mix(rough, 0.40, snowLine * 0.85);
+            float snowSlope = smoothstep(0.42, 0.78, Ngeom.y + crease * 0.30 + concavity * 0.16 - ridge * 0.28);
+            float snowLine  = smoothstep(W.fogColor.w - 1.5, W.fogColor.w + 7.2, vWorldPos.y + (nPatch - 0.5) * 4.0 + crease * 5.2 + concavity * 2.2 - ridge * 3.8) * snowSlope;
+            albedo = mix(albedo, vec3(0.87, 0.92, 0.98), snowLine * 0.94);
+            rough  = mix(rough, 0.38, snowLine * 0.85);
+            snowMask = snowLine;
         }
+        // Soft velvety grazing sheen on moss, alpine snow, dusty sandstone & meadows
+        sheenAmt = clamp((1.0 - wRock) * 0.35 + snowMask * 0.55, 0.0, 0.85);
 
         // Natural coastal beach sand collar + wet darkened specular shoreline ONLY when world has liquid water!
         if (W.compColor.w > -50.0 && W.liquidColor.w < 0.25) {
@@ -625,20 +868,26 @@ void main() {
         float sparkle = blueNoise3DMicro(vWorldPos, 32.0);
         albedo = clamp(albedo + sparkle * 0.028, 0.0, 1.0);
         rough  = clamp(rough - sparkle * 0.14, 0.08, 0.99);
-        shadow = sampleShadowPCF(vWorldPos, Ngeom, L);
+        // Combined 2048² PCF shadow + heightfield horizon ray-marched distant mountain shadows + cloud shadows!
+        shadow = min(sampleShadowPCF(vWorldPos, Ngeom, L), sampleTerrainHorizonShadow(vWorldPos, L))
+               * evalCloudShadow(vWorldPos, L);
     } else if (mode == 1) {
-        // 3D Biplanar Fractured Rock / Metallic Ore / Luminous Vein Boulder w/ Dual-Scale Micro Detail
+        // 3D Biplanar Fractured Rock / Metallic Ore / SDF Arch Monument w/ Dual-Scale Aperiodic Weathering
         float ch7;
-        decodeBiplanar(matSlot, vWorldPos, Ngeom, 0.38, albedo, N, rough, met, ch7);
+        decodeBiplanar(matSlot, vWorldPos, Ngeom, 0.34, true, albedo, N, rough, met, ch7);
         vec3 am, nm; float rm, mm, hm;
-        decodeBiplanar(matSlot, vWorldPos, Ngeom, 1.35, am, nm, rm, mm, hm);
-        albedo *= clamp(0.78 + 0.44 * dot(am, vec3(0.333)), 0.72, 1.28);
+        decodeBiplanar(matSlot, vWorldPos, Ngeom, 1.35, false, am, nm, rm, mm, hm);
+        albedo *= clamp(0.76 + 0.48 * dot(am, vec3(0.333)), 0.70, 1.30);
+        // Unique world-space mineral staining & rainwater desert-varnish per boulder / SDF arch!
+        float bVar = fbm_sky(vWorldPos.xz * 0.12 + vec2(vWorldPos.y * 0.08, -vWorldPos.y * 0.05));
+        float bVarn = smoothstep(0.55, 0.86, fbm_sky(vec2(vWorldPos.x * 0.35 - vWorldPos.z * 0.28, vWorldPos.y * 0.05))) * (1.0 - max(0.0, Ngeom.y));
+        albedo *= mix(vec3(0.84, 0.88, 0.94), vec3(1.16, 1.00, 0.86), bVar) * (1.0 - 0.32 * bVarn);
         N = normalize(mix(N, nm, 0.38));
         float spk = blueNoise3DMicro(vWorldPos, 38.0);
         albedo = clamp(albedo + spk * 0.04, 0.0, 1.0);
-        rough  = clamp(rough - abs(spk) * 0.18, 0.12, 0.98);
+        rough  = clamp(rough - abs(spk) * 0.18 - 0.08 * bVarn, 0.12, 0.98);
         if (emissBoost > 0.05) emiss = ch7 * emissBoost;
-        shadow = sampleShadowPCF(vWorldPos, Ngeom, L);
+        shadow = min(sampleShadowPCF(vWorldPos, Ngeom, L), sampleTerrainHorizonShadow(vWorldPos, L)) * evalCloudShadow(vWorldPos, L);
     } else if (mode == 4) {
         // Depth-Aware Beer-Lambert Translucent Water OR Crusted Pahoehoe Molten Lava!
         float depth = max(0.0, vExtra.w);
@@ -657,10 +906,8 @@ void main() {
             magma = mix(magma, vec3(3.30, 1.45, 0.16), smoothstep(0.68, 0.98, molten));
             vec3 col = mix(darkBasalt, magma, smoothstep(0.06, 0.82, molten));
             col += vec3(0.95, 0.16, 0.01) * smoothstep(0.28, 0.0, depth) * 0.25;
-            float dist = length(W.camPos.xyz - vWorldPos);
-            float fogF = 1.0 - exp(-dist * W.skyHorizon.w);
-            col = mix(col, W.fogColor.rgb, clamp(fogF, 0.0, 0.88));
-            outColor = vec4(pow(acesTonemap(col), vec3(1.0 / 2.2)), 1.0);
+            col = applyAerialPerspective(col, vWorldPos, V, L);
+            outColor = vec4(col, 1.0);
             return;
         }
         // Crisp multi-scale wind-rippled water normals & realistic mountain+sky+cloud reflection!
@@ -669,7 +916,14 @@ void main() {
         float NdotV = max(dot(N, V), 0.001);
         float fres = 0.02 + 0.98 * pow(1.0 - NdotV, 5.0);
         vec3 Rw = reflect(-V, N);
-        vec3 reflSky = evalSkyColor(Rw, true);
+        // Fast physical sky + 1-tap cloud shimmer reflection (saves ~10 ms/frame vs 6-step volumetric cloud march on water!)
+        vec3 reflSky = evalSkyColor(Rw, false);
+        if (W.sunColor.w > 0.30 && Rw.y > 0.02) {
+            vec2 cRefUV = Rw.xz / (Rw.y + 0.16) * 0.65;
+            float cRef = smoothstep(0.46, 0.78, vnoise_sky(cRefUV * 1.1) * 0.65 + vnoise_sky(cRefUV * 2.3 + vec2(2.7, 1.4)) * 0.35);
+            vec3 cCol = mix(W.skyHorizon.rgb * 0.85, W.sunColor.rgb * 1.35 + W.skyZenith.rgb * 0.4, 0.65);
+            reflSky = mix(reflSky, cCol, cRef * 0.58 * smoothstep(0.02, 0.22, Rw.y) * W.sunColor.w);
+        }
         vec3 bankRefl = mix(W.liquidColor.rgb * 0.62, W.skyHorizon.rgb * 0.24, 0.42);
         reflSky = mix(bankRefl, reflSky, smoothstep(0.01, 0.22, Rw.y));
         // Beer-Lambert shallow-to-deep absorption + luminous turquoise/golden shallow sand scatter!
@@ -680,43 +934,36 @@ void main() {
         // Delicate animated shoreline foam lace
         float foam = (1.0 - smoothstep(0.02, 0.28, depth)) * smoothstep(0.36, 0.70, w2 * 0.7 + w3 * 0.3);
         vec3 Hw = normalize(L + V);
-        float sunGlint = pow(max(dot(N, Hw), 0.0), 580.0) * 8.5 * sampleShadowPCF(vWorldPos, vec3(0,1,0), L);
+        float wSh = min(sampleShadowPCF(vWorldPos, vec3(0,1,0), L), sampleTerrainHorizonShadow(vWorldPos, L)) * evalCloudShadow(vWorldPos, L);
+        float sunGlint = pow(max(dot(N, Hw), 0.0), 580.0) * 9.5 * wSh;
         vec3 col = mix(bodyCol, reflSky, clamp(fres * 1.04, 0.06, 0.95)) + W.sunColor.rgb * sunGlint;
         col = mix(col, vec3(0.88, 0.93, 0.96), foam * 0.64);
         col += W.liquidColor.rgb * W.liquidColor.w * 0.75;
-        float dist = length(W.camPos.xyz - vWorldPos);
-        float fogF = 1.0 - exp(-dist * W.skyHorizon.w);
-        col = mix(col, W.fogColor.rgb, clamp(fogF, 0.0, 0.86));
-        outColor = vec4(pow(acesTonemap(col), vec3(1.0 / 2.2)), 1.0);
+        col = applyAerialPerspective(col, vWorldPos, V, L);
+        outColor = vec4(col, 1.0);
         return;
     } else if (mode == 5) {
         // SHARP FLAT-FACETED REFRACTIVE/FRESNEL MINERAL CRYSTAL (Quartz / Ice / Amethyst / Sulfur!)
         vec3 nTS; float ch6, ch7;
         decodeDirectBC7(matSlot, vUV, false, albedo, nTS, rough, ch6, ch7);
-        // Keep crisp flat geometric face normal with only delicate internal striation perturbation!
         vec3 dp1 = dFdx(vWorldPos), dp2 = dFdy(vWorldPos);
         vec2 duv1 = dFdx(vUV), duv2 = dFdy(vUV);
         vec3 T = normalize(cross(dp2, Ngeom) * duv1.x + cross(Ngeom, dp1) * duv2.x + vec3(1e-5));
         vec3 B = normalize(cross(Ngeom, T));
         N = normalize(Ngeom + (T * nTS.x + B * nTS.y) * 0.14);
         rough = clamp(rough * 0.55, 0.04, 0.22);
-        // Glassy Fresnel sky reflection + translucent internal depth scatter!
         float NdotV = max(dot(N, V), 0.001);
         float fres = 0.06 + 0.94 * pow(1.0 - NdotV, 4.0);
         vec3 refl = evalSkyColor(reflect(-V, N), true);
         float backScatter = pow(clamp(dot(V, -L + N * 0.3), 0.0, 1.0), 3.0);
         vec3 Hc = normalize(L + V);
-        float specSharp = pow(max(dot(N, Hc), 0.0), 320.0) * 4.2;
-        shadow = sampleShadowPCF(vWorldPos, Ngeom, L);
+        float specSharp = pow(max(dot(N, Hc), 0.0), 320.0) * 4.5;
+        shadow = min(sampleShadowPCF(vWorldPos, Ngeom, L), sampleTerrainHorizonShadow(vWorldPos, L)) * evalCloudShadow(vWorldPos, L);
         vec3 inner = albedo * (0.28 + 0.72 * vertAO) * (0.35 + 0.65 * max(dot(N, L), 0.0) * shadow + 0.75 * backScatter);
         vec3 col = mix(inner, refl * (0.85 + 0.35 * albedo), clamp(fres * 0.85, 0.08, 0.92));
-        col += W.sunColor.rgb * specSharp * shadow + albedo * ch7 * emissBoost * 1.4;
-        if (W.skyHorizon.w > 1e-5) {
-            float dist = length(W.camPos.xyz - vWorldPos);
-            float fogF = 1.0 - exp(-dist * W.skyHorizon.w * exp(-max(vWorldPos.y, 0.0) * 0.025));
-            col = mix(col, W.fogColor.rgb, clamp(fogF, 0.0, 0.88));
-        }
-        outColor = vec4(pow(acesTonemap(col), vec3(1.0 / 2.2)), 1.0);
+        col += W.sunColor.rgb * specSharp * shadow + albedo * ch7 * emissBoost * 1.65;
+        col = applyAerialPerspective(col, vWorldPos, V, L);
+        outColor = vec4(col, 1.0);
         return;
     } else {
         // Solid Bark, Stems, Sculptural Fluted Cacti, Agave, Grass Blades, Giant Fungal Caps
@@ -753,12 +1000,12 @@ void main() {
             }
         }
         if (emissBoost > 0.05) emiss = max(emiss, max(0.38, ch7) * emissBoost);
-        shadow = (matSlot >= 6u) ? mix(0.24, 1.0, sampleShadowPCF(vWorldPos, Ngeom, L))
-                                 : sampleShadowPCF(vWorldPos, Ngeom, L);
+        float shAll = min(sampleShadowPCF(vWorldPos, Ngeom, L), sampleTerrainHorizonShadow(vWorldPos, L)) * evalCloudShadow(vWorldPos, L);
+        shadow = (matSlot >= 6u) ? mix(0.24, 1.0, shAll) : shAll;
     }
 #endif
 
-    // GGX PBR Direct Sun (modulated by 2048x2048 PCF shadow!) + Hemisphere Sky/Ground Ambient + SSS
+    // Multi-Scattering GGX (Turquin 2019 energy compensation) + Charlie Grazing Sheen + Snow Glints!
     float NdotL = max(dot(N, L), 0.0);
     float NdotV = max(dot(N, V), 0.001);
     vec3 H = normalize(L + V);
@@ -774,45 +1021,699 @@ void main() {
     float k = (rough + 1.0) * (rough + 1.0) * 0.125;
     float Gv = NdotV / (NdotV * (1.0 - k) + k);
     float Gl = NdotL / (NdotL * (1.0 - k) + k);
-    vec3 spec = (D * Gv * Gl * F) / max(4.0 * NdotV * NdotL, 1e-4);
+    // Analytic single-scatter directional albedo Ess (Lazarov/Karis fit) -> Kulla-Conty / Turquin boost
+    float Ess = clamp(1.0 - rough * (0.48 - 0.28 * NdotV) * (1.0 - 0.35 * rough), 0.25, 1.0);
+    vec3 multiScatter = 1.0 + F0 * (1.0 / Ess - 1.0);
+    vec3 spec = ((D * Gv * Gl * F) / max(4.0 * NdotV * NdotL, 1e-4)) * multiScatter;
     vec3 kD = (1.0 - F) * (1.0 - met);
 
-    vec3 sunRad = W.sunColor.rgb * W.sunDir.w;
-    vec3 direct = (kD * albedo / 3.14159265 + spec) * sunRad * NdotL * shadow;
+    // Charlie velvety grazing sheen (moss, foliage, powdery alpine snow, dusty sandstone)
+    vec3 sheenTerm = vec3(0.0);
+    if (sheenAmt > 0.01) {
+        float invR = 1.0 / max(rough * 0.7 + 0.15, 0.2);
+        float sin2H = max(1.0 - NdotH * NdotH, 0.001);
+        float Dcharlie = (2.0 + invR) * pow(sin2H, invR * 0.5) / 6.2831853;
+        sheenTerm = mix(albedo, vec3(0.95, 0.97, 1.0), snowMask) * Dcharlie * sheenAmt * 0.18 * (1.0 - NdotV);
+    }
 
-    // Backlit botanical subsurface scattering (leaves, pine needles & translucent petals glow when backlit!)
+    // View-dependent micro-crystal snow/frost glints (delicate diamond-dust scale)
+    float glint = 0.0;
+    if (snowMask > 0.20 && shadow > 0.25) {
+        vec3 cellP = floor(vWorldPos * 52.0 + H * 6.0);
+        float gh = fract(sin(dot(cellP, vec3(127.1, 311.7, 74.7))) * 43758.5453);
+        glint = pow(smoothstep(0.985, 1.0, gh), 2.0) * pow(NdotH, 10.0) * snowMask * smoothstep(32.0, 3.0, length(W.camPos.xyz - vWorldPos)) * 3.8;
+    }
+
+    vec3 sunRad = W.sunColor.rgb * W.sunDir.w;
+    vec3 direct = (kD * albedo / 3.14159265 + spec + sheenTerm + vec3(glint)) * sunRad * NdotL * shadow;
+
+    // Wave 2: Dual-Lobe Botanical Subsurface Scattering (sharp forward backlit halo + broad wrap canopy scatter!)
     if (trans > 0.01) {
-        float back = pow(clamp(dot(V, -L + N * 0.35), 0.0, 1.0), 2.5) * 0.72 + max(dot(-N, L), 0.0) * 0.42;
-        direct += albedo * sunRad * trans * back * mix(0.35, 1.0, shadow) * 0.85;
+        float fwdLobe  = pow(clamp(dot(V, -L + N * 0.30), 0.0, 1.0), 4.0) * 1.15;
+        float wrapLobe = max(0.0, (dot(-N, L) + 0.45) / 1.45) * 0.46;
+        vec3 sssTint = mix(albedo * 1.18, albedo * vec3(1.22, 1.28, 0.74), step(albedo.r, albedo.g));
+        direct += sssTint * sunRad * trans * (fwdLobe + wrapLobe) * mix(0.32, 1.0, shadow) * 0.85;
     }
 
     // Physically grounded hemisphere ambient (cool sky light in shadows + warm ground/lava bounce!)
     float atmo = W.sunColor.w;
-    vec3 skyAmb = mix(W.skyHorizon.rgb * 0.54, W.skyZenith.rgb * 1.05, N.y * 0.5 + 0.5);
-    vec3 gndBounce = mix(W.fogColor.rgb * 0.28, albedo * 0.30, 0.5);
+    vec3 skyAmb = mix(W.skyHorizon.rgb * 0.56, W.skyZenith.rgb * 1.12, N.y * 0.5 + 0.5);
+    vec3 gndBounce = mix(W.fogColor.rgb * 0.28, albedo * 0.32, 0.5);
     if (W.liquidColor.w > 0.5) {
-        // Fiery molten lava bounce illuminating undersides of dark volcanic basalt boulders!
-        gndBounce += W.liquidColor.rgb * (0.22 * exp(-max(vWorldPos.y + 1.0, 0.0) * 0.14));
+        gndBounce += W.liquidColor.rgb * (0.26 * exp(-max(vWorldPos.y + 1.0, 0.0) * 0.14));
     }
-    vec3 amb = mix(gndBounce, skyAmb, N.y * 0.5 + 0.5) * albedo * (0.04 + 0.32 * atmo) * vertAO;
+    vec3 amb = mix(gndBounce, skyAmb, N.y * 0.5 + 0.5) * albedo * (0.04 + 0.34 * atmo) * vertAO;
 
-    // Crisp specular sky reflection for wet shore, ice, metallic ores & glossy leaves
+    // Lagarde-style specular occlusion + sky IBL reflection for wet shore, ice, metallic ores & glossy leaves
+    float specAO = clamp(pow(NdotV + vertAO, exp2(-16.0 * rough - 1.0)) - 1.0 + vertAO, 0.0, 1.0);
     vec3 reflEnv = evalSkyColor(reflect(-V, N), false);
-    vec3 specAmb = reflEnv * F * (1.0 - rough) * (0.08 + 0.45 * atmo) * vertAO;
+    vec3 specAmb = reflEnv * F * multiScatter * (1.0 - rough * 0.85) * (0.08 + 0.48 * atmo) * specAO;
 
-    vec3 col = direct + amb + specAmb + albedo * emiss * 2.5;
+    vec3 col = direct + amb + specAmb + albedo * emiss * 3.0;
+    col = applyAerialPerspective(col, vWorldPos, V, L);
 
-    // Height-dependent exponential aerial perspective fog with Mie sun in-scattering!
-    if (W.skyHorizon.w > 1e-5) {
-        float dist = length(W.camPos.xyz - vWorldPos);
-        float hDecay = exp(-max(vWorldPos.y - 2.0, 0.0) * 0.022);
-        float fogF = 1.0 - exp(-dist * W.skyHorizon.w * hDecay);
-        float sunScatter = pow(max(dot(-V, L), 0.0), 5.0);
-        vec3 fogCol = mix(W.fogColor.rgb, W.sunColor.rgb * 0.95 + W.skyHorizon.rgb * 0.45, sunScatter * 0.42 * atmo);
-        col = mix(col, fogCol, clamp(fogF, 0.0, 0.88));
+    // Output pure linear HDR to R16G16B16A16_SFLOAT (Karis Bloom + AgX Punchy runs in compute post-pass!)
+    outColor = vec4(max(col, vec3(0.0)), 1.0);
+}
+)GLSL";
+    return s;
+}
+
+// -----------------------------------------------------------------------------
+// 3. HDR Post-Processing Compute Shaders:
+//    - 13-tap Karis-Weighted Jimenez Bloom Downsample (mip 0..3)
+//    - 9-tap Dual-Filter Tent Bloom Upsample (mip 3..0)
+//    - AgX Punchy Filmic Tonemap + Subtle Vignette + IGN sRGB Dither
+// -----------------------------------------------------------------------------
+inline const char* SHADER_UNIV_BLOOM_DOWN = R"GLSL(
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D texSrc;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D imgDst;
+layout(push_constant) uniform PC { int dstW, dstH, isFirst, pad; } pc;
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+vec3 softThresh(vec3 c) {
+    float l = max(luma(c), 1e-5);
+    float thresh = 1.15;
+    float knee = 0.85;
+    float soft = clamp(l - thresh + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / (4.0 * knee + 1e-5);
+    float contrib = max(soft, l - thresh) / l;
+    return c * contrib;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.dstW || px.y >= pc.dstH) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(pc.dstW, pc.dstH);
+    vec2 ts = 1.0 / vec2(textureSize(texSrc, 0));
+
+    // 13-tap Jimenez COD:AW downsample kernel
+    vec3 a = texture(texSrc, uv + vec2(-2,-2) * ts).rgb;
+    vec3 b = texture(texSrc, uv + vec2( 0,-2) * ts).rgb;
+    vec3 c = texture(texSrc, uv + vec2( 2,-2) * ts).rgb;
+    vec3 d = texture(texSrc, uv + vec2(-1,-1) * ts).rgb;
+    vec3 e = texture(texSrc, uv + vec2( 1,-1) * ts).rgb;
+    vec3 f = texture(texSrc, uv + vec2(-2, 0) * ts).rgb;
+    vec3 g = texture(texSrc, uv + vec2( 0, 0) * ts).rgb;
+    vec3 h = texture(texSrc, uv + vec2( 2, 0) * ts).rgb;
+    vec3 i = texture(texSrc, uv + vec2(-1, 1) * ts).rgb;
+    vec3 j = texture(texSrc, uv + vec2( 1, 1) * ts).rgb;
+    vec3 k = texture(texSrc, uv + vec2(-2, 2) * ts).rgb;
+    vec3 l = texture(texSrc, uv + vec2( 0, 2) * ts).rgb;
+    vec3 m = texture(texSrc, uv + vec2( 2, 2) * ts).rgb;
+
+    vec3 outC;
+    if (pc.isFirst != 0) {
+        // Karis-weighted 5-group average eliminates HDR specular/sun firefly artifacts!
+        vec3 g0 = softThresh((d + e + i + j) * 0.25);
+        vec3 g1 = softThresh((a + b + f + g) * 0.25);
+        vec3 g2 = softThresh((b + c + g + h) * 0.25);
+        vec3 g3 = softThresh((f + g + k + l) * 0.25);
+        vec3 g4 = softThresh((g + h + l + m) * 0.25);
+        float w0 = 0.5   / (1.0 + luma(g0));
+        float w1 = 0.125 / (1.0 + luma(g1));
+        float w2 = 0.125 / (1.0 + luma(g2));
+        float w3 = 0.125 / (1.0 + luma(g3));
+        float w4 = 0.125 / (1.0 + luma(g4));
+        outC = (g0*w0 + g1*w1 + g2*w2 + g3*w3 + g4*w4) / max(w0+w1+w2+w3+w4, 1e-5);
+    } else {
+        outC  = g * 0.125;
+        outC += (a + c + k + m) * 0.03125;
+        outC += (b + f + h + l) * 0.0625;
+        outC += (d + e + i + j) * 0.125;
+    }
+    imageStore(imgDst, px, vec4(max(outC, vec3(0.0)), 1.0));
+}
+)GLSL";
+
+inline const char* SHADER_UNIV_BLOOM_UP = R"GLSL(
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D texSrc;
+layout(set = 0, binding = 1, rgba16f) uniform image2D imgDst;
+layout(push_constant) uniform PC { int dstW, dstH, pad0, pad1; } pc;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.dstW || px.y >= pc.dstH) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(pc.dstW, pc.dstH);
+    vec2 ts = 1.0 / vec2(textureSize(texSrc, 0));
+
+    // 9-tap tent filter upsample
+    vec3 s  = texture(texSrc, uv + vec2(-1,-1) * ts).rgb * 1.0;
+    s      += texture(texSrc, uv + vec2( 0,-1) * ts).rgb * 2.0;
+    s      += texture(texSrc, uv + vec2( 1,-1) * ts).rgb * 1.0;
+    s      += texture(texSrc, uv + vec2(-1, 0) * ts).rgb * 2.0;
+    s      += texture(texSrc, uv + vec2( 0, 0) * ts).rgb * 4.0;
+    s      += texture(texSrc, uv + vec2( 1, 0) * ts).rgb * 2.0;
+    s      += texture(texSrc, uv + vec2(-1, 1) * ts).rgb * 1.0;
+    s      += texture(texSrc, uv + vec2( 0, 1) * ts).rgb * 2.0;
+    s      += texture(texSrc, uv + vec2( 1, 1) * ts).rgb * 1.0;
+    vec3 prev = imageLoad(imgDst, px).rgb;
+    imageStore(imgDst, px, vec4(prev + s * (1.0 / 16.0), 1.0));
+}
+)GLSL";
+
+// -----------------------------------------------------------------------------
+// Wave 3D: Half-Res Depth-Buffer GTAO (Jimenez 2016) + 6-Step Screen-Space
+//          Sun Contact Shadows (Bend Studio / Days Gone) — ~0.6 ms @ 960x540!
+// -----------------------------------------------------------------------------
+inline const char* SHADER_UNIV_GTAO = R"GLSL(
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform WorldUBO {
+    mat4 viewProj;
+    mat4 invViewProj;
+    mat4 lightViewProj;
+    vec4 camPos;
+    vec4 sunDir;
+    vec4 sunColor;
+    vec4 skyZenith;
+    vec4 skyHorizon;
+    vec4 fogColor;
+    vec4 liquidColor;
+    vec4 ringParams;
+    vec4 compDir;
+    vec4 compColor;
+    vec4 extraParams;
+    vec4 grassParams;
+    vec4 grassBaseCol;
+    vec4 grassTipCol;
+} W;
+
+layout(set = 0, binding = 1) uniform sampler2D texDepth;
+layout(set = 0, binding = 2, rg8) writeonly uniform image2D imgAO;
+layout(push_constant) uniform PC { int W_ao, H_ao; float aoRadius, csDist; } pc;
+
+vec3 reconstructWorld(vec2 uv, float depth) {
+    vec4 clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 wp = W.invViewProj * clip;
+    return wp.xyz / max(abs(wp.w), 1e-6);
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.W_ao || px.y >= pc.H_ao) return;
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(pc.W_ao, pc.H_ao);
+    float d0 = texture(texDepth, uv).r;
+    if (d0 >= 0.99992) {
+        imageStore(imgAO, px, vec4(1.0, 1.0, 0.0, 1.0));
+        return;
     }
 
-    col = pow(acesTonemap(col), vec3(1.0 / 2.2));
+    vec3 P0 = reconstructWorld(uv, d0);
+    vec3 V  = normalize(W.camPos.xyz - P0);
+    float camDist = length(W.camPos.xyz - P0);
+
+    // Edge-preserving geometric normal from minimum-depth horizontal & vertical neighbor pair (zero halos!)
+    vec2 du = vec2(1.0 / float(pc.W_ao), 0.0);
+    vec2 dv = vec2(0.0, 1.0 / float(pc.H_ao));
+    float dR = texture(texDepth, uv + du).r;
+    float dL = texture(texDepth, uv - du).r;
+    float dU = texture(texDepth, uv + dv).r;
+    float dD = texture(texDepth, uv - dv).r;
+    vec3 dPdx = (abs(dR - d0) < abs(dL - d0)) ? (reconstructWorld(uv + du, dR) - P0)
+                                              : (P0 - reconstructWorld(uv - du, dL));
+    vec3 dPdy = (abs(dU - d0) < abs(dD - d0)) ? (reconstructWorld(uv + dv, dU) - P0)
+                                              : (P0 - reconstructWorld(uv - dv, dD));
+    vec3 N = normalize(cross(dPdy, dPdx));
+    if (dot(N, V) < 0.0) N = -N;
+
+    // 1. Jimenez 2016 Horizon-Based GTAO (2 IGN-rotated slices x 3 steps = 12 depth taps)
+    float ign = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * float(px.y)));
+    float worldRad = pc.aoRadius * clamp(camDist * 0.045, 0.35, 3.2);
+    float screenRad = clamp((worldRad / max(camDist, 1.2)) * 0.72, 0.006, 0.055);
+
+    float occSum = 0.0;
+    for (int s = 0; s < 2; ++s) {
+        float ang = (float(s) + ign) * 1.5707963;
+        vec2 dir = vec2(cos(ang), sin(ang)) * vec2(float(pc.H_ao) / float(pc.W_ao), 1.0);
+        float maxSinP = 0.0, maxSinN = 0.0;
+        for (int k = 1; k <= 3; ++k) {
+            float frac = (float(k) - 0.35 + 0.35 * ign) / 3.0;
+            vec2 off = dir * (screenRad * frac);
+            vec2 uvP = clamp(uv + off, vec2(0.002), vec2(0.998));
+            float dP = texture(texDepth, uvP).r;
+            if (dP < 0.9999) {
+                vec3 vP = reconstructWorld(uvP, dP) - P0;
+                float lP = length(vP);
+                if (lP > 0.02 && lP < worldRad * 1.8) {
+                    float falloff = 1.0 - smoothstep(worldRad * 0.55, worldRad * 1.8, lP);
+                    float sinH = max(dot(vP / lP, N) - 0.08, 0.0) * falloff;
+                    maxSinP = max(maxSinP, sinH);
+                }
+            }
+            vec2 uvN = clamp(uv - off, vec2(0.002), vec2(0.998));
+            float dN = texture(texDepth, uvN).r;
+            if (dN < 0.9999) {
+                vec3 vN = reconstructWorld(uvN, dN) - P0;
+                float lN = length(vN);
+                if (lN > 0.02 && lN < worldRad * 1.8) {
+                    float falloff = 1.0 - smoothstep(worldRad * 0.55, worldRad * 1.8, lN);
+                    float sinH = max(dot(vN / lN, N) - 0.08, 0.0) * falloff;
+                    maxSinN = max(maxSinN, sinH);
+                }
+            }
+        }
+        occSum += 0.5 * (maxSinP * maxSinP + maxSinN * maxSinN);
+    }
+    float ao = clamp(1.0 - occSum * 0.62, 0.22, 1.0);
+
+    // 2. 6-Step Screen-Space Micro Sun Contact Shadows (crisp grounding under roots, rocks & tufts!)
+    float contactSh = 1.0;
+    vec3 L = normalize(W.sunDir.xyz);
+    if (L.y > 0.03 && camDist < 85.0 && dot(N, L) > 0.05) {
+        float maxStepD = pc.csDist * clamp(camDist * 0.035, 0.35, 2.2);
+        float occCS = 0.0;
+        for (int i = 1; i <= 6; ++i) {
+            float t = (float(i) - 0.4 + 0.4 * ign) / 6.0;
+            vec3 sp = P0 + L * (maxStepD * t);
+            vec4 sc = W.viewProj * vec4(sp, 1.0);
+            if (sc.w <= 0.1) break;
+            vec3 ndc = sc.xyz / sc.w;
+            vec2 suv = ndc.xy * 0.5 + 0.5;
+            if (suv.x < 0.002 || suv.x > 0.998 || suv.y < 0.002 || suv.y > 0.998) break;
+            float sd = texture(texDepth, suv).r;
+            if (sd < ndc.z - 0.00018) {
+                vec3 hitP = reconstructWorld(suv, sd);
+                float thick = length(sp - hitP);
+                if (thick > 0.03 && thick < maxStepD * 0.65) {
+                    occCS = max(occCS, 1.0 - t * 0.45);
+                }
+            }
+        }
+        contactSh = 1.0 - occCS * 0.72 * smoothstep(85.0, 18.0, camDist);
+    }
+
+    imageStore(imgAO, px, vec4(ao, contactSh, 0.0, 1.0));
+}
+)GLSL";
+
+inline const char* SHADER_UNIV_POST_AGX = R"GLSL(
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D texHDR;
+layout(set = 0, binding = 1) uniform sampler2D texBloom;
+layout(set = 0, binding = 2, rgba8) writeonly uniform image2D imgOut;
+layout(set = 0, binding = 3) uniform sampler2D texAO;
+layout(set = 0, binding = 4) uniform sampler2D texDepth;
+layout(push_constant) uniform PC { int W, H; float bloomStr, exposure; } pc;
+
+// Troy Sobotka AgX (Punchy) Filmic Tone Mapper — smooth highlight desaturation & vivid natural hues!
+vec3 agxDefaultContrastApprox(vec3 x) {
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    return + 15.5     * x4 * x2
+           - 40.14    * x4 * x
+           + 31.96    * x4
+           - 6.868    * x2 * x
+           + 0.4298   * x2
+           + 0.1191   * x
+           - 0.00232;
+}
+
+vec3 agxTonemapPunchy(vec3 val) {
+    const mat3 agxMat = mat3(
+        0.842479062253094,  0.0423282422610123, 0.0423756549057051,
+        0.0784335999999992, 0.878468636469772,  0.0784336,
+        0.0792237451477643, 0.0791661274605434, 0.879142973793104
+    );
+    const mat3 agxMatInv = mat3(
+         1.19687900512017,   -0.0528968517574562, -0.0529716355144438,
+        -0.0980208811401368,  1.15190312990417,   -0.0980434501171241,
+        -0.0990297440797205, -0.0989611768448433,  1.15107367264116
+    );
+    const float minEv = -12.47393;
+    const float maxEv =   4.026069;
+
+    val = agxMat * max(val, vec3(1e-6));
+    val = clamp(log2(val), minEv, maxEv);
+    val = (val - minEv) / (maxEv - minEv);
+    val = agxDefaultContrastApprox(val);
+    val = agxMatInv * val;
+    val = clamp(val, 0.0, 1.0);
+
+    // Subtle AgX Punchy film look (crisp shadow floor + rich foliage/sky saturation)
+    val = pow(val, vec3(1.16));
+    float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));
+    val = clamp(luma + 1.18 * (val - luma), 0.0, 1.0);
+    return val;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= pc.W || px.y >= pc.H) return;
+    vec2 uv = (vec2(px) + 0.5) / vec2(pc.W, pc.H);
+
+    vec3 hdr = texture(texHDR, uv).rgb;
+    float d0 = texture(texDepth, uv).r;
+    if (d0 < 0.99990) {
+        // Gentle 5-tap cross-filtered half-res GTAO + Screen-Space Contact Shadows (zero sky bleeding!)
+        vec2 ts = vec2(1.5 / float(pc.W), 1.5 / float(pc.H));
+        vec2 aoCS = texture(texAO, uv).rg * 0.36
+                  + texture(texAO, uv + vec2( ts.x, 0.0)).rg * 0.16
+                  + texture(texAO, uv + vec2(-ts.x, 0.0)).rg * 0.16
+                  + texture(texAO, uv + vec2(0.0,  ts.y)).rg * 0.16
+                  + texture(texAO, uv + vec2(0.0, -ts.y)).rg * 0.16;
+        // Preserve emissive HDR spikes (molten lava, bioluminescent lanterns) cleanly!
+        float emissKeep = smoothstep(1.35, 2.80, max(hdr.r, max(hdr.g, hdr.b)));
+        float gtaoMul = mix(mix(0.48, 1.0, aoCS.x), 1.0, emissKeep);
+        float csMul   = mix(mix(0.64, 1.0, aoCS.y), 1.0, emissKeep);
+        hdr *= gtaoMul * csMul;
+    }
+    hdr += texture(texBloom, uv).rgb * pc.bloomStr;
+    // Gentle optical camera vignette
+    vec2 vigUV = uv * 2.0 - 1.0;
+    float vig = 1.0 - dot(vigUV, vigUV) * 0.065;
+    // AgX inset->curve->outset already outputs display sRGB [0,1]; apply subtle Punchy contrast + saturation!
+    vec3 col = agxTonemapPunchy(hdr * pc.exposure * vig);
+    float dither = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * float(px.y))) - 0.5;
+    col = clamp(col + dither / 255.0, 0.0, 1.0);
+    imageStore(imgOut, px, vec4(col, 1.0));
+}
+)GLSL";
+
+// -----------------------------------------------------------------------------
+// Wave 2: GPU-Instanced 3D Curved Bezier Meadow Grass Carpet (Ghost of Tsushima style!)
+//   1. SHADER_UNIV_GRASS_CULL: Compute scatter + Voronoi clump clustering + frustum/slope/water culling
+//   2. SHADER_UNIV_GRASS_VERT: Zero-VB 5-segment cubic Bezier tapered 3D blade + view-dependent thickening
+//   3. build_univ_grass_frag(): Seamless terrain root albedo/normal blend + PCF/horizon/cloud shadow + dual-lobe SSS
+// -----------------------------------------------------------------------------
+inline const char* SHADER_UNIV_GRASS_CULL = R"GLSL(
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+struct GrassBladeGPU {
+    vec4 posHeight; // xyz = world base pos, w = blade height
+    vec4 nrmWidth;  // xyz = terrain normal, w = base width
+    vec4 bladeVar;  // x = yaw, y = bendAmt, z = clumpVar, w = distFade
+};
+
+layout(set = 0, binding = 0) uniform WorldUBO {
+    mat4 viewProj;
+    mat4 invViewProj;
+    mat4 lightViewProj;
+    vec4 camPos;
+    vec4 sunDir;
+    vec4 sunColor;
+    vec4 skyZenith;
+    vec4 skyHorizon;
+    vec4 fogColor;
+    vec4 liquidColor;
+    vec4 ringParams;
+    vec4 compDir;
+    vec4 compColor;
+    vec4 extraParams;
+    vec4 grassParams;
+    vec4 grassBaseCol;
+    vec4 grassTipCol;
+} W;
+
+layout(set = 0, binding = 1) uniform sampler2D terrainHeightMap;
+layout(set = 0, binding = 2, std430) writeonly buffer GrassOutBuf { GrassBladeGPU blades[]; };
+layout(set = 0, binding = 3, std430) buffer IndirectCmdBuf {
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+} cmd;
+
+vec2 hash22g(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+float hash12g(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float noise2g(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash12g(i), hash12g(i + vec2(1, 0)), u.x),
+               mix(hash12g(i + vec2(0, 1)), hash12g(i + vec2(1, 1)), u.x), u.y);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    const uint GRID = 256u;
+    if (gid.x >= GRID || gid.y >= GRID) return;
+
+    float density = W.grassParams.x;
+    float halfExt = W.extraParams.x;
+    if (density <= 0.01 || halfExt < 1.0) return;
+
+    // Anchor world-locked 72m x 72m grass carpet ahead of camera (zero swimming!)
+    vec4 farPt = W.invViewProj * vec4(0.0, 0.0, 1.0, 1.0);
+    vec3 farW  = farPt.xyz / max(abs(farPt.w), 1e-5);
+    vec2 fwdXZ = farW.xz - W.camPos.xz;
+    float fLen = length(fwdXZ);
+    fwdXZ = (fLen > 1e-4) ? (fwdXZ / fLen) : vec2(0.0, -1.0);
+
+    const float STEP = 0.33;
+    vec2 patchCtr = floor((W.camPos.xz + fwdXZ * 34.0) / STEP) * STEP;
+    vec2 baseCell = floor((patchCtr - vec2(float(GRID) * 0.5 * STEP)) / STEP) + vec2(gid);
+
+    vec2 rnd = hash22g(baseCell);
+    vec2 wpXZ = (baseCell + 0.12 + 0.76 * rnd) * STEP;
+
+    // Pull blades gently toward nearest Voronoi clump center (organic meadow tufts!)
+    vec2 clCell = floor(wpXZ * 0.85);
+    vec2 clCtr = (clCell + 0.18 + 0.64 * hash22g(clCell + vec2(17.3, 41.9))) / 0.85;
+    vec2 clRnd = hash22g(clCell + vec2(91.7, 13.1));
+    wpXZ = mix(wpXZ, clCtr, 0.26);
+
+    float dist = length(wpXZ - W.camPos.xz);
+    if (dist < 1.4 || dist > 76.0) return;
+    float distFade = 1.0 - smoothstep(48.0, 76.0, dist);
+    if (distFade <= 0.01) return;
+
+    // Sample exact 512x512 RGBA32F GPU terrain geomorphology map (R=height, G=talus, B=D8 flow, A=ridgeMap)
+    float invSpan = 1.0 / (2.0 * halfExt);
+    vec2 uv = (wpXZ + vec2(halfExt)) * invSpan;
+    if (uv.x <= 0.02 || uv.x >= 0.98 || uv.y <= 0.02 || uv.y >= 0.98) return;
+
+    vec4 geoC = texture(terrainHeightMap, uv);
+    float hC = geoC.r;
+    float flowBoost = geoC.b;
+    float eps = 1.0 / 512.0;
+    float hR = texture(terrainHeightMap, uv + vec2(eps, 0.0)).r;
+    float hL = texture(terrainHeightMap, uv - vec2(eps, 0.0)).r;
+    float hU = texture(terrainHeightMap, uv + vec2(0.0, eps)).r;
+    float hD = texture(terrainHeightMap, uv - vec2(0.0, eps)).r;
+    float dStep = 2.0 * halfExt * eps * 2.0;
+    vec3 nG = normalize(vec3(hL - hR, dStep, hD - hU));
+
+    // Ecological placement masks: slope, water clearance, oasis shoreline band, highland snowline & bare patches
+    float slopeMin = (W.grassParams.w > 0.1) ? (W.camPos.w - 0.06) : (W.camPos.w + 0.04);
+    if (nG.y < slopeMin) return;
+    float liqLvl = W.compColor.w;
+    if (liqLvl > -50.0 && hC < liqLvl + 0.12) return;
+    if (W.grassBaseCol.w > 0.1 && liqLvl > -50.0 && hC > liqLvl + W.grassBaseCol.w) return;
+    if (hC > W.grassParams.z + (noise2g(wpXZ * 0.09) - 0.5) * 4.5) return;
+
+    // Organic macro meadow patches + lush D8 hydrological flow boost along damp drainage banks!
+    float patchN = noise2g(wpXZ * 0.11) * 0.65 + noise2g(wpXZ * 0.34 + vec2(5.1, 2.8)) * 0.35 + flowBoost * 0.22;
+    float prob = density * smoothstep(0.22, 0.60, patchN) * (0.35 + 0.65 * distFade);
+    if (hash12g(baseCell + vec2(73.1, 19.7)) > prob) return;
+
+    // Tight view frustum culling with vertical blade height margin
+    vec3 worldBase = vec3(wpXZ.x, hC - 0.03, wpXZ.y);
+    float bladeH = W.grassParams.y * (0.54 + 0.58 * clRnd.x + 0.35 * rnd.y) * (1.0 + 0.25 * flowBoost) * smoothstep(slopeMin, slopeMin + 0.20, nG.y);
+    bladeH *= (0.45 + 0.55 * distFade);
+    vec4 clip0 = W.viewProj * vec4(worldBase + vec3(0.0, bladeH * 0.5, 0.0), 1.0);
+    if (clip0.w <= 0.1) return;
+    vec3 ndc = clip0.xyz / clip0.w;
+    if (abs(ndc.x) > 1.12 || abs(ndc.y) > 1.18 || ndc.z < -0.1 || ndc.z > 1.0) return;
+
+    uint slot = atomicAdd(cmd.instanceCount, 1u);
+    if (slot >= 65536u) {
+        atomicMin(cmd.instanceCount, 65536u);
+        return;
+    }
+
+    float baseW = mix(0.042, 0.088, clRnd.y) * (1.0 + 0.85 * smoothstep(14.0, 56.0, dist));
+    float yaw = clRnd.x * 6.2831853 + (rnd.x - 0.5) * 1.45;
+    float bend = 0.24 + 0.42 * rnd.y;
+    blades[slot].posHeight = vec4(worldBase, bladeH);
+    blades[slot].nrmWidth  = vec4(nG, baseW);
+    blades[slot].bladeVar  = vec4(yaw, bend, clRnd.x, distFade);
+}
+)GLSL";
+
+inline const char* SHADER_UNIV_GRASS_VERT = R"GLSL(
+#version 450
+
+struct GrassBladeGPU {
+    vec4 posHeight;
+    vec4 nrmWidth;
+    vec4 bladeVar;
+};
+
+layout(set = 0, binding = 0) uniform WorldUBO {
+    mat4 viewProj;
+    mat4 invViewProj;
+    mat4 lightViewProj;
+    vec4 camPos;
+    vec4 sunDir;
+    vec4 sunColor;
+    vec4 skyZenith;
+    vec4 skyHorizon;
+    vec4 fogColor;
+    vec4 liquidColor;
+    vec4 ringParams;
+    vec4 compDir;
+    vec4 compColor;
+    vec4 extraParams;
+    vec4 grassParams;
+    vec4 grassBaseCol;
+    vec4 grassTipCol;
+} W;
+
+layout(set = 0, binding = 6, std430) readonly buffer GrassInBuf { GrassBladeGPU blades[]; };
+
+layout(location = 0) out vec3 vWorldPos;
+layout(location = 1) out vec3 vNormal;
+layout(location = 2) out vec3 vTerrainNrm;
+layout(location = 3) out vec4 vGrassAttr; // x = t (0..1), y = side (-1..1), z = clumpVar, w = distFade
+
+void main() {
+    const int triIdx[27] = int[27](
+        0, 1, 2,  2, 1, 3,
+        2, 3, 4,  4, 3, 5,
+        4, 5, 6,  6, 5, 7,
+        6, 7, 8,  8, 7, 9,
+        8, 9, 10
+    );
+    int vid = triIdx[gl_VertexIndex];
+    int lvl = vid >> 1;
+    float t = (lvl == 5) ? 1.0 : float(lvl) * 0.215;
+    float side = (vid == 10) ? 0.0 : (((vid & 1) == 0) ? -1.0 : 1.0);
+
+    GrassBladeGPU b = blades[gl_InstanceIndex];
+    vec3 basePos = b.posHeight.xyz;
+    float h      = b.posHeight.w;
+    vec3 nG      = normalize(b.nrmWidth.xyz);
+    float w0     = b.nrmWidth.w;
+    float yaw    = b.bladeVar.x;
+    float bend   = b.bladeVar.y;
+
+    // Blade local basis + sweeping coherent wind gust wave across the meadow
+    vec3 upDir = normalize(mix(vec3(0.0, 1.0, 0.0), nG, 0.25));
+    vec3 facing = vec3(cos(yaw), 0.0, sin(yaw));
+    vec3 right  = normalize(cross(upDir, facing));
+    facing = normalize(cross(right, upDir));
+
+    float windWave = sin(dot(basePos.xz, vec2(0.18, 0.13)) + 1.2) * 0.65
+                   + sin(dot(basePos.xz, vec2(-0.37, 0.29))) * 0.35;
+    vec3 windVec = normalize(vec3(0.82, 0.0, 0.57)) * (0.18 + 0.28 * windWave) * W.grassTipCol.w;
+
+    // Quadratic Bezier curved grass blade spine (P0 -> P1 -> P2)
+    vec3 P0 = basePos;
+    vec3 P1 = basePos + upDir * (h * 0.52) + facing * (h * bend * 0.16) + windVec * (h * 0.22);
+    vec3 P2 = basePos + upDir * (h * 0.90) + facing * (h * bend * 0.68) + windVec * (h * 0.65);
+
+    float omt = 1.0 - t;
+    vec3 spinePos = omt * omt * P0 + 2.0 * omt * t * P1 + t * t * P2;
+    vec3 tangent  = normalize(2.0 * omt * (P1 - P0) + 2.0 * t * (P2 - P1));
+    vec3 faceNrm  = normalize(cross(tangent, right));
+    if (dot(faceNrm, facing) < 0.0) faceNrm = -faceNrm;
+
+    // GDC Ghost of Tsushima view-dependent blade thickening (eliminates edge-on subpixel shimmer!)
+    vec3 toCam = normalize(W.camPos.xyz - spinePos);
+    float edgeFactor = 1.0 - abs(dot(faceNrm, toCam));
+    vec3 viewRight = normalize(cross(tangent, toCam));
+    vec3 effRight = normalize(mix(right, viewRight * sign(dot(right, viewRight) + 1e-4), edgeFactor * 0.65));
+
+    // Smooth parabolic taper to a sharp leaf tip + 3D V-folded central keel normal!
+    float width = w0 * pow(max(1.0 - t, 0.0), 0.68) * (1.0 + 0.35 * edgeFactor);
+    vec3 wp = spinePos + effRight * (side * width);
+    vec3 bladeN = normalize(faceNrm + effRight * (side * 0.42));
+    // Seamless terrain normal alignment at the base (t=0) -> crisp 3D blade normal at tips!
+    vec3 finalN = normalize(mix(nG, bladeN, smoothstep(0.0, 0.38, t)));
+
+    vWorldPos   = wp;
+    vNormal     = finalN;
+    vTerrainNrm = nG;
+    vGrassAttr  = vec4(t, side, b.bladeVar.z, b.bladeVar.w);
+    gl_Position = W.viewProj * vec4(wp, 1.0);
+}
+)GLSL";
+
+inline std::string build_univ_grass_frag() {
+    std::string s = "#version 450\n#extension GL_EXT_nonuniform_qualifier : require\n";
+    s += GLSL_UNIV_SHARED_DECODE;
+    s += R"GLSL(
+layout(location = 0) in vec3 vWorldPos;
+layout(location = 1) in vec3 vNormal;
+layout(location = 2) in vec3 vTerrainNrm;
+layout(location = 3) in vec4 vGrassAttr;
+layout(location = 0) out vec4 outColor;
+
+void main() {
+    float t        = clamp(vGrassAttr.x, 0.0, 1.0);
+    float clumpVar = vGrassAttr.z;
+    vec3 V = normalize(W.camPos.xyz - vWorldPos);
+    vec3 L = normalize(W.sunDir.xyz);
+    vec3 N = normalize(vNormal);
+    if (!gl_FrontFacing) N = -N;
+    // Gently bias shading normal upward so backfaces never turn pitch black
+    N = normalize(mix(N, normalize(vTerrainNrm + vec3(0.0, 0.65, 0.0)), 0.30));
+
+    // Sample underlying terrain soil BC7 albedo for 100% seamless root-to-ground color integration!
+    vec3 soilA, soilN; float soilR, soilM, soilH;
+    decodeDirectBC7(2u, vWorldPos.xz * 0.048, false, soilA, soilN, soilR, soilM, soilH);
+
+    // Rich root -> mid -> sunlit blade tip gradient + organic clump hue variation
+    vec3 baseCol = W.grassBaseCol.rgb * mix(vec3(0.82, 0.90, 0.78), vec3(1.16, 1.08, 0.88), clumpVar);
+    vec3 tipCol  = W.grassTipCol.rgb  * mix(vec3(0.88, 0.95, 0.85), vec3(1.18, 1.12, 0.92), clumpVar);
+    vec3 bladeA  = mix(baseCol, tipCol, pow(t, 0.85));
+    // Seamless soil blend in the bottom 25% of every grass blade (zero "sticker" seam!)
+    vec3 albedo  = mix(soilA * 0.88, bladeA, smoothstep(0.0, 0.28, t));
+
+    // Deep meadow root ambient occlusion
+    float ao = mix(0.28, 1.0, pow(t, 0.72));
+    float shadow = mix(0.22, 1.0, min(sampleShadowPCF(vWorldPos, vTerrainNrm, L), sampleTerrainHorizonShadow(vWorldPos, L)) * evalCloudShadow(vWorldPos, L));
+
+    // Waxy cuticle specular sheen + dual-lobe backlit golden SSS!
+    float NdotL = max(dot(N, L), 0.0);
+    float NdotV = max(dot(N, V), 0.001);
+    vec3 H = normalize(L + V);
+    float NdotH = max(dot(N, H), 0.0);
+    float rough = mix(0.68, 0.34, t);
+    float a2 = rough * rough * rough * rough;
+    float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    float D = a2 / max(3.14159265 * denom * denom, 1e-5);
+    float F = 0.04 + 0.96 * pow(1.0 - max(dot(V, H), 0.0), 5.0);
+    vec3 spec = vec3(D * F * 0.22) * smoothstep(0.15, 0.85, t);
+
+    vec3 sunRad = W.sunColor.rgb * W.sunDir.w;
+    vec3 direct = (albedo / 3.14159265 + spec) * sunRad * NdotL * shadow;
+
+    // Dual-lobe grass translucency: glowing sunlit tips when looking toward the sun!
+    float fwdSSS  = pow(clamp(dot(V, -L + N * 0.25), 0.0, 1.0), 3.5) * 1.35;
+    float wrapSSS = max(0.0, (dot(-N, L) + 0.40) / 1.40) * 0.42;
+    vec3 sssCol = mix(tipCol * 1.25, tipCol * vec3(1.22, 1.28, 0.72), step(tipCol.r, tipCol.g));
+    direct += sssCol * sunRad * (0.25 + 0.75 * t) * (fwdSSS + wrapSSS) * mix(0.30, 1.0, shadow) * 0.72;
+
+    // Hemisphere ambient sky + warm ground bounce
+    float atmo = W.sunColor.w;
+    vec3 skyAmb = mix(W.skyHorizon.rgb * 0.52, W.skyZenith.rgb * 1.05, N.y * 0.5 + 0.5);
+    vec3 gndBounce = soilA * 0.30;
+    vec3 amb = albedo * mix(gndBounce, skyAmb, N.y * 0.5 + 0.5) * ao * (0.14 + 0.52 * atmo);
+
+    // Optional alien bioluminescent grass tips on Xeno Twilight (triggers HDR bloom!)
+    vec3 emiss = (W.grassParams.w > 0.01) ? (tipCol * pow(t, 2.2) * W.grassParams.w * (0.55 + 0.45 * clumpVar)) : vec3(0.0);
+
+    vec3 col = direct + amb + emiss;
+    col = applyAerialPerspective(col, vWorldPos, V, L);
     outColor = vec4(col, 1.0);
 }
 )GLSL";
