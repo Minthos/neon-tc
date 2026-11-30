@@ -15,12 +15,8 @@ nntc_compare
 __pycache__/
 *.py[cod]
 
-# Generated benchmark renders, diffs, and scratch CSVs
+# Generated benchmark renders, diffs, and CSVs (track only README-embedded showcase PNGs)
 results/*
-!results/scene_summary.csv
-!results/scene_summary_msaa4.csv
-!results/scene_summary_sponza_nntc_default.csv
-!results/scene_summary_sponza_nntc_default_cool.csv
 !results/sponza_gpu_vs_nntc_default.png
 !results/sponza_visual_diff_nntc_default_vs_direct.png
 !results/gpu_encoder_performance.png
@@ -28,13 +24,7 @@ results/*
 !results/scene_direct_sponza.png
 !results/scene_direct_bistro.png
 !results/scene_direct_bistro_msaa4.png
-!results/planet_summary.csv
-!results/planet_pacing.csv
 !results/planet_descent_showcase.png
-!results/planet_diagnostics_sheet.png
-!results/planet_benchmarks.png
-!results/planet_opportunistic_pacing.png
-!results/universe_summary.csv
-!results/universe_swatches.csv
 !results/universe_taxonomy_catalog.png
 !results/universe_worlds_gallery.png
+!results/universe_flora_showcase.png

@@ -1,3 +1,0 @@
-scene,device,mode,vram_tex_mb,vram_lru_mb,vram_total_mb,eff_bpp,cold_frame_ms,steady_total_ms,steady_vis_ms,steady_discover_ms,steady_decode_ms,steady_shade_ms,avg_misses_per_frame,max_resident_tiles,render_psnr_f0,render_psnr_f30,render_psnr_f59,render_mae_avg
-sponza,"NVIDIA GeForce GTX 1650",Uncompressed-RGBA8,338.799,0,338.799,107.666,1.64666,1.67152,0.494464,0,0,1.12064,0,0,99,99,99,0
-sponza,"NVIDIA GeForce GTX 1650",NNTC-Default(c0=2 c1=4),45.1196,0,45.1196,14.3385,2.02976,1.99846,0.476928,0,0,1.51552,0,0,40.9951,40.9918,43.5536,1.13388

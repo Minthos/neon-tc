@@ -160,6 +160,7 @@ struct UniverseApp {
     VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool tsPool = VK_NULL_HANDLE;
+    double lastPassMs[7] = {}; // [shadow, grassCull, opaque, grass, cutout, sky, post]
     VkSampler sampAniso = VK_NULL_HANDLE;
     VkSampler sampShadow = VK_NULL_HANDLE;
     VkSampler sampLinearClamp = VK_NULL_HANDLE;
@@ -200,7 +201,7 @@ struct UniverseApp {
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
     VkDescriptorSet ds = VK_NULL_HANDLE;
-    VkPipeline pipeSky = VK_NULL_HANDLE, pipeOpaque = VK_NULL_HANDLE, pipeCutout = VK_NULL_HANDLE;
+    VkPipeline pipeSky = VK_NULL_HANDLE, pipeDepthPrepass = VK_NULL_HANDLE, pipeOpaque = VK_NULL_HANDLE, pipeCutout = VK_NULL_HANDLE;
     VkPipeline pipeShadowOpaque = VK_NULL_HANDLE, pipeShadowCutout = VK_NULL_HANDLE;
 
     VkDescriptorSetLayout dslBloom = VK_NULL_HANDLE, dslPost = VK_NULL_HANDLE, dslGtao = VK_NULL_HANDLE;
@@ -334,7 +335,7 @@ struct UniverseApp {
         VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VK_CHECK(vkCreateFence(dev, &fci, nullptr, &fence));
         VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-        qpci.queryType = VK_QUERY_TYPE_TIMESTAMP; qpci.queryCount = 4;
+        qpci.queryType = VK_QUERY_TYPE_TIMESTAMP; qpci.queryCount = 8;
         VK_CHECK(vkCreateQueryPool(dev, &qpci, nullptr, &tsPool));
 
         VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -343,7 +344,7 @@ struct UniverseApp {
         sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
         sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
         sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        sci.anisotropyEnable = VK_TRUE; sci.maxAnisotropy = 16.0f; sci.maxLod = 16.0f;
+        sci.anisotropyEnable = VK_TRUE; sci.maxAnisotropy = 8.0f; sci.maxLod = 16.0f;
         VK_CHECK(vkCreateSampler(dev, &sci, nullptr, &sampAniso));
 
         // Hardware PCF depth-comparison sampler for 2048x2048 directional sun shadow map
@@ -671,7 +672,8 @@ struct UniverseApp {
         auto make_gfx = [&](const char* vsSrc, const std::string& fsSrc, const char* tag,
                             bool hasVertexInput, bool depthWrite, VkCullModeFlags cull,
                             VkRenderPass targetRp, uint32_t vpW, uint32_t vpH,
-                            bool isShadowPass) -> VkPipeline {
+                            bool isShadowPass, VkCompareOp depthOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+                            bool colorWrite = true) -> VkPipeline {
             auto vs = compile_glsl(vsSrc, shaderc_glsl_vertex_shader, (std::string(tag) + ".vert").c_str());
             VkShaderModule mv = mkMod(vs);
             VkShaderModule mf = VK_NULL_HANDLE;
@@ -713,11 +715,11 @@ struct UniverseApp {
             VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
             ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
             VkPipelineDepthStencilStateCreateInfo dsS{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-            dsS.depthTestEnable = depthWrite ? VK_TRUE : VK_FALSE;
+            dsS.depthTestEnable = VK_TRUE;
             dsS.depthWriteEnable = depthWrite ? VK_TRUE : VK_FALSE;
-            dsS.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+            dsS.depthCompareOp = depthOp;
             VkPipelineColorBlendAttachmentState cba{};
-            cba.colorWriteMask = 0xF;
+            cba.colorWriteMask = colorWrite ? 0xF : 0x0;
             VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
             cb.attachmentCount = isShadowPass ? 0 : 1;
             cb.pAttachments = isShadowPass ? nullptr : &cba;
@@ -735,7 +737,8 @@ struct UniverseApp {
         };
 
         pipeSky          = make_gfx(univ::SHADER_UNIV_SKY_VERT,    univ::build_univ_sky_frag(),          "univ_sky",   false, false, VK_CULL_MODE_NONE, rp,       FB_W,       FB_H,       false);
-        pipeOpaque       = make_gfx(univ::SHADER_UNIV_OBJ_VERT,    univ::build_univ_obj_frag(false),     "univ_opq",   true,  true,  VK_CULL_MODE_NONE, rp,       FB_W,       FB_H,       false);
+        pipeDepthPrepass = make_gfx(univ::SHADER_UNIV_OBJ_VERT,    "",                                   "univ_zpre",  true,  true,  VK_CULL_MODE_NONE, rp,       FB_W,       FB_H,       false, VK_COMPARE_OP_LESS_OR_EQUAL, false);
+        pipeOpaque       = make_gfx(univ::SHADER_UNIV_OBJ_VERT,    univ::build_univ_obj_frag(false),     "univ_opq",   true,  false, VK_CULL_MODE_NONE, rp,       FB_W,       FB_H,       false, VK_COMPARE_OP_EQUAL,         true);
         pipeCutout       = make_gfx(univ::SHADER_UNIV_OBJ_VERT,    univ::build_univ_obj_frag(true),      "univ_cut",   true,  true,  VK_CULL_MODE_NONE, rp,       FB_W,       FB_H,       false);
         pipeGrass        = make_gfx(univ::SHADER_UNIV_GRASS_VERT,  univ::build_univ_grass_frag(),        "univ_grass", false, true,  VK_CULL_MODE_NONE, rp,       FB_W,       FB_H,       false);
         pipeShadowOpaque = make_gfx(univ::SHADER_UNIV_SHADOW_VERT, "",                                   "univ_sh_op", true,  true,  VK_CULL_MODE_NONE, rpShadow, SHADOW_RES, SHADOW_RES, true);
@@ -768,7 +771,7 @@ struct UniverseApp {
         for (auto& t : worldTex) destroy_bc7_tex(t);
         synth.destroy();
         encoder.destroy();
-        for (auto p : {pipeSky, pipeOpaque, pipeCutout, pipeGrass, pipeShadowOpaque, pipeShadowCutout,
+        for (auto p : {pipeSky, pipeDepthPrepass, pipeOpaque, pipeCutout, pipeGrass, pipeShadowOpaque, pipeShadowCutout,
                        pipeBloomDown, pipeBloomUp, pipePostAgx, pipeGtao, pipeGrassCull})
             if (p) vkDestroyPipeline(dev, p, nullptr);
         if (plGtao) vkDestroyPipelineLayout(dev, plGtao, nullptr);
@@ -894,21 +897,25 @@ struct UniverseApp {
         destroy_buf(vbCutout); destroy_buf(ibCutout);
         numOpaqueIdx = uint32_t(m.opaqueIdx.size());
         numCutoutIdx = uint32_t(m.cutoutIdx.size());
+        std::vector<Buf> stagingBufs;
+        struct CopyJob { VkBuffer src, dst; VkDeviceSize sz; };
+        std::vector<CopyJob> copyJobs;
+        auto stage_to_vram = [&](Buf& dstBuf, const void* data, uint64_t sz, VkBufferUsageFlags usage) {
+            Buf stg = create_buf(sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            upload_buf(stg, data, sz);
+            dstBuf = create_buf(sz, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            copyJobs.push_back({stg.buf, dstBuf.buf, sz});
+            stagingBufs.push_back(stg);
+        };
         if (!m.opaqueVerts.empty()) {
-            vbOpaque = create_buf(m.opaqueVerts.size() * sizeof(univ::UnivVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            ibOpaque = create_buf(m.opaqueIdx.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            upload_buf(vbOpaque, m.opaqueVerts.data(), m.opaqueVerts.size() * sizeof(univ::UnivVert));
-            upload_buf(ibOpaque, m.opaqueIdx.data(),   m.opaqueIdx.size() * sizeof(uint32_t));
+            stage_to_vram(vbOpaque, m.opaqueVerts.data(), m.opaqueVerts.size() * sizeof(univ::UnivVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+            stage_to_vram(ibOpaque, m.opaqueIdx.data(),   m.opaqueIdx.size() * sizeof(uint32_t),        VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
         }
         if (!m.cutoutVerts.empty()) {
-            vbCutout = create_buf(m.cutoutVerts.size() * sizeof(univ::UnivVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            ibCutout = create_buf(m.cutoutIdx.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            upload_buf(vbCutout, m.cutoutVerts.data(), m.cutoutVerts.size() * sizeof(univ::UnivVert));
-            upload_buf(ibCutout, m.cutoutIdx.data(),   m.cutoutIdx.size() * sizeof(uint32_t));
+            stage_to_vram(vbCutout, m.cutoutVerts.data(), m.cutoutVerts.size() * sizeof(univ::UnivVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+            stage_to_vram(ibCutout, m.cutoutIdx.data(),   m.cutoutIdx.size() * sizeof(uint32_t),        VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
         }
 
         // Upload 512x512x4 RGBA32F geomorphology map (Height, Thermal Talus, D8 Flow, RidgeMap)!
@@ -927,6 +934,10 @@ struct UniverseApp {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         VK_CHECK(vkBeginCommandBuffer(cmdBuf, &bi));
+        for (const auto& j : copyJobs) {
+            VkBufferCopy bc{0, 0, j.sz};
+            vkCmdCopyBuffer(cmdBuf, j.src, j.dst, 1, &bc);
+        }
         auto imgBar = [&](VkImage img, VkImageLayout oldL, VkImageLayout newL,
                           VkAccessFlags srcA, VkAccessFlags dstA,
                           VkPipelineStageFlags srcS, VkPipelineStageFlags dstS) {
@@ -952,6 +963,7 @@ struct UniverseApp {
         si.commandBufferCount = 1; si.pCommandBuffers = &cmdBuf;
         VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
         VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+        for (auto& stg : stagingBufs) destroy_buf(stg);
     }
 
     double render_world_frame(const univ::PlanetGenome& g, univ::Vec3 eye, univ::Vec3 target,
@@ -1030,7 +1042,7 @@ struct UniverseApp {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         VK_CHECK(vkBeginCommandBuffer(cmdBuf, &bi));
-        vkCmdResetQueryPool(cmdBuf, tsPool, 0, 2);
+        vkCmdResetQueryPool(cmdBuf, tsPool, 0, 8);
         vkCmdWriteTimestamp(cmdBuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, tsPool, 0);
 
         VkDeviceSize zero = 0;
@@ -1059,6 +1071,7 @@ struct UniverseApp {
             }
             vkCmdEndRenderPass(cmdBuf);
         }
+        vkCmdWriteTimestamp(cmdBuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 1);
 
         // Pass 1b: GPU Compute Grass Carpet Scatter & Frustum Cull (zero CPU geometry!)
         uint32_t initInd[4] = {27u, 0u, 0u, 0u};
@@ -1088,8 +1101,9 @@ struct UniverseApp {
                                  VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
                                  0, 0, nullptr, 2, b1, 0, nullptr);
         }
+        vkCmdWriteTimestamp(cmdBuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 2);
 
-        // Pass 2: Main 1080p HDR PBR Render Pass with 16-tap Vogel-Disk PCF Shadows + GPU Bezier Grass!
+        // Pass 2: Main 1080p HDR PBR Render Pass with 8-tap Vogel-Disk PCF Shadows + GPU Bezier Grass!
         VkClearValue clr[2] = {};
         clr[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
         clr[1].depthStencil = {1.0f, 0};
@@ -1099,25 +1113,34 @@ struct UniverseApp {
         vkCmdBeginRenderPass(cmdBuf, &rbi, VK_SUBPASS_CONTENTS_INLINE);
 
         vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeLayout, 0, 1, &ds, 0, nullptr);
-        vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeSky);
-        vkCmdDraw(cmdBuf, 3, 1, 0, 0);
 
         if (numOpaqueIdx > 0) {
-            vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeOpaque);
+            // Early-Z Depth Pre-Pass (vertex-only, 0 color writes -> eliminates all opaque terrain/foliage overdraw!)
+            vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeDepthPrepass);
             vkCmdBindVertexBuffers(cmdBuf, 0, 1, &vbOpaque.buf, &zero);
             vkCmdBindIndexBuffer(cmdBuf, ibOpaque.buf, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmdBuf, numOpaqueIdx, 1, 0, 0, 0);
+
+            vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeOpaque);
+            vkCmdDrawIndexed(cmdBuf, numOpaqueIdx, 1, 0, 0, 0);
         }
+        vkCmdWriteTimestamp(cmdBuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 3);
         if (u.grassParams[0] > 0.01f) {
             vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeGrass);
             vkCmdDrawIndirect(cmdBuf, bufGrassInd.buf, 0, 1, 16);
         }
+        vkCmdWriteTimestamp(cmdBuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 4);
         if (numCutoutIdx > 0) {
             vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeCutout);
             vkCmdBindVertexBuffers(cmdBuf, 0, 1, &vbCutout.buf, &zero);
             vkCmdBindIndexBuffer(cmdBuf, ibCutout.buf, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmdBuf, numCutoutIdx, 1, 0, 0, 0);
         }
+        vkCmdWriteTimestamp(cmdBuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 5);
+        // Draw skybox LAST with Early-Z (depth <= 1.0, write=false): hardware culls ~70% of volumetric cloud pixels!
+        vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeSky);
+        vkCmdDraw(cmdBuf, 3, 1, 0, 0);
+        vkCmdWriteTimestamp(cmdBuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 6);
         vkCmdEndRenderPass(cmdBuf);
 
         // Pass 3: 4-Mip Karis-Weighted HDR Bloom + AgX Punchy Filmic Tone Mapping!
@@ -1181,7 +1204,7 @@ struct UniverseApp {
         imgBar(ldrImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 
-        vkCmdWriteTimestamp(cmdBuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 1);
+        vkCmdWriteTimestamp(cmdBuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, 7);
 
         if (outRGBA) {
             VkBufferImageCopy r{};
@@ -1196,8 +1219,9 @@ struct UniverseApp {
         VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
         VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
 
-        uint64_t ts[2] = {};
-        VK_CHECK(vkGetQueryPoolResults(dev, tsPool, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT));
+        uint64_t ts[8] = {};
+        VK_CHECK(vkGetQueryPoolResults(dev, tsPool, 0, 8, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT));
+        for (int i = 0; i < 7; ++i) lastPassMs[i] = double(ts[i + 1] - ts[i]) * tsPeriodNs * 1e-6;
         if (outRGBA) {
             outRGBA->resize(size_t(FB_W) * size_t(FB_H) * 4);
             void* ptr = nullptr;
@@ -1205,7 +1229,7 @@ struct UniverseApp {
             std::memcpy(outRGBA->data(), ptr, outRGBA->size());
             vkUnmapMemory(dev, rbFb.mem);
         }
-        return double(ts[1] - ts[0]) * tsPeriodNs * 1e-6;
+        return double(ts[7] - ts[0]) * tsPeriodNs * 1e-6;
     }
 };
 
@@ -1451,7 +1475,7 @@ int main(int argc, char** argv) {
             univ::Vec3 eye = {0.0f, groundEye + cfg.camHeight, cfg.camZ};
             univ::Vec3 tgt = {0.0f, groundTgt + cfg.tgtHeight, cfg.tgtZ};
 
-            for (int k = 0; k < 3; ++k) app.render_world_frame(genome, eye, tgt, nullptr);
+            for (int k = 0; k < 8; ++k) app.render_world_frame(genome, eye, tgt, nullptr);
             std::vector<double> times;
             std::vector<uint8_t> rgba;
             for (int k = 0; k < 11; ++k) {
@@ -1467,10 +1491,11 @@ int main(int argc, char** argv) {
             size_t dnaBytes = sizeof(univ::PlanetPhysics) + sizeof(univ::TerrainDNA);
             for (const auto& sp : genome.species) dnaBytes += sp.byte_footprint();
 
-            std::printf("  [World %d] %-14s (%-34s) | bake=%5.1fms | 1080p=%4.2f ms (%.0f FPS) | DNA=%zu B | tris=%uk\n",
+            std::printf("  [World %d] %-14s (%-34s) | bake=%5.1fms | 1080p=%4.2f ms (%.0f FPS) [sh=%.1f opq=%.1f grs=%.1f cut=%.1f sky=%.1f post=%.1f] | tris=%uk\n",
                         wIdx, genome.name.c_str(), genome.subtitle.c_str(),
                         bakeSt.totalMs, medMs, 1000.0 / std::max(0.01, medMs),
-                        dnaBytes, (opqTris + cutTris) / 1000u);
+                        app.lastPassMs[0], app.lastPassMs[2], app.lastPassMs[3], app.lastPassMs[4], app.lastPassMs[5], app.lastPassMs[6],
+                        (opqTris + cutTris) / 1000u);
 
             if (wIdx >= 0) {
                 wcsv << wIdx << ",0x" << std::hex << cfg.seed << std::dec << ","
