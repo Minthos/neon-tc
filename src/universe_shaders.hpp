@@ -45,40 +45,20 @@ struct alignas(16) GrassBladeGPU {
     float bladeVar[4];       // x = yaw, y = bendAmt, z = clumpVar, w = distFade
 };
 
-inline const char* GLSL_UNIV_SHARED_DECODE = R"GLSL(
-struct MatRecord {
-    vec4 M0[8];
-    vec4 M1[8];
-    vec4 bias0;
-    vec4 bias1;
-    vec4 latMean0;
-    vec4 latMean1;
-    uint tex0Idx;
-    uint tex1Idx;
-    uint flags;
-    uint pad;
-};
-
+inline const char* GLSL_WORLD_UBO = R"GLSL(
 layout(set = 0, binding = 0) uniform WorldUBO {
-    mat4 viewProj;
-    mat4 invViewProj;
-    mat4 lightViewProj;
-    vec4 camPos;
-    vec4 sunDir;
-    vec4 sunColor;
-    vec4 skyZenith;
-    vec4 skyHorizon;
-    vec4 fogColor;
-    vec4 liquidColor;
-    vec4 ringParams;
-    vec4 compDir;
-    vec4 compColor;
-    vec4 extraParams;
-    vec4 grassParams;
-    vec4 grassBaseCol;
-    vec4 grassTipCol;
+    mat4 viewProj, invViewProj, lightViewProj;
+    vec4 camPos, sunDir, sunColor, skyZenith, skyHorizon, fogColor, liquidColor;
+    vec4 ringParams, compDir, compColor, extraParams, grassParams, grassBaseCol, grassTipCol;
 } W;
+)GLSL";
 
+inline const std::string GLSL_UNIV_SHARED_DECODE = std::string(R"GLSL(
+struct MatRecord {
+    vec4 M0[8], M1[8], bias0, bias1, latMean0, latMean1;
+    uint tex0Idx, tex1Idx, flags, pad;
+};
+)GLSL") + GLSL_WORLD_UBO + R"GLSL(
 layout(set = 0, binding = 1, std430) readonly buffer MatBuf { MatRecord mats[]; };
 layout(set = 0, binding = 2) uniform sampler sampAniso;
 layout(set = 0, binding = 3) uniform texture2D texPool[];
@@ -98,8 +78,7 @@ float vnoise_sky(vec2 p) {
     float vb = dot(grad2_sky(i + vec2(1.0, 0.0)), f - vec2(1.0, 0.0));
     float vc = dot(grad2_sky(i + vec2(0.0, 1.0)), f - vec2(0.0, 1.0));
     float vd = dot(grad2_sky(i + vec2(1.0, 1.0)), f - vec2(1.0, 1.0));
-    float n = mix(mix(va, vb, u.x), mix(vc, vd, u.x), u.y);
-    return clamp(n * 0.72 + 0.5, 0.0, 1.0);
+    return clamp(mix(mix(va, vb, u.x), mix(vc, vd, u.x), u.y) * 0.72 + 0.5, 0.0, 1.0);
 }
 float fbm2_fast(vec2 p) {
     float v = 0.65 * vnoise_sky(p);
@@ -129,32 +108,40 @@ float cloudDensity2D(vec2 uv) {
     float perlin = fbm3_fast(uv + vec2(2.4, -1.7));
     float billow = 1.0 - abs(vnoise_sky(uv * 2.15 + vec2(perlin * 0.65, -perlin * 0.45)) * 2.0 - 1.0);
     float detail = vnoise_sky(uv * 4.4 + vec2(-billow * 0.45, perlin * 0.55));
-    float shape  = perlin * 0.60 + billow * 0.26 + detail * 0.14;
-    return smoothstep(0.50, 0.78, shape);
+    return smoothstep(0.50, 0.78, perlin * 0.60 + billow * 0.26 + detail * 0.14);
 }
-float cloudDensitySun(vec2 uv) {
-    return smoothstep(0.48, 0.78, fbm2_fast(uv + vec2(2.4, -1.7)));
-}
+float cloudDensitySun(vec2 uv) { return smoothstep(0.48, 0.78, fbm2_fast(uv + vec2(2.4, -1.7))); }
 float hgPhase(float cosTheta, float g) {
     float g2 = g * g;
     return (1.0 - g2) / max(12.56637 * pow(1.0 + g2 - 2.0 * g * cosTheta, 1.5), 1e-4);
 }
 
+void accumHexTap(MatRecord m, vec2 v, float w, vec2 uv, vec2 ddx, vec2 ddy,
+                 inout vec4 dS0, inout vec4 dS1, inout vec2 nAcc, inout float w2Sum) {
+    if (w <= 0.025) return;
+    vec3 h = fract(sin(vec3(dot(v, vec2(127.1, 311.7)), dot(v, vec2(269.5, 183.3)), dot(v, vec2(419.2, 371.9)))) * 43758.5453);
+    float a = (h.z - 0.5) * 1.40;
+    float ca = cos(a), sa = sin(a);
+    mat2 R = mat2(ca, -sa, sa, ca);
+    vec2 uvr = R * uv + h.xy;
+    vec4 t0 = textureGrad(sampler2D(texPool[nonuniformEXT(m.tex0Idx)], sampAniso), uvr, R * ddx, R * ddy);
+    vec4 t1 = textureGrad(sampler2D(texPool[nonuniformEXT(m.tex1Idx)], sampAniso), uvr, R * ddx, R * ddy);
+    dS0 += w * (t0 - m.latMean0); dS1 += w * (t1 - m.latMean1);
+    vec2 n = clamp(vec2(dot(m.M0[3], t0) + dot(m.M1[3], t1) + m.bias0.w,
+                        dot(m.M0[4], t0) + dot(m.M1[4], t1) + m.bias1.x), 0.0, 1.0) * 2.0 - 1.0;
+    nAcc += w * (transpose(R) * n);
+    w2Sum += w * w;
+}
+
 // Latent-space variance-preserving ROTATED hex-tiling (Heitz & Neyret 2018 directly in BC7 latent space!)
-// Per-cell random offset + organic rotation with exact rotated dFdx/dFdy AND exact per-tap inverse-rotated
-// tangent normals (R_k^T * nxy_k) keeps 16x hardware aniso and PBR lighting 100% physically exact while
-// destroying all periodic straight lines across 200 m!
 void decodeDirectBC7(uint matIdx, vec2 uv, bool useHex,
                      out vec3 albedo, out vec3 nrmTS, out float rough, out float ch6, out float ch7) {
     MatRecord m = mats[matIdx];
-    vec4 s0, s1;
-    vec2 nxy;
+    vec4 s0, s1; vec2 nxy;
     if (useHex) {
         const mat2 skew = mat2(1.0, 0.0, -0.57735027, 1.15470054);
         vec2 p = skew * (uv * 3.4641016);
-        vec2 vi = floor(p);
-        vec2 vf = fract(p);
-        vec2 v1, v2, v3;
+        vec2 vi = floor(p), vf = fract(p), v1, v2, v3;
         float w1, w2, w3;
         if (vf.x > vf.y) {
             v1 = vi; v2 = vi + vec2(1.0, 0.0); v3 = vi + vec2(1.0, 1.0);
@@ -163,68 +150,23 @@ void decodeDirectBC7(uint matIdx, vec2 uv, bool useHex,
             v1 = vi; v2 = vi + vec2(0.0, 1.0); v3 = vi + vec2(1.0, 1.0);
             w1 = 1.0 - vf.y; w2 = vf.y - vf.x; w3 = vf.x;
         }
-        // Power-sharpened sparse hex weights (Mikkelsen / Heitz-Neyret): keeps ripples & cracks crisp
-        // and skips ~60% of hex texture fetches where w_k < 0.025 with exact chain-rule normal unrotation!
         float p1 = w1 * w1; p1 = p1 * p1 * p1;
         float p2 = w2 * w2; p2 = p2 * p2 * p2;
         float p3 = w3 * w3; p3 = p3 * p3 * p3;
         float invSum = 1.0 / max(p1 + p2 + p3, 1e-6);
         w1 = p1 * invSum; w2 = p2 * invSum; w3 = p3 * invSum;
 
-        vec2 ddx = dFdx(uv);
-        vec2 ddy = dFdy(uv);
-        uint t0 = m.tex0Idx, t1 = m.tex1Idx;
-        vec4 m0 = m.latMean0, m1 = m.latMean1;
+        vec2 ddx = dFdx(uv), ddy = dFdy(uv);
         vec4 dS0 = vec4(0.0), dS1 = vec4(0.0);
         vec2 nAcc = vec2(0.0);
         float w2Sum = 0.0;
-
-        if (w1 > 0.025) {
-            vec3 h1 = fract(sin(vec3(dot(v1, vec2(127.1, 311.7)), dot(v1, vec2(269.5, 183.3)), dot(v1, vec2(419.2, 371.9)))) * 43758.5453);
-            float a1r = (h1.z - 0.5) * 1.40;
-            float c1a = cos(a1r), s1a = sin(a1r);
-            mat2 R1 = mat2(c1a, -s1a, s1a, c1a);
-            vec2 uv1 = R1 * uv + h1.xy;
-            vec4 a0 = textureGrad(sampler2D(texPool[nonuniformEXT(t0)], sampAniso), uv1, R1 * ddx, R1 * ddy);
-            vec4 a1 = textureGrad(sampler2D(texPool[nonuniformEXT(t1)], sampAniso), uv1, R1 * ddx, R1 * ddy);
-            dS0 += w1 * (a0 - m0); dS1 += w1 * (a1 - m1);
-            vec2 n1 = clamp(vec2(dot(m.M0[3], a0) + dot(m.M1[3], a1) + m.bias0.w,
-                                 dot(m.M0[4], a0) + dot(m.M1[4], a1) + m.bias1.x), 0.0, 1.0) * 2.0 - 1.0;
-            nAcc += w1 * (transpose(R1) * n1);
-            w2Sum += w1 * w1;
-        }
-        if (w2 > 0.025) {
-            vec3 h2 = fract(sin(vec3(dot(v2, vec2(127.1, 311.7)), dot(v2, vec2(269.5, 183.3)), dot(v2, vec2(419.2, 371.9)))) * 43758.5453);
-            float a2r = (h2.z - 0.5) * 1.40;
-            float c2a = cos(a2r), s2a = sin(a2r);
-            mat2 R2 = mat2(c2a, -s2a, s2a, c2a);
-            vec2 uv2 = R2 * uv + h2.xy;
-            vec4 b0 = textureGrad(sampler2D(texPool[nonuniformEXT(t0)], sampAniso), uv2, R2 * ddx, R2 * ddy);
-            vec4 b1 = textureGrad(sampler2D(texPool[nonuniformEXT(t1)], sampAniso), uv2, R2 * ddx, R2 * ddy);
-            dS0 += w2 * (b0 - m0); dS1 += w2 * (b1 - m1);
-            vec2 n2 = clamp(vec2(dot(m.M0[3], b0) + dot(m.M1[3], b1) + m.bias0.w,
-                                 dot(m.M0[4], b0) + dot(m.M1[4], b1) + m.bias1.x), 0.0, 1.0) * 2.0 - 1.0;
-            nAcc += w2 * (transpose(R2) * n2);
-            w2Sum += w2 * w2;
-        }
-        if (w3 > 0.025) {
-            vec3 h3 = fract(sin(vec3(dot(v3, vec2(127.1, 311.7)), dot(v3, vec2(269.5, 183.3)), dot(v3, vec2(419.2, 371.9)))) * 43758.5453);
-            float a3r = (h3.z - 0.5) * 1.40;
-            float c3a = cos(a3r), s3a = sin(a3r);
-            mat2 R3 = mat2(c3a, -s3a, s3a, c3a);
-            vec2 uv3 = R3 * uv + h3.xy;
-            vec4 c0t = textureGrad(sampler2D(texPool[nonuniformEXT(t0)], sampAniso), uv3, R3 * ddx, R3 * ddy);
-            vec4 c1t = textureGrad(sampler2D(texPool[nonuniformEXT(t1)], sampAniso), uv3, R3 * ddx, R3 * ddy);
-            dS0 += w3 * (c0t - m0); dS1 += w3 * (c1t - m1);
-            vec2 n3 = clamp(vec2(dot(m.M0[3], c0t) + dot(m.M1[3], c1t) + m.bias0.w,
-                                 dot(m.M0[4], c0t) + dot(m.M1[4], c1t) + m.bias1.x), 0.0, 1.0) * 2.0 - 1.0;
-            nAcc += w3 * (transpose(R3) * n3);
-            w2Sum += w3 * w3;
-        }
+        accumHexTap(m, v1, w1, uv, ddx, ddy, dS0, dS1, nAcc, w2Sum);
+        accumHexTap(m, v2, w2, uv, ddx, ddy, dS0, dS1, nAcc, w2Sum);
+        accumHexTap(m, v3, w3, uv, ddx, ddy, dS0, dS1, nAcc, w2Sum);
 
         float invL = inversesqrt(max(w2Sum, 1e-4));
-        s0  = clamp(m0 + dS0 * invL, 0.0, 1.0);
-        s1  = clamp(m1 + dS1 * invL, 0.0, 1.0);
+        s0  = clamp(m.latMean0 + dS0 * invL, 0.0, 1.0);
+        s1  = clamp(m.latMean1 + dS1 * invL, 0.0, 1.0);
         nxy = clamp(nAcc * invL, -0.98, 0.98);
     } else {
         s0 = texture(sampler2D(texPool[nonuniformEXT(m.tex0Idx)], sampAniso), uv);
@@ -489,33 +431,8 @@ vec3 blendRNM(vec3 nBase, vec3 nDet) {
     return normalize(t * dot(t, u) - u * t.z);
 }
 
-// 8-tap IGN-rotated Vogel-Disk PCF Directional Sun Shadow Sampling (hardware bilinear 2x2 per tap = 32 comparisons!)
-float sampleShadowPCF(vec3 worldPos, vec3 Ngeom, vec3 L) {
-    float ndl = max(dot(Ngeom, L), 0.0);
-    vec3 pBias = worldPos + Ngeom * (0.08 + 0.14 * (1.0 - ndl)) + L * 0.05;
-    vec4 sc = W.lightViewProj * vec4(pBias, 1.0);
-    vec3 proj = sc.xyz / sc.w;
-    vec2 uv = proj.xy * 0.5 + 0.5;
-    if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || proj.z <= 0.0 || proj.z >= 1.0)
-        return 1.0;
-
-    float rot = fract(52.9829189 * fract(0.06711056 * gl_FragCoord.x + 0.00583715 * gl_FragCoord.y)) * 6.2831853;
-    float cR = cos(rot), sR = sin(rot);
-    float radius = 2.6 / 2048.0;
-    float sum = 0.0;
-    for (int i = 0; i < 8; ++i) {
-        float r = sqrt((float(i) + 0.5) / 8.0) * radius;
-        float th = float(i) * 2.39996323;
-        vec2 off = vec2(cos(th), sin(th)) * r;
-        vec2 rOff = vec2(cR * off.x - sR * off.y, sR * off.x + cR * off.y);
-        sum += texture(shadowMap, vec3(uv + rOff, proj.z - 0.00045));
-    }
-    float edge = smoothstep(0.0, 0.06, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
-    return mix(1.0, sum * 0.125, edge);
-}
-
-// Fast 4-tap IGN-rotated PCF for high-overdraw grass blades & canopy foliage cards!
-float sampleShadowPCF4(vec3 worldPos, vec3 Ngeom, vec3 L) {
+// IGN-rotated Vogel-Disk PCF Directional Sun Shadow Sampling (taps=8 terrain/rock, taps=4 foliage/grass)
+float sampleShadowPCFN(vec3 worldPos, vec3 Ngeom, vec3 L, int taps, float radius) {
     float ndl = max(dot(Ngeom, L), 0.0);
     vec3 pBias = worldPos + Ngeom * (0.08 + 0.14 * (1.0 - ndl)) + L * 0.05;
     vec4 sc = W.lightViewProj * vec4(pBias, 1.0);
@@ -524,67 +441,48 @@ float sampleShadowPCF4(vec3 worldPos, vec3 Ngeom, vec3 L) {
     if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || proj.z <= 0.0 || proj.z >= 1.0)
         return 1.0;
     float rot = fract(52.9829189 * fract(0.06711056 * gl_FragCoord.x + 0.00583715 * gl_FragCoord.y)) * 6.2831853;
-    float cR = cos(rot), sR = sin(rot);
-    float radius = 2.2 / 2048.0;
-    float sum = 0.0;
-    for (int i = 0; i < 4; ++i) {
-        float r = sqrt((float(i) + 0.5) * 0.25) * radius;
+    float cR = cos(rot), sR = sin(rot), invN = 1.0 / float(taps), sum = 0.0;
+    for (int i = 0; i < taps; ++i) {
+        float r = sqrt((float(i) + 0.5) * invN) * radius;
         float th = float(i) * 2.39996323;
         vec2 off = vec2(cos(th), sin(th)) * r;
-        vec2 rOff = vec2(cR * off.x - sR * off.y, sR * off.x + cR * off.y);
-        sum += texture(shadowMap, vec3(uv + rOff, proj.z - 0.00045));
+        sum += texture(shadowMap, vec3(uv + vec2(cR * off.x - sR * off.y, sR * off.x + cR * off.y), proj.z - 0.00045));
     }
     float edge = smoothstep(0.0, 0.06, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
-    return mix(1.0, sum * 0.25, edge);
+    return mix(1.0, sum * invN, edge);
 }
+float sampleShadowPCF(vec3 worldPos, vec3 Ngeom, vec3 L)  { return sampleShadowPCFN(worldPos, Ngeom, L, 8, 2.6 / 2048.0); }
+float sampleShadowPCF4(vec3 worldPos, vec3 Ngeom, vec3 L) { return sampleShadowPCFN(worldPos, Ngeom, L, 4, 2.2 / 2048.0); }
 )GLSL";
 
 // -----------------------------------------------------------------------------
 // 0. Directional Sun Shadow Map Shaders (Opaque + Alpha-Cutout Botanical!)
 // -----------------------------------------------------------------------------
-inline const char* SHADER_UNIV_SHADOW_VERT = R"GLSL(
-#version 460
-layout(set = 0, binding = 0) uniform WorldUBO {
-    mat4 viewProj;
-    mat4 invViewProj;
-    mat4 lightViewProj;
-    vec4 camPos, sunDir, sunColor, skyZenith, skyHorizon, fogColor, liquidColor, ringParams, compDir, compColor, extraParams;
-} W;
+inline const std::string SHADER_UNIV_SHADOW_VERT = std::string("#version 460\n") + GLSL_WORLD_UBO + R"GLSL(
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec3 inNrm;
 layout(location = 2) in vec2 inUV;
 layout(location = 3) in vec4 inExtra;
-
 layout(location = 0) out vec2 vUV;
 layout(location = 1) out float vMatSlot;
 void main() {
-    vUV = inUV;
-    vMatSlot = inExtra.x;
-    // Translucent water/lava plane (mode 4) should not cast opaque shadows onto itself/shore
-    if (abs(inExtra.y - 4.0) < 0.25) {
-        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-        return;
-    }
+    vUV = inUV; vMatSlot = inExtra.x;
+    if (abs(inExtra.y - 4.0) < 0.25) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
     gl_Position = W.lightViewProj * vec4(inPos, 1.0);
 }
 )GLSL";
 
 inline std::string build_univ_shadow_cutout_frag() {
-    std::string s = "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\n";
-    s += GLSL_UNIV_SHARED_DECODE;
-    s += R"GLSL(
+    return std::string("#version 460\n#extension GL_EXT_nonuniform_qualifier : require\n") + GLSL_UNIV_SHARED_DECODE + R"GLSL(
 layout(location = 0) in vec2 vUV;
 layout(location = 1) in float vMatSlot;
 void main() {
-    uint mSlot = uint(max(0.0, round(vMatSlot)));
-    MatRecord m = mats[mSlot];
+    MatRecord m = mats[uint(max(0.0, round(vMatSlot)))];
     vec4 s0 = texture(sampler2D(texPool[nonuniformEXT(m.tex0Idx)], sampAniso), vUV);
     vec4 s1 = texture(sampler2D(texPool[nonuniformEXT(m.tex1Idx)], sampAniso), vUV);
-    float alphaC = clamp(dot(m.M0[6], s0) + dot(m.M1[6], s1) + m.bias1.z, 0.0, 1.0);
-    if (alphaC < 0.38) discard;
+    if (clamp(dot(m.M0[6], s0) + dot(m.M1[6], s1) + m.bias1.z, 0.0, 1.0) < 0.38) discard;
 }
 )GLSL";
-    return s;
 }
 
 // -----------------------------------------------------------------------------
@@ -601,49 +499,30 @@ void main() {
 )GLSL";
 
 inline std::string build_univ_sky_frag() {
-    std::string s = "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\n";
-    s += GLSL_UNIV_SHARED_DECODE;
-    s += R"GLSL(
+    return std::string("#version 460\n#extension GL_EXT_nonuniform_qualifier : require\n") + GLSL_UNIV_SHARED_DECODE + R"GLSL(
 layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 outColor;
 void main() {
-    vec4 ndc = vec4(vUV * 2.0 - 1.0, 1.0, 1.0);
-    vec4 wp = W.invViewProj * ndc;
-    vec3 rd = normalize(wp.xyz / wp.w - W.camPos.xyz);
-    vec3 col = evalSkyColor(rd, true);
-    outColor = vec4(col, 1.0);
+    vec4 wp = W.invViewProj * vec4(vUV * 2.0 - 1.0, 1.0, 1.0);
+    outColor = vec4(evalSkyColor(normalize(wp.xyz / wp.w - W.camPos.xyz), true), 1.0);
 }
 )GLSL";
-    return s;
 }
 
 // -----------------------------------------------------------------------------
 // 2. Unified Photorealistic World Geometry Shaders
 // -----------------------------------------------------------------------------
-inline const char* SHADER_UNIV_OBJ_VERT = R"GLSL(
-#version 460
-layout(set = 0, binding = 0) uniform WorldUBO {
-    mat4 viewProj;
-    mat4 invViewProj;
-    mat4 lightViewProj;
-    vec4 camPos, sunDir, sunColor, skyZenith, skyHorizon, fogColor, liquidColor, ringParams, compDir, compColor, extraParams;
-} W;
-
+inline const std::string SHADER_UNIV_OBJ_VERT = std::string("#version 460\n") + GLSL_WORLD_UBO + R"GLSL(
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec3 inNrm;
 layout(location = 2) in vec2 inUV;
 layout(location = 3) in vec4 inExtra;
-
 layout(location = 0) out vec3 vWorldPos;
 layout(location = 1) out vec3 vWorldNrm;
 layout(location = 2) out vec2 vUV;
 layout(location = 3) out vec4 vExtra;
-
 void main() {
-    vWorldPos = inPos;
-    vWorldNrm = inNrm;
-    vUV = inUV;
-    vExtra = inExtra;
+    vWorldPos = inPos; vWorldNrm = inNrm; vUV = inUV; vExtra = inExtra;
     gl_Position = W.viewProj * vec4(inPos, 1.0);
 }
 )GLSL";
@@ -663,9 +542,16 @@ layout(location = 0) out vec4 outColor;
 
 // Crisp height-based splat weight (rock ledges poke cleanly through snow, grass, moss & sand!)
 float heightBlend(float hA, float hB, float maskB) {
-    float a = (1.0 - maskB) + hA * 0.55;
-    float b = maskB + hB * 0.55;
-    return smoothstep(-0.085, 0.085, b - a);
+    return smoothstep(-0.085, 0.085, (maskB + hB * 0.55) - ((1.0 - maskB) + hA * 0.55));
+}
+vec3 perturbCotangent(vec3 Ngeom, vec3 wp, vec2 uv, vec3 nTS) {
+    vec3 dp1 = dFdx(wp), dp2 = dFdy(wp);
+    vec2 duv1 = dFdx(uv), duv2 = dFdy(uv);
+    vec3 dp2perp = cross(dp2, Ngeom), dp1perp = cross(Ngeom, dp1);
+    vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float invM = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-8);
+    return normalize(T * (nTS.x * invM) + B * (nTS.y * invM) + Ngeom * nTS.z);
 }
 
 #if !IS_CUTOUT_PASS
@@ -725,14 +611,7 @@ void main() {
     decodeDirectBC7(matSlot, vUV, false, albedo, nTS, rough, alphaC, ch7);
     if (alphaC < 0.36) discard;
     if (!gl_FrontFacing) Ngeom = -Ngeom;
-    vec3 dp1 = dFdx(vWorldPos), dp2 = dFdy(vWorldPos);
-    vec2 duv1 = dFdx(vUV), duv2 = dFdy(vUV);
-    vec3 dp2perp = cross(dp2, Ngeom);
-    vec3 dp1perp = cross(Ngeom, dp1);
-    vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
-    vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
-    float invM = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-8);
-    N = normalize(T * (nTS.x * invM) + B * (nTS.y * invM) + Ngeom * nTS.z);
+    N = perturbCotangent(Ngeom, vWorldPos, vUV, nTS);
     // Subtle organic spatial hue/luma variegation across canopy so no two leaf clusters ever look identical!
     float bioVar = vnoise_sky(vWorldPos.xz * 0.55 + vWorldPos.y * 0.35);
     albedo *= mix(vec3(0.86, 0.90, 0.84), vec3(1.14, 1.12, 0.98), bioVar);
@@ -1065,14 +944,7 @@ void main() {
         // Solid Bark, Stems, Sculptural Fluted Cacti, Agave, Grass Blades, Giant Fungal Caps
         vec3 nTS; float ch6, ch7;
         decodeDirectBC7(matSlot, vUV, false, albedo, nTS, rough, ch6, ch7);
-        vec3 dp1 = dFdx(vWorldPos), dp2 = dFdy(vWorldPos);
-        vec2 duv1 = dFdx(vUV), duv2 = dFdy(vUV);
-        vec3 dp2perp = cross(dp2, Ngeom);
-        vec3 dp1perp = cross(Ngeom, dp1);
-        vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
-        vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
-        float invM = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-8);
-        N = normalize(T * (nTS.x * invM) + B * (nTS.y * invM) + Ngeom * nTS.z);
+        N = perturbCotangent(Ngeom, vWorldPos, vUV, nTS);
         // Solid botanical organs (matSlot >= 6: 3D leaflets, ferns, bamboo, cacti, lotus, petals, caps)
         // receive organic chlorophyll/petal variegation, waxy cuticle sheen & backlit translucency SSS!
         if (matSlot >= 6u) {
@@ -1276,38 +1148,26 @@ void main() {
 // Wave 3D: Half-Res Depth-Buffer GTAO (Jimenez 2016) + 6-Step Screen-Space
 //          Sun Contact Shadows (Bend Studio / Days Gone) — ~0.6 ms @ 960x540!
 // -----------------------------------------------------------------------------
-inline const char* SHADER_UNIV_GTAO = R"GLSL(
+inline const std::string SHADER_UNIV_GTAO = std::string(R"GLSL(
 #version 460
 layout(local_size_x = 8, local_size_y = 8) in;
-
-layout(set = 0, binding = 0) uniform WorldUBO {
-    mat4 viewProj;
-    mat4 invViewProj;
-    mat4 lightViewProj;
-    vec4 camPos;
-    vec4 sunDir;
-    vec4 sunColor;
-    vec4 skyZenith;
-    vec4 skyHorizon;
-    vec4 fogColor;
-    vec4 liquidColor;
-    vec4 ringParams;
-    vec4 compDir;
-    vec4 compColor;
-    vec4 extraParams;
-    vec4 grassParams;
-    vec4 grassBaseCol;
-    vec4 grassTipCol;
-} W;
-
+)GLSL") + GLSL_WORLD_UBO + R"GLSL(
 layout(set = 0, binding = 1) uniform sampler2D texDepth;
 layout(set = 0, binding = 2, rg8) writeonly uniform image2D imgAO;
 layout(push_constant) uniform PC { int W_ao, H_ao; float aoRadius, csDist; } pc;
 
 vec3 reconstructWorld(vec2 uv, float depth) {
-    vec4 clip = vec4(uv * 2.0 - 1.0, depth, 1.0);
-    vec4 wp = W.invViewProj * clip;
+    vec4 wp = W.invViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
     return wp.xyz / max(abs(wp.w), 1e-6);
+}
+float gtaoHorizonStep(vec2 uv, vec2 off, vec3 P0, vec3 N, float worldRad) {
+    vec2 uvs = clamp(uv + off, vec2(0.002), vec2(0.998));
+    float d = texture(texDepth, uvs).r;
+    if (d >= 0.9999) return 0.0;
+    vec3 v = reconstructWorld(uvs, d) - P0;
+    float l = length(v);
+    if (l <= 0.02 || l >= worldRad * 1.8) return 0.0;
+    return max(dot(v / l, N) - 0.08, 0.0) * (1.0 - smoothstep(worldRad * 0.55, worldRad * 1.8, l));
 }
 
 void main() {
@@ -1316,26 +1176,17 @@ void main() {
 
     vec2 uv = (vec2(px) + 0.5) / vec2(pc.W_ao, pc.H_ao);
     float d0 = texture(texDepth, uv).r;
-    if (d0 >= 0.99992) {
-        imageStore(imgAO, px, vec4(1.0, 1.0, 0.0, 1.0));
-        return;
-    }
+    if (d0 >= 0.99992) { imageStore(imgAO, px, vec4(1.0, 1.0, 0.0, 1.0)); return; }
 
     vec3 P0 = reconstructWorld(uv, d0);
     vec3 V  = normalize(W.camPos.xyz - P0);
     float camDist = length(W.camPos.xyz - P0);
 
-    // Edge-preserving geometric normal from minimum-depth horizontal & vertical neighbor pair (zero halos!)
-    vec2 du = vec2(1.0 / float(pc.W_ao), 0.0);
-    vec2 dv = vec2(0.0, 1.0 / float(pc.H_ao));
-    float dR = texture(texDepth, uv + du).r;
-    float dL = texture(texDepth, uv - du).r;
-    float dU = texture(texDepth, uv + dv).r;
-    float dD = texture(texDepth, uv - dv).r;
-    vec3 dPdx = (abs(dR - d0) < abs(dL - d0)) ? (reconstructWorld(uv + du, dR) - P0)
-                                              : (P0 - reconstructWorld(uv - du, dL));
-    vec3 dPdy = (abs(dU - d0) < abs(dD - d0)) ? (reconstructWorld(uv + dv, dU) - P0)
-                                              : (P0 - reconstructWorld(uv - dv, dD));
+    vec2 du = vec2(1.0 / float(pc.W_ao), 0.0), dv = vec2(0.0, 1.0 / float(pc.H_ao));
+    float dR = texture(texDepth, uv + du).r, dL = texture(texDepth, uv - du).r;
+    float dU = texture(texDepth, uv + dv).r, dD = texture(texDepth, uv - dv).r;
+    vec3 dPdx = (abs(dR - d0) < abs(dL - d0)) ? (reconstructWorld(uv + du, dR) - P0) : (P0 - reconstructWorld(uv - du, dL));
+    vec3 dPdy = (abs(dU - d0) < abs(dD - d0)) ? (reconstructWorld(uv + dv, dU) - P0) : (P0 - reconstructWorld(uv - dv, dD));
     vec3 N = normalize(cross(dPdy, dPdx));
     if (dot(N, V) < 0.0) N = -N;
 
@@ -1343,48 +1194,25 @@ void main() {
     float ign = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * float(px.y)));
     float worldRad = pc.aoRadius * clamp(camDist * 0.045, 0.35, 3.2);
     float screenRad = clamp((worldRad / max(camDist, 1.2)) * 0.72, 0.006, 0.055);
-
     float occSum = 0.0;
     for (int s = 0; s < 2; ++s) {
         float ang = (float(s) + ign) * 1.5707963;
         vec2 dir = vec2(cos(ang), sin(ang)) * vec2(float(pc.H_ao) / float(pc.W_ao), 1.0);
         float maxSinP = 0.0, maxSinN = 0.0;
         for (int k = 1; k <= 3; ++k) {
-            float frac = (float(k) - 0.35 + 0.35 * ign) / 3.0;
-            vec2 off = dir * (screenRad * frac);
-            vec2 uvP = clamp(uv + off, vec2(0.002), vec2(0.998));
-            float dP = texture(texDepth, uvP).r;
-            if (dP < 0.9999) {
-                vec3 vP = reconstructWorld(uvP, dP) - P0;
-                float lP = length(vP);
-                if (lP > 0.02 && lP < worldRad * 1.8) {
-                    float falloff = 1.0 - smoothstep(worldRad * 0.55, worldRad * 1.8, lP);
-                    float sinH = max(dot(vP / lP, N) - 0.08, 0.0) * falloff;
-                    maxSinP = max(maxSinP, sinH);
-                }
-            }
-            vec2 uvN = clamp(uv - off, vec2(0.002), vec2(0.998));
-            float dN = texture(texDepth, uvN).r;
-            if (dN < 0.9999) {
-                vec3 vN = reconstructWorld(uvN, dN) - P0;
-                float lN = length(vN);
-                if (lN > 0.02 && lN < worldRad * 1.8) {
-                    float falloff = 1.0 - smoothstep(worldRad * 0.55, worldRad * 1.8, lN);
-                    float sinH = max(dot(vN / lN, N) - 0.08, 0.0) * falloff;
-                    maxSinN = max(maxSinN, sinH);
-                }
-            }
+            vec2 off = dir * (screenRad * (float(k) - 0.35 + 0.35 * ign) / 3.0);
+            maxSinP = max(maxSinP, gtaoHorizonStep(uv,  off, P0, N, worldRad));
+            maxSinN = max(maxSinN, gtaoHorizonStep(uv, -off, P0, N, worldRad));
         }
         occSum += 0.5 * (maxSinP * maxSinP + maxSinN * maxSinN);
     }
     float ao = clamp(1.0 - occSum * 0.62, 0.22, 1.0);
 
-    // 2. 6-Step Screen-Space Micro Sun Contact Shadows (crisp grounding under roots, rocks & tufts!)
+    // 2. 6-Step Screen-Space Micro Sun Contact Shadows
     float contactSh = 1.0;
     vec3 L = normalize(W.sunDir.xyz);
     if (L.y > 0.03 && camDist < 85.0 && dot(N, L) > 0.05) {
-        float maxStepD = pc.csDist * clamp(camDist * 0.035, 0.35, 2.2);
-        float occCS = 0.0;
+        float maxStepD = pc.csDist * clamp(camDist * 0.035, 0.35, 2.2), occCS = 0.0;
         for (int i = 1; i <= 6; ++i) {
             float t = (float(i) - 0.4 + 0.4 * ign) / 6.0;
             vec3 sp = P0 + L * (maxStepD * t);
@@ -1395,16 +1223,12 @@ void main() {
             if (suv.x < 0.002 || suv.x > 0.998 || suv.y < 0.002 || suv.y > 0.998) break;
             float sd = texture(texDepth, suv).r;
             if (sd < ndc.z - 0.00018) {
-                vec3 hitP = reconstructWorld(suv, sd);
-                float thick = length(sp - hitP);
-                if (thick > 0.03 && thick < maxStepD * 0.65) {
-                    occCS = max(occCS, 1.0 - t * 0.45);
-                }
+                float thick = length(sp - reconstructWorld(suv, sd));
+                if (thick > 0.03 && thick < maxStepD * 0.65) occCS = max(occCS, 1.0 - t * 0.45);
             }
         }
         contactSh = 1.0 - occCS * 0.72 * smoothstep(85.0, 18.0, camDist);
     }
-
     imageStore(imgAO, px, vec4(ao, contactSh, 0.0, 1.0));
 }
 )GLSL";
@@ -1499,44 +1323,13 @@ void main() {
 //   2. SHADER_UNIV_GRASS_VERT: Zero-VB 5-segment cubic Bezier tapered 3D blade + view-dependent thickening
 //   3. build_univ_grass_frag(): Seamless terrain root albedo/normal blend + PCF/horizon/cloud shadow + dual-lobe SSS
 // -----------------------------------------------------------------------------
-inline const char* SHADER_UNIV_GRASS_CULL = R"GLSL(
-#version 450
-layout(local_size_x = 16, local_size_y = 16) in;
+inline const char* GLSL_GRASS_STRUCT = "struct GrassBladeGPU { vec4 posHeight, nrmWidth, bladeVar; };\n";
 
-struct GrassBladeGPU {
-    vec4 posHeight; // xyz = world base pos, w = blade height
-    vec4 nrmWidth;  // xyz = terrain normal, w = base width
-    vec4 bladeVar;  // x = yaw, y = bendAmt, z = clumpVar, w = distFade
-};
-
-layout(set = 0, binding = 0) uniform WorldUBO {
-    mat4 viewProj;
-    mat4 invViewProj;
-    mat4 lightViewProj;
-    vec4 camPos;
-    vec4 sunDir;
-    vec4 sunColor;
-    vec4 skyZenith;
-    vec4 skyHorizon;
-    vec4 fogColor;
-    vec4 liquidColor;
-    vec4 ringParams;
-    vec4 compDir;
-    vec4 compColor;
-    vec4 extraParams;
-    vec4 grassParams;
-    vec4 grassBaseCol;
-    vec4 grassTipCol;
-} W;
-
+inline const std::string SHADER_UNIV_GRASS_CULL = std::string("#version 450\nlayout(local_size_x = 16, local_size_y = 16) in;\n")
+    + GLSL_GRASS_STRUCT + GLSL_WORLD_UBO + R"GLSL(
 layout(set = 0, binding = 1) uniform sampler2D terrainHeightMap;
 layout(set = 0, binding = 2, std430) writeonly buffer GrassOutBuf { GrassBladeGPU blades[]; };
-layout(set = 0, binding = 3, std430) buffer IndirectCmdBuf {
-    uint vertexCount;
-    uint instanceCount;
-    uint firstVertex;
-    uint firstInstance;
-} cmd;
+layout(set = 0, binding = 3, std430) buffer IndirectCmdBuf { uint vertexCount, instanceCount, firstVertex, firstInstance; } cmd;
 
 vec2 hash22g(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
@@ -1644,35 +1437,7 @@ void main() {
 }
 )GLSL";
 
-inline const char* SHADER_UNIV_GRASS_VERT = R"GLSL(
-#version 450
-
-struct GrassBladeGPU {
-    vec4 posHeight;
-    vec4 nrmWidth;
-    vec4 bladeVar;
-};
-
-layout(set = 0, binding = 0) uniform WorldUBO {
-    mat4 viewProj;
-    mat4 invViewProj;
-    mat4 lightViewProj;
-    vec4 camPos;
-    vec4 sunDir;
-    vec4 sunColor;
-    vec4 skyZenith;
-    vec4 skyHorizon;
-    vec4 fogColor;
-    vec4 liquidColor;
-    vec4 ringParams;
-    vec4 compDir;
-    vec4 compColor;
-    vec4 extraParams;
-    vec4 grassParams;
-    vec4 grassBaseCol;
-    vec4 grassTipCol;
-} W;
-
+inline const std::string SHADER_UNIV_GRASS_VERT = std::string("#version 450\n") + GLSL_GRASS_STRUCT + GLSL_WORLD_UBO + R"GLSL(
 layout(set = 0, binding = 6, std430) readonly buffer GrassInBuf { GrassBladeGPU blades[]; };
 
 layout(location = 0) out vec3 vWorldPos;

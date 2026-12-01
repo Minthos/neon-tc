@@ -78,6 +78,30 @@ struct MeshData {
         add_tri(cutout, a, b, c);
         add_tri(cutout, a, c, d);
     }
+    void add_grid_quads(uint32_t baseV, int gridN) {
+        uint32_t s = uint32_t(gridN + 1);
+        for (int iz = 0; iz < gridN; ++iz)
+            for (int ix = 0; ix < gridN; ++ix) {
+                uint32_t i00 = baseV + uint32_t(iz) * s + uint32_t(ix);
+                add_quad(false, i00, i00 + s, i00 + s + 1, i00 + 1);
+            }
+    }
+    void add_ring_quads(const std::vector<uint32_t>& ring, int segs, int sides) {
+        size_t st = size_t(sides + 1);
+        for (int i = 0; i < segs; ++i)
+            for (int s = 0; s < sides; ++s)
+                add_quad(false, ring[size_t(i) * st + s], ring[size_t(i + 1) * st + s],
+                         ring[size_t(i + 1) * st + s + 1], ring[size_t(i) * st + s + 1]);
+    }
+    void add_flat_quad(Vec3 p0, Vec3 p1, Vec3 p2, Vec3 p3, Vec3 n,
+                       float u0, float v0, float u1, float v1,
+                       float matSlot, float mode, float emiss, float ao0, float ao1) {
+        uint32_t a = add_vert(false, p0, n, u0, v0, matSlot, mode, emiss, ao0);
+        uint32_t b = add_vert(false, p1, n, u0, v1, matSlot, mode, emiss, ao1);
+        uint32_t c = add_vert(false, p2, n, u1, v1, matSlot, mode, emiss, ao1);
+        uint32_t d = add_vert(false, p3, n, u1, v0, matSlot, mode, emiss, ao0);
+        add_quad(false, a, b, c, d);
+    }
 };
 
 // =============================================================================
@@ -744,12 +768,7 @@ inline void build_terrain_mesh(MeshData& mesh, const PlanetGenome& p, float half
             mesh.add_vert(false, {x, y, z}, n, x * 0.08f, z * 0.08f, 0.0f, 0.0f, ridge01, curv);
         }
     }
-    for (int iz = 0; iz < gridN; ++iz) {
-        for (int ix = 0; ix < gridN; ++ix) {
-            uint32_t i00 = baseV + uint32_t(iz * stride + ix);
-            mesh.add_quad(false, i00, i00 + uint32_t(stride), i00 + uint32_t(stride) + 1, i00 + 1);
-        }
-    }
+    mesh.add_grid_quads(baseV, gridN);
 }
 
 inline void build_liquid_mesh(MeshData& mesh, const PlanetGenome& p, float halfExtent = 135.0f, int gridN = 56) {
@@ -765,13 +784,7 @@ inline void build_liquid_mesh(MeshData& mesh, const PlanetGenome& p, float halfE
                           0.0f, 4.0f, p.liquidEmissive, depth);
         }
     }
-    int stride = gridN + 1;
-    for (int iz = 0; iz < gridN; ++iz) {
-        for (int ix = 0; ix < gridN; ++ix) {
-            uint32_t i00 = baseV + uint32_t(iz * stride + ix);
-            mesh.add_quad(false, i00, i00 + uint32_t(stride), i00 + uint32_t(stride) + 1, i00 + 1);
-        }
-    }
+    mesh.add_grid_quads(baseV, gridN);
 }
 
 // =============================================================================
@@ -845,11 +858,7 @@ inline void build_mineral_boulder(MeshData& mesh, Vec3 center, float radius, int
             float u0 = float(s) / segs, u1 = float(s + 1) / segs, v0 = float(r) / rings, v1 = float(r + 1) / rings;
             float baseAO = std::clamp(0.48f + 0.52f * ((p00.y - (center.y - radius * sy)) / std::max(0.2f, 2.0f * radius * sy)), 0.42f, 1.0f);
             float ao = baseAO * (0.68f + 0.32f * std::clamp(fn.y * 0.5f + 0.5f, 0.0f, 1.0f));
-            uint32_t a = mesh.add_vert(false, p00, fn, u0, v0, float(matSlot), mode, 0.0f, ao);
-            uint32_t b = mesh.add_vert(false, p10, fn, u0, v1, float(matSlot), mode, 0.0f, ao);
-            uint32_t c = mesh.add_vert(false, p11, fn, u1, v1, float(matSlot), mode, 0.0f, ao);
-            uint32_t d = mesh.add_vert(false, p01, fn, u1, v0, float(matSlot), mode, 0.0f, ao);
-            mesh.add_quad(false, a, b, c, d);
+            mesh.add_flat_quad(p00, p10, p11, p01, fn, u0, v0, u1, v1, float(matSlot), mode, 0.0f, ao, ao);
         }
     }
 }
@@ -891,19 +900,11 @@ inline void build_basalt_column_cluster(MeshData& mesh, Vec3 center, float scale
             int j = (s + 1) % 6;
             Vec3 fn = norm3(cross3(top[s] - bot[s], bot[j] - bot[s]));
             if (dot3(fn, (bot[s] + bot[j]) * 0.5f - cBase) < 0.0f) fn = fn * -1.0f;
-            uint32_t a = mesh.add_vert(false, bot[s], fn, 0.0f, 0.0f, float(matSlot), 1.0f, 0.0f, 0.48f);
-            uint32_t b = mesh.add_vert(false, top[s], fn, 0.0f, 1.0f, float(matSlot), 1.0f, 0.0f, 0.92f);
-            uint32_t c = mesh.add_vert(false, top[j], fn, 1.0f, 1.0f, float(matSlot), 1.0f, 0.0f, 0.92f);
-            uint32_t d = mesh.add_vert(false, bot[j], fn, 1.0f, 0.0f, float(matSlot), 1.0f, 0.0f, 0.48f);
-            mesh.add_quad(false, a, b, c, d);
+            mesh.add_flat_quad(bot[s], top[s], top[j], bot[j], fn, 0.0f, 0.0f, 1.0f, 1.0f, float(matSlot), 1.0f, 0.0f, 0.48f, 0.92f);
 
             // Crisp beveled hexagonal rim + flat top cap
             Vec3 bn = norm3(fn * 0.65f + Vec3{0, 0.76f, 0});
-            uint32_t e = mesh.add_vert(false, top[s], bn, 0.0f, 0.0f, float(matSlot), 1.0f, 0.0f, 0.94f);
-            uint32_t f = mesh.add_vert(false, bev[s], bn, 0.0f, 0.2f, float(matSlot), 1.0f, 0.0f, 1.00f);
-            uint32_t g = mesh.add_vert(false, bev[j], bn, 1.0f, 0.2f, float(matSlot), 1.0f, 0.0f, 1.00f);
-            uint32_t k = mesh.add_vert(false, top[j], bn, 1.0f, 0.0f, float(matSlot), 1.0f, 0.0f, 0.94f);
-            mesh.add_quad(false, e, f, g, k);
+            mesh.add_flat_quad(top[s], bev[s], bev[j], top[j], bn, 0.0f, 0.0f, 1.0f, 0.2f, float(matSlot), 1.0f, 0.0f, 0.94f, 1.00f);
 
             uint32_t t0 = mesh.add_vert(false, bev[s], {0, 1, 0}, 0.2f, 0.2f, float(matSlot), 1.0f, 0.0f, 1.0f);
             uint32_t t1 = mesh.add_vert(false, capCtr, {0, 1, 0}, 0.5f, 0.5f, float(matSlot), 1.0f, 0.0f, 0.94f);
@@ -948,11 +949,7 @@ inline void build_sandstone_hoodoo(MeshData& mesh, Vec3 center, float height, fl
             Vec3 fn = norm3(cross3(p10 - p00, p01 - p00));
             if (dot3(fn, (p00 + p11) * 0.5f - Vec3{center.x, p00.y, center.z}) < 0.0f) fn = fn * -1.0f;
             float ao = std::clamp(0.55f + 0.45f * float(r) / float(rings), 0.48f, 1.0f);
-            uint32_t a = mesh.add_vert(false, p00, fn, 0.0f, 0.0f, float(matSlot), 1.0f, 0.0f, ao);
-            uint32_t b = mesh.add_vert(false, p10, fn, 0.0f, 1.0f, float(matSlot), 1.0f, 0.0f, ao);
-            uint32_t c = mesh.add_vert(false, p11, fn, 1.0f, 1.0f, float(matSlot), 1.0f, 0.0f, ao);
-            uint32_t d = mesh.add_vert(false, p01, fn, 1.0f, 0.0f, float(matSlot), 1.0f, 0.0f, ao);
-            mesh.add_quad(false, a, b, c, d);
+            mesh.add_flat_quad(p00, p10, p11, p01, fn, 0.0f, 0.0f, 1.0f, 1.0f, float(matSlot), 1.0f, 0.0f, ao, ao);
         }
     }
     Vec3 topCtr = {center.x, center.y - 0.40f + height, center.z};
@@ -991,15 +988,7 @@ inline void build_fallen_mossy_log(MeshData& mesh, Vec3 origin, float yaw, float
             ring[size_t(i * (sides + 1) + s)] = mesh.add_vert(false, wp, n, sf, t * length * 0.45f, float(barkSlot), 2.0f, 0.0f, ao);
         }
     }
-    for (int i = 0; i < segs; ++i) {
-        for (int s = 0; s < sides; ++s) {
-            uint32_t a = ring[size_t(i * (sides + 1) + s)];
-            uint32_t b = ring[size_t((i + 1) * (sides + 1) + s)];
-            uint32_t c = ring[size_t((i + 1) * (sides + 1) + s + 1)];
-            uint32_t d = ring[size_t(i * (sides + 1) + s + 1)];
-            mesh.add_quad(false, a, b, c, d);
-        }
-    }
+    mesh.add_ring_quads(ring, segs, sides);
 }
 
 // =============================================================================
@@ -1089,73 +1078,58 @@ inline void build_sdf_monument(MeshData& mesh, Vec3 center, float yaw, float sca
         // Low-frequency tectonic domain warp + chiseled planar cleavage + horizontal strata!
         float n0 = vnoise3_cpu(p * 0.20f, s32 + 11u) - 0.5f;
         float n1 = vnoise3_cpu(p * 0.45f, s32 + 23u) - 0.5f;
+        auto carveHole = [&](float dBase, float rx, float cy0, float ry, float k) {
+            float hx = p.x / rx, hy = (p.y - cy0) / ry;
+            return std::max(dBase, -(std::sqrt(hx * hx + hy * hy) - 1.0f) * k);
+        };
 
         if (kind == SDF_MON_SANDSTONE_ARCH) {
-            // Monument Valley / Delicate Arch: wide parabolic sandstone bridge + flared abutment legs + flat caprock!
             float archY = 8.4f - 0.080f * p.x * p.x;
             float archRad = 1.95f + 0.032f * p.x * p.x + 0.28f * n0;
             float dSpan = std::sqrt((p.y - archY) * (p.y - archY) + p.z * p.z * 0.72f) - archRad;
             float dLegL = std::sqrt((p.x + 7.4f) * (p.x + 7.4f) * 0.65f + p.z * p.z * 0.85f) - (2.85f - 0.14f * std::max(0.0f, p.y));
             float dLegR = std::sqrt((p.x - 7.4f) * (p.x - 7.4f) * 0.65f + p.z * p.z * 0.85f) - (2.65f - 0.14f * std::max(0.0f, p.y));
-            float dCap  = std::max(p.y - 10.4f, -p.y - 1.2f);
-            float dBase = std::max(smin_cpu(dSpan, smin_cpu(dLegL, dLegR, 2.0f), 2.2f), dCap);
-            float holeX = p.x / 5.4f, holeY = (p.y - 2.6f) / 4.2f;
-            dBase = std::max(dBase, -(std::sqrt(holeX * holeX + holeY * holeY) - 1.0f) * 4.4f);
-            // Crisp horizontal sandstone strata ledges + angular vertical joint cleavage
-            float strata = std::sin(p.y * 2.65f + n0 * 1.1f);
-            float ledge  = (strata + 0.32f * std::sin(p.y * 5.3f)) * 0.34f;
-            float crag   = (0.36f - worley_f2_f1_3d({p.x * 0.26f, p.y * 0.14f, p.z * 0.26f}, s32 + 41u)) * 0.56f;
+            float dBase = carveHole(std::max(smin_cpu(dSpan, smin_cpu(dLegL, dLegR, 2.0f), 2.2f), std::max(p.y - 10.4f, -p.y - 1.2f)), 5.4f, 2.6f, 4.2f, 4.4f);
+            float ledge = (std::sin(p.y * 2.65f + n0 * 1.1f) + 0.32f * std::sin(p.y * 5.3f)) * 0.34f;
+            float crag  = (0.36f - worley_f2_f1_3d({p.x * 0.26f, p.y * 0.14f, p.z * 0.26f}, s32 + 41u)) * 0.56f;
             return dBase - ledge + crag + n1 * 0.24f;
         } else if (kind == SDF_MON_KARST_BRIDGE) {
-            // Dramatic undercut Guilin / Xeno limestone karst arch with organic vaulted cave & terraced crown!
             float archY = 8.8f - 0.075f * p.x * p.x + 0.6f * n0;
             float dSpan = std::sqrt((p.y - archY) * (p.y - archY) * 0.85f + p.z * p.z * 0.62f) - (2.25f + 0.024f * p.x * p.x);
             float dLegL = std::sqrt((p.x + 7.2f) * (p.x + 7.2f) * 0.55f + p.z * p.z * 0.72f) - (3.05f - 0.10f * p.y);
             float dLegR = std::sqrt((p.x - 7.0f) * (p.x - 7.0f) * 0.55f + p.z * p.z * 0.72f) - (2.85f - 0.10f * p.y);
-            float dBase = std::max(smin_cpu(dSpan, smin_cpu(dLegL, dLegR, 2.4f), 2.3f), p.y - 11.2f);
-            float holeX = p.x / 4.9f, holeY = (p.y - 2.4f) / 4.4f;
-            dBase = std::max(dBase, -(std::sqrt(holeX * holeX + holeY * holeY) - 1.0f) * 4.2f);
+            float dBase = carveHole(std::max(smin_cpu(dSpan, smin_cpu(dLegL, dLegR, 2.4f), 2.3f), p.y - 11.2f), 4.9f, 2.4f, 4.4f, 4.2f);
             float flutes = std::sin(p.x * 1.5f + p.z * 1.2f + n0 * 2.0f) * 0.24f;
             float crag   = (0.35f - worley_f2_f1_3d({p.x * 0.24f, p.y * 0.36f, p.z * 0.24f}, s32 + 53u)) * 0.52f;
             return dBase + flutes + crag + n1 * 0.26f;
         } else if (kind == SDF_MON_BASALT_ARCH) {
-            // Chiseled angular volcanic basalt lava-tube arch with crisp flat cliff cleavage planes!
             float archY = 7.8f - 0.084f * p.x * p.x;
-            // Boxier angular arch profile (p-norm 3.0) instead of blobby round sausage!
             float dy = std::fabs(p.y - archY), dz = std::fabs(p.z * 0.80f);
             float dSpan = std::pow(dy * dy * dy + dz * dz * dz, 1.0f / 3.0f) - (1.88f + 0.025f * p.x * p.x);
-            float dLegL = std::max(std::fabs(p.x + 6.9f) * 0.78f, std::fabs(p.z) * 0.92f) - (2.35f - 0.10f * std::max(0.0f, p.y));
-            float dLegR = std::max(std::fabs(p.x - 6.9f) * 0.78f, std::fabs(p.z) * 0.92f) - (2.35f - 0.10f * std::max(0.0f, p.y));
-            float dBase = std::max(smin_cpu(dSpan, smin_cpu(dLegL, dLegR, 1.2f), 1.4f), p.y - 9.8f);
-            float holeX = p.x / 5.0f, holeY = (p.y - 2.2f) / 4.0f;
-            dBase = std::max(dBase, -(std::sqrt(holeX * holeX + holeY * holeY) - 1.0f) * 4.2f);
-            // Crisp vertical basalt columnar flutes + terraced angular cleavage!
+            float legW  = 2.35f - 0.10f * std::max(0.0f, p.y);
+            float dLegL = std::max(std::fabs(p.x + 6.9f) * 0.78f, std::fabs(p.z) * 0.92f) - legW;
+            float dLegR = std::max(std::fabs(p.x - 6.9f) * 0.78f, std::fabs(p.z) * 0.92f) - legW;
+            float dBase = carveHole(std::max(smin_cpu(dSpan, smin_cpu(dLegL, dLegR, 1.2f), 1.4f), p.y - 9.8f), 5.0f, 2.2f, 4.0f, 4.2f);
             float colFlute = std::sin(p.x * 2.8f + std::sin(p.z * 2.4f)) * 0.18f;
             float crag = (0.38f - worley_f2_f1_3d({p.x * 0.30f, p.y * 0.16f, p.z * 0.30f}, s32 + 71u)) * 0.54f;
             return dBase + colFlute + crag + n1 * 0.18f;
         } else if (kind == SDF_MON_ICE_ARCH) {
-            // Razor-sharp chiseled crystalline glacier ice arch with faceted oblique cleavage planes!
             float archY = 8.4f - 0.084f * p.x * p.x;
-            // Diamond/prismatic faceted cross-section (L1+L2 blend) for sharp crystalline serac ridges!
-            float dy = std::fabs(p.y - archY), dz = std::fabs(p.z * 1.15f);
-            float dSpan = (0.55f * (dy + dz) + 0.45f * std::sqrt(dy * dy + dz * dz)) - (1.72f + 0.022f * p.x * p.x);
-            float dLegL = (0.55f * (std::fabs(p.x + 7.0f) * 0.80f + std::fabs(p.z)) + 0.45f * std::sqrt((p.x + 7.0f)*(p.x + 7.0f)*0.64f + p.z*p.z)) - (2.35f - 0.12f * std::max(0.0f, p.y));
-            float dLegR = (0.55f * (std::fabs(p.x - 7.0f) * 0.80f + std::fabs(p.z)) + 0.45f * std::sqrt((p.x - 7.0f)*(p.x - 7.0f)*0.64f + p.z*p.z)) - (2.35f - 0.12f * std::max(0.0f, p.y));
-            float dBase = std::max(smin_cpu(dSpan, smin_cpu(dLegL, dLegR, 1.0f), 1.1f), p.y - 10.6f);
-            float holeX = p.x / 5.2f, holeY = (p.y - 2.4f) / 4.3f;
-            dBase = std::max(dBase, -(std::sqrt(holeX * holeX + holeY * holeY) - 1.0f) * 4.4f);
-            // Sharp planar glacial fracture bevels (no blobby Worley lumps!)
+            auto oct = [](float a, float b) { return 0.55f * (a + b) + 0.45f * std::sqrt(a * a + b * b); };
+            float dSpan = oct(std::fabs(p.y - archY), std::fabs(p.z * 1.15f)) - (1.72f + 0.022f * p.x * p.x);
+            float legW  = 2.35f - 0.12f * std::max(0.0f, p.y);
+            float dLegL = oct(std::fabs(p.x + 7.0f) * 0.80f, std::fabs(p.z)) - legW;
+            float dLegR = oct(std::fabs(p.x - 7.0f) * 0.80f, std::fabs(p.z)) - legW;
+            float dBase = carveHole(std::max(smin_cpu(dSpan, smin_cpu(dLegL, dLegR, 1.0f), 1.1f), p.y - 10.6f), 5.2f, 2.4f, 4.3f, 4.4f);
             float bevel1 = std::fabs(p.x * 0.35f + p.y * 0.72f - p.z * 0.40f - 4.2f) * 0.08f;
             float sharp  = (0.36f - worley_f2_f1_3d({p.x * 0.24f, p.y * 0.22f, p.z * 0.24f}, s32 + 89u)) * 0.48f;
             return dBase + sharp - bevel1;
         } else {
-            // SDF_MON_STRATA_OUTCROP: Houdini-style stratified Voronoi-fractured overhanging cliff boulder!
             float leanX = p.x - 0.28f * std::max(0.0f, p.y);
             float dEll = std::sqrt((leanX / 2.55f) * (leanX / 2.55f) + ((p.y - 1.1f) / 2.25f) * ((p.y - 1.1f) / 2.25f) + (p.z / 2.20f) * (p.z / 2.20f)) - 1.0f;
-            float dBase = dEll * 2.1f;
             float strata = std::sin(p.y * 3.6f + n0 * 1.3f) * 0.24f;
             float crag = (0.40f - worley_f2_f1_3d({p.x * 0.52f, p.y * 0.30f, p.z * 0.52f}, s32 + 97u)) * 0.58f;
-            return dBase - strata + crag + n1 * 0.18f;
+            return dEll * 2.1f - strata + crag + n1 * 0.18f;
         }
     };
 
@@ -1263,46 +1237,24 @@ inline void build_sdf_monument(MeshData& mesh, Vec3 center, float yaw, float sca
     }
 
     // 3. Emit exact outward-oriented Dual Quads across all interior sign-changing X, Y, Z grid edges
+    auto emitDual = [&](bool neg0, bool neg1, int32_t v0, int32_t v1, int32_t v2, int32_t v3) {
+        if (neg0 == neg1 || v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return;
+        if (neg0) mesh.add_quad(false, uint32_t(v0), uint32_t(v1), uint32_t(v2), uint32_t(v3));
+        else      mesh.add_quad(false, uint32_t(v0), uint32_t(v3), uint32_t(v2), uint32_t(v1));
+    };
     for (int z = 1; z < czN; ++z) {
         for (int y = 1; y < cyN; ++y) {
             for (int x = 1; x < cxN; ++x) {
-                float d0 = field[gIdx(x, y, z)];
-                // +X edge
-                float dX = field[gIdx(x + 1, y, z)];
-                if ((d0 < 0.0f) != (dX < 0.0f)) {
-                    int32_t v0 = cellVert[cIdx(x, y - 1, z - 1)];
-                    int32_t v1 = cellVert[cIdx(x, y,     z - 1)];
-                    int32_t v2 = cellVert[cIdx(x, y,     z    )];
-                    int32_t v3 = cellVert[cIdx(x, y - 1, z    )];
-                    if (v0 >= 0 && v1 >= 0 && v2 >= 0 && v3 >= 0) {
-                        if (d0 < 0.0f) mesh.add_quad(false, uint32_t(v0), uint32_t(v1), uint32_t(v2), uint32_t(v3));
-                        else           mesh.add_quad(false, uint32_t(v0), uint32_t(v3), uint32_t(v2), uint32_t(v1));
-                    }
-                }
-                // +Y edge
-                float dY = field[gIdx(x, y + 1, z)];
-                if ((d0 < 0.0f) != (dY < 0.0f)) {
-                    int32_t v0 = cellVert[cIdx(x - 1, y, z - 1)];
-                    int32_t v1 = cellVert[cIdx(x - 1, y, z    )];
-                    int32_t v2 = cellVert[cIdx(x,     y, z    )];
-                    int32_t v3 = cellVert[cIdx(x,     y, z - 1)];
-                    if (v0 >= 0 && v1 >= 0 && v2 >= 0 && v3 >= 0) {
-                        if (d0 < 0.0f) mesh.add_quad(false, uint32_t(v0), uint32_t(v1), uint32_t(v2), uint32_t(v3));
-                        else           mesh.add_quad(false, uint32_t(v0), uint32_t(v3), uint32_t(v2), uint32_t(v1));
-                    }
-                }
-                // +Z edge
-                float dZ = field[gIdx(x, y, z + 1)];
-                if ((d0 < 0.0f) != (dZ < 0.0f)) {
-                    int32_t v0 = cellVert[cIdx(x - 1, y - 1, z)];
-                    int32_t v1 = cellVert[cIdx(x,     y - 1, z)];
-                    int32_t v2 = cellVert[cIdx(x,     y,     z)];
-                    int32_t v3 = cellVert[cIdx(x - 1, y,     z)];
-                    if (v0 >= 0 && v1 >= 0 && v2 >= 0 && v3 >= 0) {
-                        if (d0 < 0.0f) mesh.add_quad(false, uint32_t(v0), uint32_t(v1), uint32_t(v2), uint32_t(v3));
-                        else           mesh.add_quad(false, uint32_t(v0), uint32_t(v3), uint32_t(v2), uint32_t(v1));
-                    }
-                }
+                bool n0 = field[gIdx(x, y, z)] < 0.0f;
+                emitDual(n0, field[gIdx(x + 1, y, z)] < 0.0f,
+                         cellVert[cIdx(x, y - 1, z - 1)], cellVert[cIdx(x, y, z - 1)],
+                         cellVert[cIdx(x, y, z)],         cellVert[cIdx(x, y - 1, z)]);
+                emitDual(n0, field[gIdx(x, y + 1, z)] < 0.0f,
+                         cellVert[cIdx(x - 1, y, z - 1)], cellVert[cIdx(x - 1, y, z)],
+                         cellVert[cIdx(x, y, z)],         cellVert[cIdx(x, y, z - 1)]);
+                emitDual(n0, field[gIdx(x, y, z + 1)] < 0.0f,
+                         cellVert[cIdx(x - 1, y - 1, z)], cellVert[cIdx(x, y - 1, z)],
+                         cellVert[cIdx(x, y, z)],         cellVert[cIdx(x - 1, y, z)]);
             }
         }
     }
@@ -1360,11 +1312,7 @@ inline void emit_morpho_organ(MeshData& mesh, const MorphoStage& st,
             int j = (i + 1) % sides;
             Vec3 fn = norm3(cross3(top[i] - bot[i], bot[j] - bot[i]));
             if (dot3(fn, (bot[i] + bot[j]) * 0.5f - origin) < 0.0f) fn = fn * -1.0f;
-            uint32_t a = mesh.add_vert(false, bot[i], fn, 0.3f, 0.1f, float(st.matSlot), 5.0f, emiss, 0.85f);
-            uint32_t b = mesh.add_vert(false, top[i], fn, 0.3f, 0.8f, float(st.matSlot), 5.0f, emiss, 1.0f);
-            uint32_t c = mesh.add_vert(false, top[j], fn, 0.7f, 0.8f, float(st.matSlot), 5.0f, emiss, 1.0f);
-            uint32_t d = mesh.add_vert(false, bot[j], fn, 0.7f, 0.1f, float(st.matSlot), 5.0f, emiss, 0.85f);
-            mesh.add_quad(false, a, b, c, d);
+            mesh.add_flat_quad(bot[i], top[i], top[j], bot[j], fn, 0.3f, 0.1f, 0.7f, 0.8f, float(st.matSlot), 5.0f, emiss, 0.85f, 1.0f);
             Vec3 pn = norm3(cross3(pApex - top[i], top[j] - top[i]));
             if (dot3(pn, fwd) < 0.0f) pn = pn * -1.0f;
             uint32_t e = mesh.add_vert(false, top[i], pn, 0.3f, 0.8f, float(st.matSlot), 5.0f, emiss, 1.0f);
@@ -1584,15 +1532,7 @@ inline void emit_morpho_organ(MeshData& mesh, const MorphoStage& st,
         }
     }
 
-    for (int i = 0; i < segs; ++i) {
-        for (int s = 0; s < sides; ++s) {
-            uint32_t a = ringIdx[i * (sides + 1) + s];
-            uint32_t b = ringIdx[(i + 1) * (sides + 1) + s];
-            uint32_t c = ringIdx[(i + 1) * (sides + 1) + s + 1];
-            uint32_t d = ringIdx[i * (sides + 1) + s + 1];
-            mesh.add_quad(false, a, b, c, d);
-        }
-    }
+    mesh.add_ring_quads(ringIdx, segs, sides);
     // Cap closed tips on solid organs (cacti, cones, cattails, lanterns, cladodes)
     if (!isBell && R1 > 0.008f) {
         Vec3 tipP = pts[segs] + dirs[segs] * (R1 * 0.55f);
@@ -1894,15 +1834,7 @@ inline void emit_space_colonized_skeleton(MeshData& mesh, const MorphoStage& st,
                     mesh.add_vert(false, wp, wn, sf, uvV, float(st.matSlot), 2.0f, 0.0f, ao);
             }
         }
-        for (int i = 0; i < nPts - 1; ++i) {
-            for (int s = 0; s < sides; ++s) {
-                uint32_t a = ringIdx[size_t(i) * size_t(sides + 1) + size_t(s)];
-                uint32_t b = ringIdx[size_t(i + 1) * size_t(sides + 1) + size_t(s)];
-                uint32_t c = ringIdx[size_t(i + 1) * size_t(sides + 1) + size_t(s + 1)];
-                uint32_t d = ringIdx[size_t(i) * size_t(sides + 1) + size_t(s + 1)];
-                mesh.add_quad(false, a, b, c, d);
-            }
-        }
+        mesh.add_ring_quads(ringIdx, nPts - 1, sides);
         if (exportSpine && sp.pts.size() >= 2u) outSpines.push_back(std::move(sp));
     };
 
@@ -1948,15 +1880,7 @@ inline void emit_space_colonized_skeleton(MeshData& mesh, const MorphoStage& st,
                         mesh.add_vert(false, wp, wn, sf, t * 2.0f, float(st.matSlot), 2.0f, 0.0f, 0.52f + 0.28f * (1.0f - t));
                 }
             }
-            for (int k = 0; k < rSegs; ++k) {
-                for (int s = 0; s < rSides; ++s) {
-                    mesh.add_quad(false,
-                                  rRing[size_t(k) * size_t(rSides + 1) + size_t(s)],
-                                  rRing[size_t(k + 1) * size_t(rSides + 1) + size_t(s)],
-                                  rRing[size_t(k + 1) * size_t(rSides + 1) + size_t(s + 1)],
-                                  rRing[size_t(k) * size_t(rSides + 1) + size_t(s + 1)]);
-                }
-            }
+            mesh.add_ring_quads(rRing, rSegs, rSides);
         }
     }
 }
@@ -2090,64 +2014,35 @@ inline void build_morpho_organism(MeshData& mesh, const BotanyDNA& dna, Vec3 wor
     }
 
     // Wave 2: Volumetric Canopy Shape Normals & Interior Depth AO (GDC Ghost of Tsushima / SpeedTree)!
-    // Replaces flat leaf-card lighting with lush, sunlit 3D billowing crown shading + shaded interior mass.
-    Vec3 cSum{0.0f, 0.0f, 0.0f};
-    float minY = 1e9f, maxY = -1e9f;
-    size_t cCount = 0;
-    for (size_t i = cutStart; i < mesh.cutoutVerts.size(); ++i) {
-        const auto& v = mesh.cutoutVerts[i];
+    auto forCanopy = [&](auto&& fn) {
+        for (size_t i = cutStart; i < mesh.cutoutVerts.size(); ++i) fn(mesh.cutoutVerts[i], 0.66f);
+        for (size_t i = opqStart; i < mesh.opaqueVerts.size(); ++i)
+            if (mesh.opaqueVerts[i].extra[0] >= 5.5f && mesh.opaqueVerts[i].extra[1] < 4.5f)
+                fn(mesh.opaqueVerts[i], 0.34f);
+    };
+    Vec3 cSum{0, 0, 0}; float minY = 1e9f, maxY = -1e9f; size_t cCount = 0;
+    forCanopy([&](UnivVert& v, float) {
         cSum = cSum + Vec3{v.pos[0], v.pos[1], v.pos[2]};
-        minY = std::min(minY, v.pos[1]);
-        maxY = std::max(maxY, v.pos[1]);
-        ++cCount;
-    }
-    for (size_t i = opqStart; i < mesh.opaqueVerts.size(); ++i) {
-        const auto& v = mesh.opaqueVerts[i];
-        if (v.extra[0] >= 5.5f && v.extra[1] < 4.5f) { // Solid foliage/frond/petal organs (skip bark & crystals)
-            cSum = cSum + Vec3{v.pos[0], v.pos[1], v.pos[2]};
-            minY = std::min(minY, v.pos[1]);
-            maxY = std::max(maxY, v.pos[1]);
-            ++cCount;
-        }
-    }
+        minY = std::min(minY, v.pos[1]); maxY = std::max(maxY, v.pos[1]); ++cCount;
+    });
     if (cCount >= 16) {
         Vec3 center = cSum * (1.0f / float(cCount));
         float maxR2 = 0.0f;
-        for (size_t i = cutStart; i < mesh.cutoutVerts.size(); ++i) {
-            const auto& v = mesh.cutoutVerts[i];
+        forCanopy([&](UnivVert& v, float) {
             Vec3 d = Vec3{v.pos[0], v.pos[1], v.pos[2]} - center;
             maxR2 = std::max(maxR2, dot3(d, d));
-        }
-        for (size_t i = opqStart; i < mesh.opaqueVerts.size(); ++i) {
-            const auto& v = mesh.opaqueVerts[i];
-            if (v.extra[0] >= 5.5f && v.extra[1] < 4.5f) {
-                Vec3 d = Vec3{v.pos[0], v.pos[1], v.pos[2]} - center;
-                maxR2 = std::max(maxR2, dot3(d, d));
-            }
-        }
-        float crownRad = std::sqrt(maxR2);
-        float ySpan = std::max(0.35f, maxY - minY);
+        });
+        float crownRad = std::sqrt(maxR2), ySpan = std::max(0.35f, maxY - minY);
         if (crownRad > 0.45f) {
             Vec3 nCenter = center - Vec3{0.0f, crownRad * 0.28f, 0.0f};
-            auto applyCrown = [&](UnivVert& v, float sphereBlend) {
-                Vec3 vp{v.pos[0], v.pos[1], v.pos[2]};
-                Vec3 vn{v.nrm[0], v.nrm[1], v.nrm[2]};
-                Vec3 nSph = norm3(vp - nCenter);
-                Vec3 nOut = norm3(vn * (1.0f - sphereBlend) + nSph * sphereBlend);
+            forCanopy([&](UnivVert& v, float sphereBlend) {
+                Vec3 vp{v.pos[0], v.pos[1], v.pos[2]}, vn{v.nrm[0], v.nrm[1], v.nrm[2]};
+                Vec3 nOut = norm3(vn * (1.0f - sphereBlend) + norm3(vp - nCenter) * sphereBlend);
                 v.nrm[0] = nOut.x; v.nrm[1] = nOut.y; v.nrm[2] = nOut.z;
-                float shellFrac  = std::clamp(len3(vp - center) / crownRad, 0.0f, 1.0f);
+                float shellFrac = std::clamp(len3(vp - center) / crownRad, 0.0f, 1.0f);
                 float heightFrac = std::clamp((vp.y - minY) / ySpan, 0.0f, 1.0f);
-                float depthAO = 0.50f + 0.50f * (0.55f * shellFrac + 0.45f * heightFrac);
-                v.extra[3] = std::clamp(v.extra[3] * depthAO, 0.30f, 1.0f);
-            };
-            for (size_t i = cutStart; i < mesh.cutoutVerts.size(); ++i) {
-                applyCrown(mesh.cutoutVerts[i], 0.66f);
-            }
-            for (size_t i = opqStart; i < mesh.opaqueVerts.size(); ++i) {
-                if (mesh.opaqueVerts[i].extra[0] >= 5.5f && mesh.opaqueVerts[i].extra[1] < 4.5f) {
-                    applyCrown(mesh.opaqueVerts[i], 0.34f);
-                }
-            }
+                v.extra[3] = std::clamp(v.extra[3] * (0.50f + 0.50f * (0.55f * shellFrac + 0.45f * heightFrac)), 0.30f, 1.0f);
+            });
         }
     }
 }

@@ -415,102 +415,70 @@ void main() {
 // mode=1: 1x MSAA / coherent interior pass (skips 0xFFFFFFFFu edge sentinel)
 // mode=2: compacted indirect 4x MSAA edge pass (local_size_x=64, 100% dense warps!)
 // ---------------------------------------------------------------------------
-inline std::string build_shader_lru_discover(int msaa = 1) {
-    std::string hdr = (msaa == 2)
-        ? "#version 460\nlayout(local_size_x = 64) in;\n"
-        : "#version 460\nlayout(local_size_x = 16, local_size_y = 16) in;\n";
-    std::string visDecl = (msaa == 1)
-        ? "layout(set = 0, binding = 0, r32ui) readonly uniform uimage2D imgVis;\n"
-        : "layout(set = 0, binding = 0) uniform usampler2DMS texVisMS;\n"
-          "layout(std430, set = 0, binding = 11) readonly buffer EdgeMeta { uint indX, indY, indZ, edgeCount; };\n"
-          "layout(std430, set = 0, binding = 12) readonly buffer EdgePixels { uint edgePixels[]; };\n"
-          "layout(std430, set = 0, binding = 13) readonly buffer TriSurfBuf { uint triSurf[]; };\n";
-    std::string mainBody = (msaa != 1) ? (std::string(GLSL_MSAA4_SURFACE_MERGE) + R"GLSL(
-void processVisSample(uint vis, vec2 screenPos) {
-    if (vis == 0u) return;
-    uint triId = vis - 1u;
-    uint matId = triMat[triId];
-    uint mw = metas[matId].width;
-    uint mh = metas[matId].height;
-    if (mw <= 64u && mh <= 64u) return;
-
-    SceneVertex v0 = verts[indices[triId * 3u + 0u]];
-    SceneVertex v1 = verts[indices[triId * 3u + 1u]];
-    SceneVertex v2 = verts[indices[triId * 3u + 2u]];
-    VisSample vs = reconstructVis(triId, screenPos, fu, v0, v1, v2);
-
-    vec2 texSz = vec2(mw, mh);
-    float lx = length(vs.dUVdx * texSz);
-    float ly = length(vs.dUVdy * texSz);
-    float majorL = max(lx, ly);
-    float minorL = max(min(lx, ly), majorL * 0.125);
-    float lod = max(0.0, log2(max(minorL, 1.0)));
-    if (lod >= 3.0) return;
-
-    int mip0 = int(floor(lod));
-    float frac = lod - float(mip0);
-    vec2 uvW = fract(vs.uv);
-
-    if (frac <= 0.90 && mip0 < 3) touchAndRequestChain(matId, uvW, mip0);
-    if (frac >= 0.10 && (mip0 + 1) < 3) touchAndRequestChain(matId, uvW, mip0 + 1);
+inline std::string scene_vis_hdr(int msaa, bool nonUniform = true) {
+    return std::string("#version 460\n") + (nonUniform ? "#extension GL_EXT_nonuniform_qualifier : require\n" : "")
+         + (msaa == 2 ? "layout(local_size_x = 64) in;\n" : "layout(local_size_x = 16, local_size_y = 16) in;\n");
 }
 
+inline std::string scene_vis_decl(int msaa, int edgeBindBase) {
+    if (msaa == 1) return "layout(set = 0, binding = 0, r32ui) readonly uniform uimage2D imgVis;\n";
+    return "layout(set = 0, binding = 0) uniform usampler2DMS texVisMS;\n"
+           "layout(std430, set = 0, binding = " + std::to_string(edgeBindBase)     + ") readonly buffer EdgeMeta { uint indX, indY, indZ, edgeCount; };\n"
+           "layout(std430, set = 0, binding = " + std::to_string(edgeBindBase + 1) + ") readonly buffer EdgePixels { uint edgePixels[]; };\n"
+           "layout(std430, set = 0, binding = " + std::to_string(edgeBindBase + 2) + ") readonly buffer TriSurfBuf { uint triSurf[]; };\n";
+}
+
+inline std::string scene_shade_main(int msaa, const char* evalFn) {
+    if (msaa != 1)
+        return std::string(GLSL_MSAA4_SURFACE_MERGE) + R"GLSL(
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= edgeCount) return;
     uint packed = edgePixels[idx];
     ivec2 px = ivec2(int(packed & 0xFFFFu), int(packed >> 16u));
-
-    uint uIds[4];
-    vec2 uOff[4];
-    float uW[4];
+    uint uIds[4]; vec2 uOff[4]; float uW[4];
     int nU = gatherMsaa4Surfaces(px, uIds, uOff, uW);
+    vec3 hdrSum = vec3(0.0);
     for (int k = 0; k < nU; ++k) {
-        processVisSample(uIds[k], vec2(px) + 0.5 + uOff[k]);
+        uint id = uIds[k];
+        hdrSum += ((id == 0u) ? evalSkyLinear(px, fu) : )GLSL" + evalFn + R"GLSL((id - 1u, vec2(px) + 0.5 + uOff[k])) * uW[k];
     }
+    imageStore(imgOut, px, vec4(tonemapACES(hdrSum), 1.0));
+}
+)GLSL";
+    return std::string(R"GLSL(
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= fu.screenW || px.y >= fu.screenH) return;
+    uint vis = imageLoad(imgVis, px).r;
+    if (vis == 0xFFFFFFFFu) return;
+    if (vis == 0u) { imageStore(imgOut, px, vec4(evalSky(px, fu), 1.0)); return; }
+    imageStore(imgOut, px, vec4(tonemapACES()GLSL") + evalFn + R"GLSL((vis - 1u, vec2(px) + 0.5)), 1.0));
+}
+)GLSL";
+}
+
+inline std::string build_shader_lru_discover(int msaa = 1) {
+    std::string mainBody = (msaa != 1) ? (std::string(GLSL_MSAA4_SURFACE_MERGE) + R"GLSL(
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= edgeCount) return;
+    uint packed = edgePixels[idx];
+    ivec2 px = ivec2(int(packed & 0xFFFFu), int(packed >> 16u));
+    uint uIds[4]; vec2 uOff[4]; float uW[4];
+    int nU = gatherMsaa4Surfaces(px, uIds, uOff, uW);
+    for (int k = 0; k < nU; ++k) processVisSample(uIds[k], vec2(px) + 0.5 + uOff[k]);
 }
 )GLSL") : std::string(R"GLSL(
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= fu.screenW || px.y >= fu.screenH) return;
-
     uint vis = imageLoad(imgVis, px).r;
     if (vis == 0u || vis == 0xFFFFFFFFu) return;
-
-    uint triId = vis - 1u;
-    uint matId = triMat[triId];
-    uint mw = metas[matId].width;
-    uint mh = metas[matId].height;
-    if (mw <= 64u && mh <= 64u) return; // tiny solid-color material -> always uses base mip
-
-    SceneVertex v0 = verts[indices[triId * 3u + 0u]];
-    SceneVertex v1 = verts[indices[triId * 3u + 1u]];
-    SceneVertex v2 = verts[indices[triId * 3u + 2u]];
-    VisSample vs = reconstructVis(triId, vec2(px) + 0.5, fu, v0, v1, v2);
-
-    vec2 texSz = vec2(mw, mh);
-    float lx = length(vs.dUVdx * texSz);
-    float ly = length(vs.dUVdy * texSz);
-    // Anisotropic LOD matching hardware textureGrad (minor axis, capped at 8x aniso to match 4px border)
-    float majorL = max(lx, ly);
-    float minorL = max(min(lx, ly), majorL * 0.125);
-    float lod = max(0.0, log2(max(minorL, 1.0)));
-    if (lod >= 3.0) return;
-
-    int mip0 = int(floor(lod));
-    float frac = lod - float(mip0);
-    vec2 uvW = fract(vs.uv);
-
-    if (frac <= 0.90 && mip0 < 3) {
-        touchAndRequestChain(matId, uvW, mip0);
-    }
-    if (frac >= 0.10 && (mip0 + 1) < 3) {
-        touchAndRequestChain(matId, uvW, mip0 + 1);
-    }
+    processVisSample(vis, vec2(px) + 0.5);
 }
 )GLSL");
-    return hdr
-        + GLSL_VIS_COMMON + GLSL_JTC8_META + "\n" + visDecl + R"GLSL(
+    return scene_vis_hdr(msaa, false) + GLSL_VIS_COMMON + GLSL_JTC8_META + "\n" + scene_vis_decl(msaa, 11) + R"GLSL(
 layout(std430, set = 0, binding = 1) readonly buffer VertBuf { SceneVertex verts[]; };
 layout(std430, set = 0, binding = 2) readonly buffer IdxBuf  { uint indices[]; };
 layout(std430, set = 0, binding = 3) readonly buffer TriMatBuf { uint triMat[]; };
@@ -524,25 +492,34 @@ layout(std430, set = 0, binding = 9) buffer MissCounts    { uint missCount[4]; }
 layout(std430, set = 0, binding = 10) writeonly buffer MissQueues { uint missQueue[]; };
 
 void touchAndRequestChain(uint matId, vec2 uvW, int startMip) {
-    // Touch target mip; only walk parent chain if the child is currently NOT resident (needed for closed-loop decode!)
     for (int L = startMip; L <= 2; ++L) {
-        uint tilesX = metas[matId].tilesX[L];
-        uint tilesY = metas[matId].tilesY[L];
+        uint tilesX = metas[matId].tilesX[L], tilesY = metas[matId].tilesY[L];
         uint tx = min(uint(uvW.x * float(tilesX)), tilesX - 1u);
         uint ty = min(uint(uvW.y * float(tilesY)), tilesY - 1u);
         uint vtile = metas[matId].vtileOffset[L] + ty * tilesX + tx;
         vtileLastUsed[vtile] = fu.frameIdx;
-        if (pageTable[vtile] != 0xFFFFFFFFu) {
-            // Already resident! No need to pin parent mips in the LRU cache.
-            break;
-        }
+        if (pageTable[vtile] != 0xFFFFFFFFu) break;
         if (atomicCompSwap(vtileQueued[vtile], 0u, 1u) == 0u) {
             uint idx = atomicAdd(missCount[L], 1u);
-            if (idx < fu.maxMissPerMip) {
-                missQueue[uint(L) * fu.maxMissPerMip + idx] = vtile;
-            }
+            if (idx < fu.maxMissPerMip) missQueue[uint(L) * fu.maxMissPerMip + idx] = vtile;
         }
     }
+}
+
+void processVisSample(uint vis, vec2 screenPos) {
+    if (vis == 0u) return;
+    uint triId = vis - 1u, matId = triMat[triId];
+    uint mw = metas[matId].width, mh = metas[matId].height;
+    if (mw <= 64u && mh <= 64u) return;
+    VisSample vs = reconstructVis(triId, screenPos, fu, verts[indices[triId*3u]], verts[indices[triId*3u+1u]], verts[indices[triId*3u+2u]]);
+    vec2 texSz = vec2(mw, mh);
+    float lx = length(vs.dUVdx * texSz), ly = length(vs.dUVdy * texSz);
+    float majorL = max(lx, ly), minorL = max(min(lx, ly), majorL * 0.125);
+    float lod = max(0.0, log2(max(minorL, 1.0)));
+    if (lod >= 3.0) return;
+    int mip0 = int(floor(lod)); float frac = lod - float(mip0); vec2 uvW = fract(vs.uv);
+    if (frac <= 0.90 && mip0 < 3) touchAndRequestChain(matId, uvW, mip0);
+    if (frac >= 0.10 && (mip0 + 1) < 3) touchAndRequestChain(matId, uvW, mip0 + 1);
 }
 )GLSL" + mainBody;
 }
@@ -1053,53 +1030,8 @@ vec3 evalSky(ivec2 px, FrameUniforms fu) {
 // Supports 1x and 4x MSAA (exact centroid-weighted linear HDR resolve on edge pixels!)
 // ---------------------------------------------------------------------------
 inline std::string build_shader_shade_jtc8_lru(int msaa = 1) {
-    std::string hdr = (msaa == 2)
-        ? "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\nlayout(local_size_x = 64) in;\n"
-        : "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\nlayout(local_size_x = 16, local_size_y = 16) in;\n";
-    std::string visDecl = (msaa == 1)
-        ? "layout(set = 0, binding = 0, r32ui) readonly uniform uimage2D imgVis;\n"
-        : "layout(set = 0, binding = 0) uniform usampler2DMS texVisMS;\n"
-          "layout(std430, set = 0, binding = 13) readonly buffer EdgeMeta { uint indX, indY, indZ, edgeCount; };\n"
-          "layout(std430, set = 0, binding = 14) readonly buffer EdgePixels { uint edgePixels[]; };\n"
-          "layout(std430, set = 0, binding = 15) readonly buffer TriSurfBuf { uint triSurf[]; };\n";
-    std::string mainBody = (msaa != 1) ? (std::string(GLSL_MSAA4_SURFACE_MERGE) + R"GLSL(
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= edgeCount) return;
-    uint packed = edgePixels[idx];
-    ivec2 px = ivec2(int(packed & 0xFFFFu), int(packed >> 16u));
-
-    uint uIds[4];
-    vec2 uOff[4];
-    float uW[4];
-    int nU = gatherMsaa4Surfaces(px, uIds, uOff, uW);
-
-    vec3 hdrSum = vec3(0.0);
-    for (int k = 0; k < nU; ++k) {
-        uint id = uIds[k];
-        vec3 lin = (id == 0u) ? evalSkyLinear(px, fu) : evalJtcTriLinear(id - 1u, vec2(px) + 0.5 + uOff[k]);
-        hdrSum += lin * uW[k];
-    }
-    imageStore(imgOut, px, vec4(tonemapACES(hdrSum), 1.0));
-}
-)GLSL") : std::string(R"GLSL(
-void main() {
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    if (px.x >= fu.screenW || px.y >= fu.screenH) return;
-
-    uint vis = imageLoad(imgVis, px).r;
-    if (vis == 0xFFFFFFFFu) return;
-    if (vis == 0u) {
-        imageStore(imgOut, px, vec4(evalSky(px, fu), 1.0));
-        return;
-    }
-    vec3 lin = evalJtcTriLinear(vis - 1u, vec2(px) + 0.5);
-    imageStore(imgOut, px, vec4(tonemapACES(lin), 1.0));
-}
-)GLSL");
-
-    return hdr
-        + GLSL_VIS_COMMON + GLSL_JTC8_META + GLSL_PBR_SHADE_COMMON + "\n" + visDecl + R"GLSL(
+    return scene_vis_hdr(msaa) + GLSL_VIS_COMMON + GLSL_JTC8_META + GLSL_PBR_SHADE_COMMON + "\n"
+         + scene_vis_decl(msaa, 13) + R"GLSL(
 layout(std430, set = 0, binding = 1) readonly buffer VertBuf { SceneVertex verts[]; };
 layout(std430, set = 0, binding = 2) readonly buffer IdxBuf  { uint indices[]; };
 layout(std430, set = 0, binding = 3) readonly buffer TriMatBuf { uint triMat[]; };
@@ -1117,29 +1049,20 @@ layout(set = 0, binding = 12) uniform sampler2D texBase1[];
 void sampleLruMip(uint matId, uint mw, uint mh, vec2 uvW, vec2 rawUv, vec2 dUVdx, vec2 dUVdy, int wantMip, out vec4 u0, out vec4 u1) {
     if (!(mw <= 64u && mh <= 64u)) {
         for (int L = wantMip; L < 3; ++L) {
-            uint tilesX = metas[matId].tilesX[L];
-            uint tilesY = metas[matId].tilesY[L];
+            uint tilesX = metas[matId].tilesX[L], tilesY = metas[matId].tilesY[L];
             uint tx = min(uint(uvW.x * float(tilesX)), tilesX - 1u);
             uint ty = min(uint(uvW.y * float(tilesY)), tilesY - 1u);
-            uint vtile = metas[matId].vtileOffset[L] + ty * tilesX + tx;
-            uint slot = pageTable[vtile];
+            uint slot = pageTable[metas[matId].vtileOffset[L] + ty * tilesX + tx];
             if (slot != 0xFFFFFFFFu) {
-                uint sx = slot & 127u;
-                uint sy = slot >> 7u;
+                uint sx = slot & 127u, sy = slot >> 7u;
                 vec2 mipSz = vec2(max(1u, mw >> uint(L)), max(1u, mh >> uint(L)));
                 vec2 localPx = uvW * mipSz - vec2(float(tx * 32u), float(ty * 32u));
                 vec2 atlasUv = (vec2(float(sx * 40u + 4u), float(sy * 40u + 4u)) + localPx) / vec2(5120.0, 2560.0);
-
-                // Clamp gradient length to <= 4.0 texels so hardware 8x aniso stays strictly inside the 4px tile border!
-                vec2 dPx = dUVdx * mipSz;
-                vec2 dPy = dUVdy * mipSz;
+                vec2 dPx = dUVdx * mipSz, dPy = dUVdy * mipSz;
                 float maxG = max(length(dPx), length(dPy));
                 float gScale = (maxG > 4.0) ? (4.0 / maxG) : 1.0;
-                vec2 gradX = (dPx * gScale) / vec2(5120.0, 2560.0);
-                vec2 gradY = (dPy * gScale) / vec2(5120.0, 2560.0);
-
-                u0 = textureGrad(texLru0, atlasUv, gradX, gradY);
-                u1 = textureGrad(texLru1, atlasUv, gradX, gradY);
+                u0 = textureGrad(texLru0, atlasUv, (dPx * gScale) / vec2(5120.0, 2560.0), (dPy * gScale) / vec2(5120.0, 2560.0));
+                u1 = textureGrad(texLru1, atlasUv, (dPx * gScale) / vec2(5120.0, 2560.0), (dPy * gScale) / vec2(5120.0, 2560.0));
                 return;
             }
         }
@@ -1150,20 +1073,14 @@ void sampleLruMip(uint matId, uint mw, uint mh, vec2 uvW, vec2 rawUv, vec2 dUVdx
 }
 
 vec3 evalJtcTriLinear(uint triId, vec2 screenPos) {
-    uint matId = triMat[triId];
-    uint mw = metas[matId].width;
-    uint mh = metas[matId].height;
-
+    uint matId = triMat[triId], mw = metas[matId].width, mh = metas[matId].height;
     SceneVertex v0 = verts[indices[triId * 3u + 0u]];
     SceneVertex v1 = verts[indices[triId * 3u + 1u]];
     SceneVertex v2 = verts[indices[triId * 3u + 2u]];
     VisSample vs = reconstructVis(triId, screenPos, fu, v0, v1, v2);
-
     vec2 texSz = vec2(mw, mh);
-    float lx = length(vs.dUVdx * texSz);
-    float ly = length(vs.dUVdy * texSz);
-    float majorL = max(lx, ly);
-    float minorL = max(min(lx, ly), majorL * 0.125);
+    float lx = length(vs.dUVdx * texSz), ly = length(vs.dUVdy * texSz);
+    float majorL = max(lx, ly), minorL = max(min(lx, ly), majorL * 0.125);
     float lod = max(0.0, log2(max(minorL, 1.0)));
 
     vec4 u0, u1;
@@ -1172,183 +1089,54 @@ vec3 evalJtcTriLinear(uint triId, vec2 screenPos) {
         u0 = textureGrad(texBase0[nonuniformEXT(bIdx)], vs.uv, vs.dUVdx, vs.dUVdy);
         u1 = textureGrad(texBase1[nonuniformEXT(bIdx)], vs.uv, vs.dUVdx, vs.dUVdy);
     } else {
-        int mip0 = int(floor(lod));
-        float frac = lod - float(mip0);
-        vec2 uvW = fract(vs.uv);
-        if (frac < 0.10) {
-            sampleLruMip(matId, mw, mh, uvW, vs.uv, vs.dUVdx, vs.dUVdy, mip0, u0, u1);
-        } else if (frac > 0.90) {
-            sampleLruMip(matId, mw, mh, uvW, vs.uv, vs.dUVdx, vs.dUVdy, mip0 + 1, u0, u1);
-        } else {
+        int mip0 = int(floor(lod)); float frac = lod - float(mip0); vec2 uvW = fract(vs.uv);
+        if (frac < 0.10) sampleLruMip(matId, mw, mh, uvW, vs.uv, vs.dUVdx, vs.dUVdy, mip0, u0, u1);
+        else if (frac > 0.90) sampleLruMip(matId, mw, mh, uvW, vs.uv, vs.dUVdx, vs.dUVdy, mip0 + 1, u0, u1);
+        else {
             vec4 a0, a1, b0, b1;
             sampleLruMip(matId, mw, mh, uvW, vs.uv, vs.dUVdx, vs.dUVdy, mip0, a0, a1);
             sampleLruMip(matId, mw, mh, uvW, vs.uv, vs.dUVdx, vs.dUVdy, mip0 + 1, b0, b1);
-            u0 = mix(a0, b0, frac);
-            u1 = mix(a1, b1, frac);
+            u0 = mix(a0, b0, frac); u1 = mix(a1, b1, frac);
         }
     }
-
     vec4 lat0 = mix(metas[matId].latMinLo, metas[matId].latMaxLo, u0);
     vec4 lat1 = mix(metas[matId].latMinHi, metas[matId].latMaxHi, u1);
-
-    vec4 pbrLo = vec4(
-        dot(metas[matId].invLo[0], lat0) + dot(metas[matId].invHi[0], lat1),
-        dot(metas[matId].invLo[1], lat0) + dot(metas[matId].invHi[1], lat1),
-        dot(metas[matId].invLo[2], lat0) + dot(metas[matId].invHi[2], lat1),
-        dot(metas[matId].invLo[3], lat0) + dot(metas[matId].invHi[3], lat1)
-    ) * metas[matId].invWeightLo + metas[matId].meanLo;
-
-    vec4 pbrHi = vec4(
-        dot(metas[matId].invLo[4], lat0) + dot(metas[matId].invHi[4], lat1),
-        dot(metas[matId].invLo[5], lat0) + dot(metas[matId].invHi[5], lat1),
-        dot(metas[matId].invLo[6], lat0) + dot(metas[matId].invHi[6], lat1),
-        dot(metas[matId].invLo[7], lat0) + dot(metas[matId].invHi[7], lat1)
-    ) * metas[matId].invWeightHi + metas[matId].meanHi;
-
+    #define JROW(R) (dot(metas[matId].invLo[R], lat0) + dot(metas[matId].invHi[R], lat1))
+    vec4 pbrLo = vec4(JROW(0), JROW(1), JROW(2), JROW(3)) * metas[matId].invWeightLo + metas[matId].meanLo;
+    vec4 pbrHi = vec4(JROW(4), JROW(5), JROW(6), JROW(7)) * metas[matId].invWeightHi + metas[matId].meanHi;
     return shadeScenePBRLinear(pbrLo.rgb, vec2(pbrLo.a, pbrHi.r), pbrHi.g, pbrHi.b, 1.0, vs, fu, texShadow);
 }
-)GLSL" + mainBody;
+)GLSL" + scene_shade_main(msaa, "evalJtcTriLinear");
 }
 
-// ---------------------------------------------------------------------------
-// 7. Compute Pass 2B: 1920x1080 Deferred Material Shade (HW Uncompressed & HW BCn/BC7)
-// Exact same Visibility Buffer + Shadow Map + GGX shader (1x and 4x MSAA!)
-// ---------------------------------------------------------------------------
 inline std::string build_shader_shade_hw_pbr(int msaa = 1) {
-    std::string hdr = (msaa == 2)
-        ? "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\nlayout(local_size_x = 64) in;\n"
-        : "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\nlayout(local_size_x = 16, local_size_y = 16) in;\n";
-    std::string visDecl = (msaa == 1)
-        ? "layout(set = 0, binding = 0, r32ui) readonly uniform uimage2D imgVis;\n"
-        : "layout(set = 0, binding = 0) uniform usampler2DMS texVisMS;\n"
-          "layout(std430, set = 0, binding = 10) readonly buffer EdgeMeta { uint indX, indY, indZ, edgeCount; };\n"
-          "layout(std430, set = 0, binding = 11) readonly buffer EdgePixels { uint edgePixels[]; };\n"
-          "layout(std430, set = 0, binding = 12) readonly buffer TriSurfBuf { uint triSurf[]; };\n";
-    std::string mainBody = (msaa != 1) ? (std::string(GLSL_MSAA4_SURFACE_MERGE) + R"GLSL(
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= edgeCount) return;
-    uint packed = edgePixels[idx];
-    ivec2 px = ivec2(int(packed & 0xFFFFu), int(packed >> 16u));
-
-    uint uIds[4];
-    vec2 uOff[4];
-    float uW[4];
-    int nU = gatherMsaa4Surfaces(px, uIds, uOff, uW);
-
-    vec3 hdrSum = vec3(0.0);
-    for (int k = 0; k < nU; ++k) {
-        uint id = uIds[k];
-        vec3 lin = (id == 0u) ? evalSkyLinear(px, fu) : evalHwTriLinear(id - 1u, vec2(px) + 0.5 + uOff[k]);
-        hdrSum += lin * uW[k];
-    }
-    imageStore(imgOut, px, vec4(tonemapACES(hdrSum), 1.0));
-}
-)GLSL") : std::string(R"GLSL(
-void main() {
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    if (px.x >= fu.screenW || px.y >= fu.screenH) return;
-
-    uint vis = imageLoad(imgVis, px).r;
-    if (vis == 0xFFFFFFFFu) return;
-    if (vis == 0u) {
-        imageStore(imgOut, px, vec4(evalSky(px, fu), 1.0));
-        return;
-    }
-    vec3 lin = evalHwTriLinear(vis - 1u, vec2(px) + 0.5);
-    imageStore(imgOut, px, vec4(tonemapACES(lin), 1.0));
-}
-)GLSL");
-
-    return hdr
-        + GLSL_VIS_COMMON + GLSL_PBR_SHADE_COMMON + "\n" + visDecl + R"GLSL(
+    return scene_vis_hdr(msaa) + GLSL_VIS_COMMON + GLSL_PBR_SHADE_COMMON + "\n"
+         + scene_vis_decl(msaa, 10) + R"GLSL(
 layout(std430, set = 0, binding = 1) readonly buffer VertBuf { SceneVertex verts[]; };
 layout(std430, set = 0, binding = 2) readonly buffer IdxBuf  { uint indices[]; };
 layout(std430, set = 0, binding = 3) readonly buffer TriMatBuf { uint triMat[]; };
 layout(std140, set = 0, binding = 4) uniform FrameU { FrameUniforms fu; };
 layout(set = 0, binding = 5) uniform sampler2DShadow texShadow;
 layout(set = 0, binding = 6, rgba8) writeonly uniform image2D imgOut;
-
 layout(set = 0, binding = 7) uniform sampler2D texAlbedo[];
 layout(set = 0, binding = 8) uniform sampler2D texNormal[];
 layout(set = 0, binding = 9) uniform sampler2D texOrm[];
 
 vec3 evalHwTriLinear(uint triId, vec2 screenPos) {
     uint matId = triMat[triId];
-    SceneVertex v0 = verts[indices[triId * 3u + 0u]];
-    SceneVertex v1 = verts[indices[triId * 3u + 1u]];
-    SceneVertex v2 = verts[indices[triId * 3u + 2u]];
-    VisSample vs = reconstructVis(triId, screenPos, fu, v0, v1, v2);
-
+    VisSample vs = reconstructVis(triId, screenPos, fu, verts[indices[triId*3u]], verts[indices[triId*3u+1u]], verts[indices[triId*3u+2u]]);
     vec3 albSrgb = textureGrad(texAlbedo[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy).rgb;
     vec2 nrm01   = textureGrad(texNormal[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy).rg;
     vec3 orm     = textureGrad(texOrm[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy).rgb;
-    vec2 nxy = nrm01 * 2.0 - 1.0;
-    return shadeScenePBRLinear(albSrgb, nxy, orm.g, orm.b, 1.0, vs, fu, texShadow);
+    return shadeScenePBRLinear(albSrgb, nrm01 * 2.0 - 1.0, orm.g, orm.b, 1.0, vs, fu, texShadow);
 }
-)GLSL" + mainBody;
+)GLSL" + scene_shade_main(msaa, "evalHwTriLinear");
 }
 
-// ---------------------------------------------------------------------------
-// 7b. JTC-Direct-BC7 Zero-Cache 2-Tap Linear KLT Shader (1x and 4x MSAA!)
-//     ONLY 2 bindless BC7 textureGrad calls + 14 dot4 FMAs, ZERO LRU cache!
-// ---------------------------------------------------------------------------
 inline std::string build_shader_shade_direct_bc7(int msaa = 1) {
-    std::string hdr = (msaa == 2)
-        ? "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\nlayout(local_size_x = 64) in;\n"
-        : "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\nlayout(local_size_x = 16, local_size_y = 16) in;\n";
-    std::string visDecl = (msaa == 1)
-        ? "layout(set = 0, binding = 0, r32ui) readonly uniform uimage2D imgVis;\n"
-        : "layout(set = 0, binding = 0) uniform usampler2DMS texVisMS;\n"
-          "layout(std430, set = 0, binding = 10) readonly buffer EdgeMeta { uint indX, indY, indZ, edgeCount; };\n"
-          "layout(std430, set = 0, binding = 11) readonly buffer EdgePixels { uint edgePixels[]; };\n"
-          "layout(std430, set = 0, binding = 12) readonly buffer TriSurfBuf { uint triSurf[]; };\n";
-    std::string mainBody = (msaa != 1) ? (std::string(GLSL_MSAA4_SURFACE_MERGE) + R"GLSL(
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= edgeCount) return;
-    uint packed = edgePixels[idx];
-    ivec2 px = ivec2(int(packed & 0xFFFFu), int(packed >> 16u));
-
-    uint uIds[4];
-    vec2 uOff[4];
-    float uW[4];
-    int nU = gatherMsaa4Surfaces(px, uIds, uOff, uW);
-
-    vec3 hdrSum = vec3(0.0);
-    for (int k = 0; k < nU; ++k) {
-        uint id = uIds[k];
-        vec3 lin = (id == 0u) ? evalSkyLinear(px, fu) : evalDirectBC7TriLinear(id - 1u, vec2(px) + 0.5 + uOff[k]);
-        hdrSum += lin * uW[k];
-    }
-    imageStore(imgOut, px, vec4(tonemapACES(hdrSum), 1.0));
-}
-)GLSL") : std::string(R"GLSL(
-void main() {
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    if (px.x >= fu.screenW || px.y >= fu.screenH) return;
-
-    uint vis = imageLoad(imgVis, px).r;
-    if (vis == 0xFFFFFFFFu) return;
-    if (vis == 0u) {
-        imageStore(imgOut, px, vec4(evalSky(px, fu), 1.0));
-        return;
-    }
-    vec3 lin = evalDirectBC7TriLinear(vis - 1u, vec2(px) + 0.5);
-    imageStore(imgOut, px, vec4(tonemapACES(lin), 1.0));
-}
-)GLSL");
-
-    return hdr
-        + GLSL_VIS_COMMON + GLSL_PBR_SHADE_COMMON + "\n" + visDecl + R"GLSL(
-struct DirectBC7Mat {
-    vec4 M0[8];
-    vec4 M1[8];
-    vec4 biasLo;
-    vec4 biasHi;
-    uvec4 meta; // meta.x != 0 => Plane 1 is constant (skip texPlane1 fetch!)
-};
-
+    return scene_vis_hdr(msaa) + GLSL_VIS_COMMON + GLSL_PBR_SHADE_COMMON + "\n"
+         + scene_vis_decl(msaa, 10) + R"GLSL(
+struct DirectBC7Mat { vec4 M0[8]; vec4 M1[8]; vec4 biasLo; vec4 biasHi; uvec4 meta; };
 layout(std430, set = 0, binding = 1) readonly buffer VertBuf { SceneVertex verts[]; };
 layout(std430, set = 0, binding = 2) readonly buffer IdxBuf  { uint indices[]; };
 layout(std430, set = 0, binding = 3) readonly buffer TriMatBuf { uint triMat[]; };
@@ -1361,84 +1149,22 @@ layout(set = 0, binding = 9) uniform sampler2D texPlane1[];
 
 vec3 evalDirectBC7TriLinear(uint triId, vec2 screenPos) {
     uint matId = triMat[triId];
-    SceneVertex v0 = verts[indices[triId * 3u + 0u]];
-    SceneVertex v1 = verts[indices[triId * 3u + 1u]];
-    SceneVertex v2 = verts[indices[triId * 3u + 2u]];
-    VisSample vs = reconstructVis(triId, screenPos, fu, v0, v1, v2);
-
+    VisSample vs = reconstructVis(triId, screenPos, fu, verts[indices[triId*3u]], verts[indices[triId*3u+1u]], verts[indices[triId*3u+2u]]);
     DirectBC7Mat dm = directMats[matId];
     vec4 s0 = textureGrad(texPlane0[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy);
     vec4 s1 = (dm.meta.x != 0u) ? vec4(0.0) : textureGrad(texPlane1[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy);
-
     #define DROW(R) (dot(dm.M0[R], s0) + dot(dm.M1[R], s1))
     vec3 albSrgb = vec3(DROW(0), DROW(1), DROW(2)) + dm.biasLo.rgb;
     vec2 nxy     = (vec2(DROW(3), DROW(4)) + vec2(dm.biasLo.a, dm.biasHi.r)) * 2.0 - 1.0;
-    float rough  = DROW(5) + dm.biasHi.g;
-    float metal  = DROW(6) + dm.biasHi.b;
-    return shadeScenePBRLinear(albSrgb, nxy, rough, metal, 1.0, vs, fu, texShadow);
+    return shadeScenePBRLinear(albSrgb, nxy, DROW(5) + dm.biasHi.g, DROW(6) + dm.biasHi.b, 1.0, vs, fu, texShadow);
 }
-)GLSL" + mainBody;
+)GLSL" + scene_shade_main(msaa, "evalDirectBC7TriLinear");
 }
 
-// ---------------------------------------------------------------------------
-// 7c. NNTC (richgel999/nntc) Specialized Register-Only vec4 Shader (1x and 4x MSAA!)
-//     c0=2 (BC5 @ 1x) + c1=4 (RGBA8 @ 1/4x, mipLodBias +2.0), zero local spill!
-// ---------------------------------------------------------------------------
 inline std::string build_shader_shade_nntc(int msaa = 1) {
-    std::string hdr = (msaa == 2)
-        ? "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\nlayout(local_size_x = 64) in;\n"
-        : "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\nlayout(local_size_x = 16, local_size_y = 16) in;\n";
-    std::string visDecl = (msaa == 1)
-        ? "layout(set = 0, binding = 0, r32ui) readonly uniform uimage2D imgVis;\n"
-        : "layout(set = 0, binding = 0) uniform usampler2DMS texVisMS;\n"
-          "layout(std430, set = 0, binding = 10) readonly buffer EdgeMeta { uint indX, indY, indZ, edgeCount; };\n"
-          "layout(std430, set = 0, binding = 11) readonly buffer EdgePixels { uint edgePixels[]; };\n"
-          "layout(std430, set = 0, binding = 12) readonly buffer TriSurfBuf { uint triSurf[]; };\n";
-    std::string mainBody = (msaa != 1) ? (std::string(GLSL_MSAA4_SURFACE_MERGE) + R"GLSL(
-void main() {
-    uint idx = gl_GlobalInvocationID.x;
-    if (idx >= edgeCount) return;
-    uint packed = edgePixels[idx];
-    ivec2 px = ivec2(int(packed & 0xFFFFu), int(packed >> 16u));
-
-    uint uIds[4];
-    vec2 uOff[4];
-    float uW[4];
-    int nU = gatherMsaa4Surfaces(px, uIds, uOff, uW);
-
-    vec3 hdrSum = vec3(0.0);
-    for (int k = 0; k < nU; ++k) {
-        uint id = uIds[k];
-        vec3 lin = (id == 0u) ? evalSkyLinear(px, fu) : evalNntcTriLinear(id - 1u, vec2(px) + 0.5 + uOff[k]);
-        hdrSum += lin * uW[k];
-    }
-    imageStore(imgOut, px, vec4(tonemapACES(hdrSum), 1.0));
-}
-)GLSL") : std::string(R"GLSL(
-void main() {
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    if (px.x >= fu.screenW || px.y >= fu.screenH) return;
-
-    uint vis = imageLoad(imgVis, px).r;
-    if (vis == 0xFFFFFFFFu) return;
-    if (vis == 0u) {
-        imageStore(imgOut, px, vec4(evalSky(px, fu), 1.0));
-        return;
-    }
-    vec3 lin = evalNntcTriLinear(vis - 1u, vec2(px) + 0.5);
-    imageStore(imgOut, px, vec4(tonemapACES(lin), 1.0));
-}
-)GLSL");
-
-    return hdr
-        + GLSL_VIS_COMMON + GLSL_PBR_SHADE_COMMON + "\n" + visDecl + R"GLSL(
-struct NntcMat {
-    vec4 lo0, hi0;
-    vec4 lo1, hi1;
-    vec4 W[36];     // 9 outputs x 4 vec4s (14 features per row)
-    vec4 bias_[3];  // 9 biases
-};
-
+    return scene_vis_hdr(msaa) + GLSL_VIS_COMMON + GLSL_PBR_SHADE_COMMON + "\n"
+         + scene_vis_decl(msaa, 10) + R"GLSL(
+struct NntcMat { vec4 lo0, hi0; vec4 lo1, hi1; vec4 W[36]; vec4 bias_[3]; };
 layout(std430, set = 0, binding = 1) readonly buffer VertBuf { SceneVertex verts[]; };
 layout(std430, set = 0, binding = 2) readonly buffer IdxBuf  { uint indices[]; };
 layout(std430, set = 0, binding = 3) readonly buffer TriMatBuf { uint triMat[]; };
@@ -1451,33 +1177,22 @@ layout(set = 0, binding = 9) uniform sampler2D texLat1[];
 
 vec3 evalNntcTriLinear(uint triId, vec2 screenPos) {
     uint matId = triMat[triId];
-    SceneVertex v0 = verts[indices[triId * 3u + 0u]];
-    SceneVertex v1 = verts[indices[triId * 3u + 1u]];
-    SceneVertex v2 = verts[indices[triId * 3u + 2u]];
-    VisSample vs = reconstructVis(triId, screenPos, fu, v0, v1, v2);
-
+    VisSample vs = reconstructVis(triId, screenPos, fu, verts[indices[triId*3u]], verts[indices[triId*3u+1u]], verts[indices[triId*3u+2u]]);
     vec2 s0 = textureGrad(texLat0[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy).rg;
-    // texLat1 is bound with sampAniso16Bias2 (mipLodBias = +2.0 = log2(block)), which Vulkan applies to textureGrad!
     vec4 s1 = textureGrad(texLat1[nonuniformEXT(matId)], vs.uv, vs.dUVdx, vs.dUVdy);
-
     NntcMat nm = nntcMats[matId];
     vec2 z0 = nm.lo0.xy + s0 * (nm.hi0.xy - nm.lo0.xy);
     vec4 z1 = nm.lo1 + s1 * (nm.hi1 - nm.lo1);
-
-    vec4 p0 = z1;
-    vec4 p1 = vec4(z0.x, z0.y, z0.x * z1.x, z0.x * z1.y);
+    vec4 p0 = z1, p1 = vec4(z0.x, z0.y, z0.x * z1.x, z0.x * z1.y);
     vec4 p2 = vec4(z0.x * z1.z, z0.x * z1.w, z0.y * z1.x, z0.y * z1.y);
     vec2 p3 = vec2(z0.y * z1.z, z0.y * z1.w);
-
     #define NROW(R) (nm.bias_[(R)>>2][(R)&3] + dot(nm.W[(R)*4+0], p0) + dot(nm.W[(R)*4+1], p1) + dot(nm.W[(R)*4+2], p2) + dot(nm.W[(R)*4+3].xy, p3))
     vec3 albSrgb = clamp(vec3(NROW(0), NROW(1), NROW(2)), 0.0, 1.0);
     vec3 nrm01   = clamp(vec3(NROW(3), NROW(4), NROW(5)), 0.0, 1.0) * 2.0 - 1.0;
     float nlen = length(nrm01); if (nlen > 0.2) nrm01 /= nlen;
-    float rough  = clamp(NROW(7), 0.0, 1.0);
-    float metal  = clamp(NROW(8), 0.0, 1.0);
-    return shadeScenePBRLinear(albSrgb, nrm01.xy, rough, metal, 1.0, vs, fu, texShadow);
+    return shadeScenePBRLinear(albSrgb, nrm01.xy, clamp(NROW(7), 0.0, 1.0), clamp(NROW(8), 0.0, 1.0), 1.0, vs, fu, texShadow);
 }
-)GLSL" + mainBody;
+)GLSL" + scene_shade_main(msaa, "evalNntcTriLinear");
 }
 
 inline const char* SHADER_MARK_VISIBLE_MATS_1X = R"GLSL(

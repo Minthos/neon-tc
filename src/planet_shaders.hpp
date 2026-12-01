@@ -199,6 +199,78 @@ vec3 shadePBR(vec3 worldPos, vec3 N, vec3 V, vec3 albedoSRGB, float rough, float
 }
 )GLSL";
 
+inline const char* GLSL_SCENE_UBO = R"GLSL(
+layout(set = 0, binding = 0) uniform SceneUBO {
+    mat4 viewProj;
+    mat4 invViewProj;
+    vec4 camPos;   // xyz = pos, w = altitude
+    vec4 sunDir;   // xyz = dir, w = exposure
+    vec4 sunCol;   // rgb = radiance, w = flags
+    ivec4 modes;   // x=texMode(0:DirectBC7,1:Uncomp,2:BCn), y=hexEnable, z=liveProcTerrain, w=toksvigDiag
+} ubo;
+)GLSL";
+
+inline const char* GLSL_PLANET_SAMPLERS = R"GLSL(
+layout(std430, set = 0, binding = 1) readonly buffer MatBuf { PlanetMat mats[]; };
+layout(set = 0, binding = 3) uniform sampler2D uTextures[];
+
+PBRSample sampleMatDirect(uint matIdx, vec2 uv) {
+    PlanetMat m = mats[matIdx];
+    if (ubo.modes.x <= 1) {
+        vec4 s0 = texture(uTextures[nonuniformEXT(m.tex0Idx)], uv);
+        vec4 s1 = texture(uTextures[nonuniformEXT(m.tex1Idx)], uv);
+        return (ubo.modes.x == 0) ? decodeDirectBC7(m, s0, s1) : decodeRawRGBA8(s0, s1);
+    }
+    return decodeBCn(texture(uTextures[nonuniformEXT(m.tex0Idx)], uv),
+                     texture(uTextures[nonuniformEXT(m.tex1Idx)], uv),
+                     texture(uTextures[nonuniformEXT(m.pad)], uv));
+}
+
+// Latent-Space Variance-Preserving Translation-Only Hex-Tiling!
+PBRSample sampleMatHex(uint matIdx, vec2 uv, vec2 ddx, vec2 ddy) {
+    PlanetMat m = mats[matIdx];
+    if (ubo.modes.y == 0) {
+        if (ubo.modes.x <= 1) {
+            vec4 s0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv, ddx, ddy);
+            vec4 s1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv, ddx, ddy);
+            return (ubo.modes.x == 0) ? decodeDirectBC7(m, s0, s1) : decodeRawRGBA8(s0, s1);
+        }
+        return decodeBCn(textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv, ddx, ddy),
+                         textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv, ddx, ddy),
+                         textureGrad(uTextures[nonuniformEXT(m.pad)], uv, ddx, ddy));
+    }
+
+    vec2 v1, v2, v3; vec3 w;
+    hexTriangleGrid(uv, v1, v2, v3, w);
+    vec2 uv1 = uv + hexHash2(v1), uv2 = uv + hexHash2(v2), uv3 = uv + hexHash2(v3);
+    float invNorm = inversesqrt(max(dot(w, w), 1e-4));
+
+    if (ubo.modes.x <= 1) {
+        // Blend 3 taps directly in compressed BC7 latent space (or RGBA8) with variance preservation,
+        // then run ONLY ONE 14-dot4 decode!
+        vec4 a0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv1, ddx, ddy);
+        vec4 b0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv2, ddx, ddy);
+        vec4 c0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv3, ddx, ddy);
+        vec4 a1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv1, ddx, ddy);
+        vec4 b1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv2, ddx, ddy);
+        vec4 c1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv3, ddx, ddy);
+        vec4 s0 = clamp(m.latMean0 + (w.x * (a0 - m.latMean0) + w.y * (b0 - m.latMean0) + w.z * (c0 - m.latMean0)) * invNorm, 0.0, 1.0);
+        vec4 s1 = clamp(m.latMean1 + (w.x * (a1 - m.latMean1) + w.y * (b1 - m.latMean1) + w.z * (c1 - m.latMean1)) * invNorm, 0.0, 1.0);
+        return (ubo.modes.x == 0) ? decodeDirectBC7(m, s0, s1) : decodeRawRGBA8(s0, s1);
+    }
+    vec4 a = w.x * textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv1, ddx, ddy)
+           + w.y * textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv2, ddx, ddy)
+           + w.z * textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv3, ddx, ddy);
+    vec4 n = w.x * textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv1, ddx, ddy)
+           + w.y * textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv2, ddx, ddy)
+           + w.z * textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv3, ddx, ddy);
+    vec4 r = w.x * textureGrad(uTextures[nonuniformEXT(m.pad)], uv1, ddx, ddy)
+           + w.y * textureGrad(uTextures[nonuniformEXT(m.pad)], uv2, ddx, ddy)
+           + w.z * textureGrad(uTextures[nonuniformEXT(m.pad)], uv3, ddx, ddy);
+    return decodeBCn(a, n, r);
+}
+)GLSL";
+
 // -----------------------------------------------------------------------------
 // 1. Atmospheric Sky Fullscreen Shader
 // -----------------------------------------------------------------------------
@@ -213,22 +285,8 @@ void main() {
 )GLSL";
 
 inline std::string build_shader_sky_frag() {
-    std::string s = "#version 460\n";
-    s += R"GLSL(
-layout(location = 0) in vec2 vNDC;
-layout(location = 0) out vec4 outColor;
-
-layout(set = 0, binding = 0) uniform SceneUBO {
-    mat4 viewProj;
-    mat4 invViewProj;
-    vec4 camPos;   // xyz = pos, w = altitude
-    vec4 sunDir;   // xyz = dir, w = exposure
-    vec4 sunCol;   // rgb = radiance, w = flags
-    ivec4 modes;   // x=texMode(0:DirectBC7,1:Uncomp,2:BCn), y=hexEnable, z=liveProcTerrain, w=toksvigDiag
-} ubo;
-)GLSL";
-    s += GLSL_PLANET_COMMON;
-    s += R"GLSL(
+    return std::string("#version 460\nlayout(location = 0) in vec2 vNDC;\nlayout(location = 0) out vec4 outColor;\n")
+         + GLSL_SCENE_UBO + GLSL_PLANET_COMMON + R"GLSL(
 void main() {
     vec4 pNear = ubo.invViewProj * vec4(vNDC, 0.0, 1.0);
     vec4 pFar  = ubo.invViewProj * vec4(vNDC, 1.0, 1.0);
@@ -240,44 +298,21 @@ void main() {
     outColor = vec4(col, 1.0);
 }
 )GLSL";
-    return s;
 }
 
 // -----------------------------------------------------------------------------
 // 2. Planetary Quadtree Terrain Vertex & Fragment Shaders
-//    - Vertex shader displaces reusable 64x64 + skirt grid directly from RG32F height tile!
-//    - Fragment shader supports BOTH:
-//        (a) Cached JTC-Direct-BC7 / Uncomp / BCn tile + close-range latent hex micro-grain
-//        (b) Live-Procedural Compute Baseline (ubo.modes.z == 1) for Compute-vs-Cache timing!
 // -----------------------------------------------------------------------------
-inline const char* SHADER_TERRAIN_VERT = R"GLSL(
+inline const std::string SHADER_TERRAIN_VERT = std::string(R"GLSL(
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
-
-layout(location = 0) in vec2 inGridUV; // [0,1]^2 on interior; encoded skirt drop in inSkirt
-layout(location = 1) in float inSkirt; // 0 on interior, 1 on 1-quad anti-crack skirt
-
-layout(set = 0, binding = 0) uniform SceneUBO {
-    mat4 viewProj;
-    mat4 invViewProj;
-    vec4 camPos;
-    vec4 sunDir;
-    vec4 sunCol;
-    ivec4 modes;
-} ubo;
-
+layout(location = 0) in vec2 inGridUV;
+layout(location = 1) in float inSkirt;
+)GLSL") + GLSL_SCENE_UBO + R"GLSL(
 layout(set = 0, binding = 2) uniform sampler2D uHeightTiles[];
-
 layout(push_constant) uniform TerrainPC {
-    vec2 tileOrigin;
-    float tileSize;
-    uint heightIdx;
-    uint tileMatIdx;
-    uint numFeats;
-    uint numEdits;
-    uint pad;
+    vec2 tileOrigin; float tileSize; uint heightIdx, tileMatIdx, numFeats, numEdits, pad;
 } pc;
-
 layout(location = 0) out vec3 vWorldPos;
 layout(location = 1) out vec2 vTileUV;
 layout(location = 2) flat out uint vMatIdx;
@@ -289,135 +324,26 @@ void main() {
     h -= inSkirt * max(0.35, pc.tileSize * 0.015);
     vec2 wpXZ = pc.tileOrigin + inGridUV * pc.tileSize;
     vec3 wp = vec3(wpXZ.x, h, wpXZ.y);
-    vWorldPos = wp;
-    vTileUV = texUV;
-    vMatIdx = pc.tileMatIdx;
+    vWorldPos = wp; vTileUV = texUV; vMatIdx = pc.tileMatIdx;
     gl_Position = ubo.viewProj * vec4(wp, 1.0);
 }
 )GLSL";
 
 inline std::string build_shader_terrain_frag() {
-    std::string s = R"GLSL(
+    return std::string(R"GLSL(
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
-
 layout(location = 0) in vec3 vWorldPos;
 layout(location = 1) in vec2 vTileUV;
 layout(location = 2) flat in uint vMatIdx;
 layout(location = 0) out vec4 outColor;
-
-layout(set = 0, binding = 0) uniform SceneUBO {
-    mat4 viewProj;
-    mat4 invViewProj;
-    vec4 camPos;
-    vec4 sunDir;
-    vec4 sunCol;
-    ivec4 modes; // x=texMode, y=hexEnable, z=liveProcTerrain, w=unused
-} ubo;
-
-)GLSL";
-    s += procmat::GLSL_ANALYTICAL_BLUE_NOISE;
-    s += planet::GLSL_PLANET_NOISE_AND_FEATURES;
-    s += GLSL_PLANET_COMMON;
-    s += R"GLSL(
-layout(std430, set = 0, binding = 1) readonly buffer MatBuf   { PlanetMat mats[]; };
-layout(set = 0, binding = 3) uniform sampler2D uTextures[];
+)GLSL") + GLSL_SCENE_UBO + procmat::GLSL_ANALYTICAL_BLUE_NOISE + planet::GLSL_PLANET_NOISE_AND_FEATURES
+        + GLSL_PLANET_COMMON + GLSL_PLANET_SAMPLERS + R"GLSL(
 layout(std430, set = 0, binding = 4) readonly buffer MacroBuf { MacroFeat feats[]; };
 layout(std430, set = 0, binding = 5) readonly buffer EditBuf  { DynEdit   edits[]; };
-
 layout(push_constant) uniform TerrainPC {
-    vec2 tileOrigin;
-    float tileSize;
-    uint heightIdx;
-    uint tileMatIdx;
-    uint numFeats;
-    uint numEdits;
-    uint pad;
+    vec2 tileOrigin; float tileSize; uint heightIdx, tileMatIdx, numFeats, numEdits, pad;
 } pc;
-
-// Sample a material (DirectBC7 / Uncomp / BCn) at continuous UV
-PBRSample sampleMatDirect(uint matIdx, vec2 uv) {
-    PlanetMat m = mats[matIdx];
-    if (ubo.modes.x == 0) {
-        vec4 s0 = texture(uTextures[nonuniformEXT(m.tex0Idx)], uv);
-        vec4 s1 = texture(uTextures[nonuniformEXT(m.tex1Idx)], uv);
-        return decodeDirectBC7(m, s0, s1);
-    } else if (ubo.modes.x == 1) {
-        vec4 y0 = texture(uTextures[nonuniformEXT(m.tex0Idx)], uv);
-        vec4 y1 = texture(uTextures[nonuniformEXT(m.tex1Idx)], uv);
-        return decodeRawRGBA8(y0, y1);
-    } else {
-        vec4 a = texture(uTextures[nonuniformEXT(m.tex0Idx)], uv);
-        vec4 n = texture(uTextures[nonuniformEXT(m.tex1Idx)], uv);
-        vec4 r = texture(uTextures[nonuniformEXT(m.pad)], uv);
-        return decodeBCn(a, n, r);
-    }
-}
-
-// Latent-Space Variance-Preserving Translation-Only Hex-Tiling!
-PBRSample sampleMatHex(uint matIdx, vec2 uv, vec2 ddx, vec2 ddy) {
-    PlanetMat m = mats[matIdx];
-    if (ubo.modes.y == 0) {
-        // Naive tiling (for diagnostic comparison)
-        if (ubo.modes.x == 0) {
-            vec4 s0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv, ddx, ddy);
-            vec4 s1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv, ddx, ddy);
-            return decodeDirectBC7(m, s0, s1);
-        } else if (ubo.modes.x == 1) {
-            vec4 y0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv, ddx, ddy);
-            vec4 y1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv, ddx, ddy);
-            return decodeRawRGBA8(y0, y1);
-        } else {
-            vec4 a = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv, ddx, ddy);
-            vec4 n = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv, ddx, ddy);
-            vec4 r = textureGrad(uTextures[nonuniformEXT(m.pad)], uv, ddx, ddy);
-            return decodeBCn(a, n, r);
-        }
-    }
-
-    vec2 v1, v2, v3;
-    vec3 w;
-    hexTriangleGrid(uv, v1, v2, v3, w);
-    vec2 uv1 = uv + hexHash2(v1);
-    vec2 uv2 = uv + hexHash2(v2);
-    vec2 uv3 = uv + hexHash2(v3);
-    float invNorm = inversesqrt(max(dot(w, w), 1e-4));
-
-    if (ubo.modes.x == 0) {
-        // Blend 3 taps directly in compressed BC7 latent space with variance preservation,
-        // then run ONLY ONE 14-dot4 decode!
-        vec4 a0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv1, ddx, ddy);
-        vec4 b0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv2, ddx, ddy);
-        vec4 c0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv3, ddx, ddy);
-        vec4 a1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv1, ddx, ddy);
-        vec4 b1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv2, ddx, ddy);
-        vec4 c1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv3, ddx, ddy);
-        vec4 s0 = clamp(m.latMean0 + (w.x * (a0 - m.latMean0) + w.y * (b0 - m.latMean0) + w.z * (c0 - m.latMean0)) * invNorm, 0.0, 1.0);
-        vec4 s1 = clamp(m.latMean1 + (w.x * (a1 - m.latMean1) + w.y * (b1 - m.latMean1) + w.z * (c1 - m.latMean1)) * invNorm, 0.0, 1.0);
-        return decodeDirectBC7(m, s0, s1);
-    } else if (ubo.modes.x == 1) {
-        vec4 a0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv1, ddx, ddy);
-        vec4 b0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv2, ddx, ddy);
-        vec4 c0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv3, ddx, ddy);
-        vec4 a1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv1, ddx, ddy);
-        vec4 b1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv2, ddx, ddy);
-        vec4 c1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv3, ddx, ddy);
-        vec4 y0 = clamp(m.latMean0 + (w.x * (a0 - m.latMean0) + w.y * (b0 - m.latMean0) + w.z * (c0 - m.latMean0)) * invNorm, 0.0, 1.0);
-        vec4 y1 = clamp(m.latMean1 + (w.x * (a1 - m.latMean1) + w.y * (b1 - m.latMean1) + w.z * (c1 - m.latMean1)) * invNorm, 0.0, 1.0);
-        return decodeRawRGBA8(y0, y1);
-    } else {
-        vec4 a = w.x * textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv1, ddx, ddy)
-               + w.y * textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv2, ddx, ddy)
-               + w.z * textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv3, ddx, ddy);
-        vec4 n = w.x * textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv1, ddx, ddy)
-               + w.y * textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv2, ddx, ddy)
-               + w.z * textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv3, ddx, ddy);
-        vec4 r = w.x * textureGrad(uTextures[nonuniformEXT(m.pad)], uv1, ddx, ddy)
-               + w.y * textureGrad(uTextures[nonuniformEXT(m.pad)], uv2, ddx, ddy)
-               + w.z * textureGrad(uTextures[nonuniformEXT(m.pad)], uv3, ddx, ddy);
-        return decodeBCn(a, n, r);
-    }
-}
 
 // Live-procedural multi-biome/feature height evaluation (Compute-vs-Cache benchmark baseline!)
 vec4 evalLiveHeight(vec2 wp) {
@@ -546,45 +472,20 @@ void main() {
     outColor = vec4(col, 1.0);
 }
 )GLSL";
-    return s;
 }
 
 // -----------------------------------------------------------------------------
-// 3. 3D Destructible Solids & Foliage/Bark Shader
-//    Vertex layout (48 bytes):
-//      vec3 pos, vec3 normal, vec3 localPos, vec2 uv, float crustMask
-//    Solid types (via push constant):
-//      0 = Fractured/Cut Rock (3D strata/veins + biplanar weathered crust vs fresh granite interior + 3D blue-noise sparkle)
-//      1 = Sawn Wood Plank / Cut Log (analytically band-limited 3D cylindrical rings + knots + biplanar wood fiber + outer bark)
-//      2 = Tree Bark Trunk / Branches (cylindrical UV bark + stochastic instance offset)
-//      3 = Tree Leaf Cluster Cards (alpha cutout in ch6 + sunlit subsurface translucency in ch7)
-//      4 = Diagnostic Material Showcase Plane (for naive vs hex-tiling and box vs Toksvig mip sheets!)
+// 3. 3D Destructible Solids & Foliage/Bark Shader (types 0..4)
 // -----------------------------------------------------------------------------
-inline const char* SHADER_SOLID_VERT = R"GLSL(
+inline const std::string SHADER_SOLID_VERT = std::string(R"GLSL(
 #version 460
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec3 inLocalPos;
 layout(location = 3) in vec2 inUV;
 layout(location = 4) in float inCrustMask;
-
-layout(set = 0, binding = 0) uniform SceneUBO {
-    mat4 viewProj;
-    mat4 invViewProj;
-    vec4 camPos;
-    vec4 sunDir;
-    vec4 sunCol;
-    ivec4 modes;
-} ubo;
-
-layout(push_constant) uniform SolidPC {
-    mat4 model;
-    uint solidType;
-    uint matA;
-    uint matB;
-    float param0; // seed / uvScale
-} pc;
-
+)GLSL") + GLSL_SCENE_UBO + R"GLSL(
+layout(push_constant) uniform SolidPC { mat4 model; uint solidType, matA, matB; float param0; } pc;
 layout(location = 0) out vec3 vWorldPos;
 layout(location = 1) out vec3 vWorldNormal;
 layout(location = 2) out vec3 vLocalPos;
@@ -594,21 +495,17 @@ layout(location = 5) out float vCrustMask;
 
 void main() {
     vec4 wp = pc.model * vec4(inPos, 1.0);
-    vWorldPos = wp.xyz;
-    vWorldNormal = normalize(mat3(pc.model) * inNormal);
-    vLocalPos = inLocalPos;
-    vLocalNormal = normalize(inNormal);
-    vUV = inUV;
-    vCrustMask = inCrustMask;
+    vWorldPos = wp.xyz; vWorldNormal = normalize(mat3(pc.model) * inNormal);
+    vLocalPos = inLocalPos; vLocalNormal = normalize(inNormal);
+    vUV = inUV; vCrustMask = inCrustMask;
     gl_Position = ubo.viewProj * wp;
 }
 )GLSL";
 
 inline std::string build_shader_solid_frag() {
-    std::string s = R"GLSL(
+    return std::string(R"GLSL(
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
-
 layout(location = 0) in vec3 vWorldPos;
 layout(location = 1) in vec3 vWorldNormal;
 layout(location = 2) in vec3 vLocalPos;
@@ -616,92 +513,9 @@ layout(location = 3) in vec3 vLocalNormal;
 layout(location = 4) in vec2 vUV;
 layout(location = 5) in float vCrustMask;
 layout(location = 0) out vec4 outColor;
-
-layout(set = 0, binding = 0) uniform SceneUBO {
-    mat4 viewProj;
-    mat4 invViewProj;
-    vec4 camPos;
-    vec4 sunDir;
-    vec4 sunCol;
-    ivec4 modes; // x=texMode, y=hexEnable, z=unused, w=toksvigDiag
-} ubo;
-
-)GLSL";
-    s += procmat::GLSL_ANALYTICAL_BLUE_NOISE;
-    s += planet::GLSL_PLANET_NOISE_AND_FEATURES;
-    s += GLSL_PLANET_COMMON;
-    s += R"GLSL(
-layout(std430, set = 0, binding = 1) readonly buffer MatBuf { PlanetMat mats[]; };
-layout(set = 0, binding = 3) uniform sampler2D uTextures[];
-
-layout(push_constant) uniform SolidPC {
-    mat4 model;
-    uint solidType;
-    uint matA;
-    uint matB;
-    float param0;
-} pc;
-
-PBRSample sampleMatHex(uint matIdx, vec2 uv, vec2 ddx, vec2 ddy) {
-    PlanetMat m = mats[matIdx];
-    if (ubo.modes.y == 0) {
-        if (ubo.modes.x == 0) {
-            vec4 s0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv, ddx, ddy);
-            vec4 s1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv, ddx, ddy);
-            return decodeDirectBC7(m, s0, s1);
-        } else if (ubo.modes.x == 1) {
-            vec4 y0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv, ddx, ddy);
-            vec4 y1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv, ddx, ddy);
-            return decodeRawRGBA8(y0, y1);
-        } else {
-            vec4 a = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv, ddx, ddy);
-            vec4 n = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv, ddx, ddy);
-            vec4 r = textureGrad(uTextures[nonuniformEXT(m.pad)], uv, ddx, ddy);
-            return decodeBCn(a, n, r);
-        }
-    }
-
-    vec2 v1, v2, v3;
-    vec3 w;
-    hexTriangleGrid(uv, v1, v2, v3, w);
-    vec2 uv1 = uv + hexHash2(v1);
-    vec2 uv2 = uv + hexHash2(v2);
-    vec2 uv3 = uv + hexHash2(v3);
-    float invNorm = inversesqrt(max(dot(w, w), 1e-4));
-
-    if (ubo.modes.x == 0) {
-        vec4 a0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv1, ddx, ddy);
-        vec4 b0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv2, ddx, ddy);
-        vec4 c0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv3, ddx, ddy);
-        vec4 a1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv1, ddx, ddy);
-        vec4 b1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv2, ddx, ddy);
-        vec4 c1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv3, ddx, ddy);
-        vec4 s0 = clamp(m.latMean0 + (w.x * (a0 - m.latMean0) + w.y * (b0 - m.latMean0) + w.z * (c0 - m.latMean0)) * invNorm, 0.0, 1.0);
-        vec4 s1 = clamp(m.latMean1 + (w.x * (a1 - m.latMean1) + w.y * (b1 - m.latMean1) + w.z * (c1 - m.latMean1)) * invNorm, 0.0, 1.0);
-        return decodeDirectBC7(m, s0, s1);
-    } else if (ubo.modes.x == 1) {
-        vec4 a0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv1, ddx, ddy);
-        vec4 b0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv2, ddx, ddy);
-        vec4 c0 = textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv3, ddx, ddy);
-        vec4 a1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv1, ddx, ddy);
-        vec4 b1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv2, ddx, ddy);
-        vec4 c1 = textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv3, ddx, ddy);
-        vec4 y0 = clamp(m.latMean0 + (w.x * (a0 - m.latMean0) + w.y * (b0 - m.latMean0) + w.z * (c0 - m.latMean0)) * invNorm, 0.0, 1.0);
-        vec4 y1 = clamp(m.latMean1 + (w.x * (a1 - m.latMean1) + w.y * (b1 - m.latMean1) + w.z * (c1 - m.latMean1)) * invNorm, 0.0, 1.0);
-        return decodeRawRGBA8(y0, y1);
-    } else {
-        vec4 a = w.x * textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv1, ddx, ddy)
-               + w.y * textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv2, ddx, ddy)
-               + w.z * textureGrad(uTextures[nonuniformEXT(m.tex0Idx)], uv3, ddx, ddy);
-        vec4 n = w.x * textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv1, ddx, ddy)
-               + w.y * textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv2, ddx, ddy)
-               + w.z * textureGrad(uTextures[nonuniformEXT(m.tex1Idx)], uv3, ddx, ddy);
-        vec4 r = w.x * textureGrad(uTextures[nonuniformEXT(m.pad)], uv1, ddx, ddy)
-               + w.y * textureGrad(uTextures[nonuniformEXT(m.pad)], uv2, ddx, ddy)
-               + w.z * textureGrad(uTextures[nonuniformEXT(m.pad)], uv3, ddx, ddy);
-        return decodeBCn(a, n, r);
-    }
-}
+)GLSL") + GLSL_SCENE_UBO + procmat::GLSL_ANALYTICAL_BLUE_NOISE + planet::GLSL_PLANET_NOISE_AND_FEATURES
+        + GLSL_PLANET_COMMON + GLSL_PLANET_SAMPLERS + R"GLSL(
+layout(push_constant) uniform SolidPC { mat4 model; uint solidType, matA, matB; float param0; } pc;
 
 // Inigo Quilez Biplanar Mapping (only 2 major projections instead of 3!) + Latent Hex-Tiling
 PBRSample sampleBiplanar(uint matIdx, vec3 p, vec3 n, float scale) {
@@ -895,42 +709,20 @@ void main() {
         metal  = s.metal;
         N = perturbWorldNormal(N, vWorldPos, uv, s.normalTS, 1.05);
     } else if (pc.solidType == 3u) {
-        // =====================================================================
         // SOLID TYPE 3: Foliage Leaf Cluster Cards (Alpha Cutout + Translucency)
-        // =====================================================================
-        PlanetMat m = mats[pc.matA];
-        PBRSample s;
-        if (ubo.modes.x == 0) {
-            vec4 s0 = texture(uTextures[nonuniformEXT(m.tex0Idx)], vUV);
-            vec4 s1 = texture(uTextures[nonuniformEXT(m.tex1Idx)], vUV);
-            s = decodeDirectBC7(m, s0, s1);
-        } else if (ubo.modes.x == 1) {
-            vec4 y0 = texture(uTextures[nonuniformEXT(m.tex0Idx)], vUV);
-            vec4 y1 = texture(uTextures[nonuniformEXT(m.tex1Idx)], vUV);
-            s = decodeRawRGBA8(y0, y1);
-        } else {
-            vec4 a = texture(uTextures[nonuniformEXT(m.tex0Idx)], vUV);
-            vec4 n = texture(uTextures[nonuniformEXT(m.tex1Idx)], vUV);
-            vec4 r = texture(uTextures[nonuniformEXT(m.pad)], vUV);
-            s = decodeBCn(a, n, r);
-        }
-        // ch6 holds crisp alpha cutout!
+        PBRSample s = sampleMatDirect(pc.matA, vUV);
         if (s.metal < 0.42) discard;
         if (!gl_FrontFacing) N = -N;
         albedo = s.albedo * (0.86 + 0.28 * fract(pc.param0 * 1.618));
         rough  = s.rough;
         metal  = 0.0;
-        translucency = s.ch7; // ch7 holds backlit leaf translucency!
+        translucency = s.ch7;
         N = perturbWorldNormal(N, vWorldPos, vUV, s.normalTS, 0.70);
     } else {
-        // =====================================================================
         // SOLID TYPE 4: Diagnostic Plane (Naive vs Hex-Tiling / Box vs Toksvig Mip)
-        // =====================================================================
         vec2 uv = vUV * pc.param0;
         PBRSample s = sampleMatHex(pc.matA, uv, dFdx(uv), dFdy(uv));
-        albedo = s.albedo;
-        rough  = s.rough;
-        metal  = s.metal;
+        albedo = s.albedo; rough = s.rough; metal = s.metal;
         N = perturbWorldNormal(N, vWorldPos, uv, s.normalTS, 1.0);
     }
 
@@ -940,7 +732,6 @@ void main() {
     outColor = vec4(col, 1.0);
 }
 )GLSL";
-    return s;
 }
 
 } // namespace planet_shaders

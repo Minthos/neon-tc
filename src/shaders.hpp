@@ -2,6 +2,46 @@
 
 namespace jtc {
 
+#define GLSL_DCT_ZIGZAG R"GLSL(
+const float DCT_C[64] = float[64](
+     0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,
+     0.49039264,  0.41573481,  0.27778512,  0.09754516, -0.09754516, -0.27778512, -0.41573481, -0.49039264,
+     0.46193977,  0.19134172, -0.19134172, -0.46193977, -0.46193977, -0.19134172,  0.19134172,  0.46193977,
+     0.41573481, -0.09754516, -0.49039264, -0.27778512,  0.27778512,  0.49039264,  0.09754516, -0.41573481,
+     0.35355339, -0.35355339, -0.35355339,  0.35355339,  0.35355339, -0.35355339, -0.35355339,  0.35355339,
+     0.27778512, -0.49039264,  0.09754516,  0.41573481, -0.41573481, -0.09754516,  0.49039264, -0.27778512,
+     0.19134172, -0.46193977,  0.46193977, -0.19134172, -0.19134172,  0.46193977, -0.46193977,  0.19134172,
+     0.09754516, -0.27778512,  0.41573481, -0.49039264,  0.49039264, -0.41573481,  0.27778512, -0.09754516
+);
+const uint ZIGZAG[64] = uint[64](
+     0u,  1u,  8u, 16u,  9u,  2u,  3u, 10u, 17u, 24u, 32u, 25u, 18u, 11u,  4u,  5u,
+    12u, 19u, 26u, 33u, 40u, 48u, 41u, 34u, 27u, 20u, 13u,  6u,  7u, 14u, 21u, 28u,
+    35u, 42u, 49u, 56u, 57u, 50u, 43u, 36u, 29u, 22u, 15u, 23u, 30u, 37u, 44u, 51u,
+    58u, 59u, 52u, 45u, 38u, 31u, 39u, 46u, 53u, 60u, 61u, 54u, 47u, 55u, 62u, 63u
+);
+)GLSL"
+
+#define GLSL_PLANE_GGX R"GLSL(
+vec2 planeUV(vec2 pix, int sw, int sh) {
+    vec2 ndc = (pix + 0.5) / vec2(sw, sh);
+    float z = 1.0 / max(0.08, (1.0 - ndc.y) * 0.92 + 0.08);
+    return vec2((ndc.x - 0.5) * z * 1.4, z * 0.65);
+}
+vec3 shadeGGX(vec3 albSrgb, vec2 nxy, float rough, float metal, float ao) {
+    vec3 alb = pow(clamp(albSrgb, 0.0, 1.0), vec3(2.2));
+    vec3 N = normalize(vec3(nxy, sqrt(max(0.001, 1.0 - dot(nxy, nxy)))));
+    vec3 V = normalize(vec3(0.25, 0.35, 0.90)), L = normalize(vec3(0.60, 0.50, 0.65)), H = normalize(V + L);
+    float NdotV = max(dot(N, V), 0.001), NdotL = max(dot(N, L), 0.0), NdotH = max(dot(N, H), 0.0), HdotV = max(dot(H, V), 0.0);
+    float a2 = pow(rough, 4.0), d = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    float D = a2 / (3.14159265 * d * d + 1e-6), k = (rough + 1.0) * (rough + 1.0) * 0.125;
+    float G = (NdotV / (NdotV * (1.0 - k) + k)) * (NdotL / (NdotL * (1.0 - k) + k));
+    vec3 F0 = mix(vec3(0.04), alb, metal), F = F0 + (1.0 - F0) * pow(1.0 - HdotV, 5.0);
+    vec3 col = ((1.0 - F) * (1.0 - metal) * alb / 3.14159265 + F * (D * G / (4.0 * NdotV * NdotL + 1e-5))) * vec3(2.6, 2.45, 2.2) * NdotL
+             + (alb * (1.0 - metal) * 0.16 + F0 * 0.12 * (1.0 - rough)) * ao;
+    return clamp(pow((col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14), vec3(1.0 / 2.2)), 0.0, 1.0);
+}
+)GLSL"
+
 // ---------------------------------------------------------------------------
 // 1. GPU Covariance Reduction (In-game Procedural KLT Step 1)
 // Computes sum of 8 channels + 36 upper-triangular weighted cross-products per 16x16 workgroup
@@ -175,29 +215,7 @@ layout(push_constant) uniform PC {
     float qBase;
     float qSlope;
 } pc;
-
-const float DCT_C[64] = float[64](
-     0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,
-     0.49039264,  0.41573481,  0.27778512,  0.09754516, -0.09754516, -0.27778512, -0.41573481, -0.49039264,
-     0.46193977,  0.19134172, -0.19134172, -0.46193977, -0.46193977, -0.19134172,  0.19134172,  0.46193977,
-     0.41573481, -0.09754516, -0.49039264, -0.27778512,  0.27778512,  0.49039264,  0.09754516, -0.41573481,
-     0.35355339, -0.35355339, -0.35355339,  0.35355339,  0.35355339, -0.35355339, -0.35355339,  0.35355339,
-     0.27778512, -0.49039264,  0.09754516,  0.41573481, -0.41573481, -0.09754516,  0.49039264, -0.27778512,
-     0.19134172, -0.46193977,  0.46193977, -0.19134172, -0.19134172,  0.46193977, -0.46193977,  0.19134172,
-     0.09754516, -0.27778512,  0.41573481, -0.49039264,  0.49039264, -0.41573481,  0.27778512, -0.09754516
-);
-
-const uint ZIGZAG[64] = uint[64](
-     0u,  1u,  8u, 16u,  9u,  2u,  3u, 10u,
-    17u, 24u, 32u, 25u, 18u, 11u,  4u,  5u,
-    12u, 19u, 26u, 33u, 40u, 48u, 41u, 34u,
-    27u, 20u, 13u,  6u,  7u, 14u, 21u, 28u,
-    35u, 42u, 49u, 56u, 57u, 50u, 43u, 36u,
-    29u, 22u, 15u, 23u, 30u, 37u, 44u, 51u,
-    58u, 59u, 52u, 45u, 38u, 31u, 39u, 46u,
-    53u, 60u, 61u, 54u, 47u, 55u, 62u, 63u
-);
-
+)GLSL" GLSL_DCT_ZIGZAG R"GLSL(
 // Inverse zigzag: row-major index (ty*8+tx) -> zigzag position 0..63
 const uint INV_ZIGZAG[64] = uint[64](
      0u,  1u,  5u,  6u, 14u, 15u, 27u, 28u,
@@ -425,29 +443,7 @@ layout(push_constant) uniform PC {
     float qSlope;
     int useActiveList;
 } pc;
-
-const float DCT_C[64] = float[64](
-     0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,
-     0.49039264,  0.41573481,  0.27778512,  0.09754516, -0.09754516, -0.27778512, -0.41573481, -0.49039264,
-     0.46193977,  0.19134172, -0.19134172, -0.46193977, -0.46193977, -0.19134172,  0.19134172,  0.46193977,
-     0.41573481, -0.09754516, -0.49039264, -0.27778512,  0.27778512,  0.49039264,  0.09754516, -0.41573481,
-     0.35355339, -0.35355339, -0.35355339,  0.35355339,  0.35355339, -0.35355339, -0.35355339,  0.35355339,
-     0.27778512, -0.49039264,  0.09754516,  0.41573481, -0.41573481, -0.09754516,  0.49039264, -0.27778512,
-     0.19134172, -0.46193977,  0.46193977, -0.19134172, -0.19134172,  0.46193977, -0.46193977,  0.19134172,
-     0.09754516, -0.27778512,  0.41573481, -0.49039264,  0.49039264, -0.41573481,  0.27778512, -0.09754516
-);
-
-const uint ZIGZAG[64] = uint[64](
-     0u,  1u,  8u, 16u,  9u,  2u,  3u, 10u,
-    17u, 24u, 32u, 25u, 18u, 11u,  4u,  5u,
-    12u, 19u, 26u, 33u, 40u, 48u, 41u, 34u,
-    27u, 20u, 13u,  6u,  7u, 14u, 21u, 28u,
-    35u, 42u, 49u, 56u, 57u, 50u, 43u, 36u,
-    29u, 22u, 15u, 23u, 30u, 37u, 44u, 51u,
-    58u, 59u, 52u, 45u, 38u, 31u, 39u, 46u,
-    53u, 60u, 61u, 54u, 47u, 55u, 62u, 63u
-);
-
+)GLSL" GLSL_DCT_ZIGZAG R"GLSL(
 shared uint s_words[128];
 shared vec4 s_dct[64];
 shared vec4 s_tmp[64];
@@ -605,29 +601,7 @@ layout(std140, set = 0, binding = 4) uniform ShadeParams {
     int tapsMode; // 1 = single tap (stochastic/nearest), 4 = 4-tap bilinear
     int pad;
 } sp;
-
-const float DCT_C[64] = float[64](
-     0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,  0.35355339,
-     0.49039264,  0.41573481,  0.27778512,  0.09754516, -0.09754516, -0.27778512, -0.41573481, -0.49039264,
-     0.46193977,  0.19134172, -0.19134172, -0.46193977, -0.46193977, -0.19134172,  0.19134172,  0.46193977,
-     0.41573481, -0.09754516, -0.49039264, -0.27778512,  0.27778512,  0.49039264,  0.09754516, -0.41573481,
-     0.35355339, -0.35355339, -0.35355339,  0.35355339,  0.35355339, -0.35355339, -0.35355339,  0.35355339,
-     0.27778512, -0.49039264,  0.09754516,  0.41573481, -0.41573481, -0.09754516,  0.49039264, -0.27778512,
-     0.19134172, -0.46193977,  0.46193977, -0.19134172, -0.19134172,  0.46193977, -0.46193977,  0.19134172,
-     0.09754516, -0.27778512,  0.41573481, -0.49039264,  0.49039264, -0.41573481,  0.27778512, -0.09754516
-);
-
-const uint ZIGZAG[64] = uint[64](
-     0u,  1u,  8u, 16u,  9u,  2u,  3u, 10u,
-    17u, 24u, 32u, 25u, 18u, 11u,  4u,  5u,
-    12u, 19u, 26u, 33u, 40u, 48u, 41u, 34u,
-    27u, 20u, 13u,  6u,  7u, 14u, 21u, 28u,
-    35u, 42u, 49u, 56u, 57u, 50u, 43u, 36u,
-    29u, 22u, 15u, 23u, 30u, 37u, 44u, 51u,
-    58u, 59u, 52u, 45u, 38u, 31u, 39u, 46u,
-    53u, 60u, 61u, 54u, 47u, 55u, 62u, 63u
-);
-
+)GLSL" GLSL_DCT_ZIGZAG GLSL_PLANE_GGX R"GLSL(
 uint gOff, gNw, gBp;
 uint peek16G() {
     uint w = gBp >> 5u; uint b = gBp & 31u;
@@ -710,44 +684,14 @@ vec4 decodeSingleTexel(ivec2 ip) {
 vec3 shadePBR(vec4 lat) {
     vec4 pbrLo = vec4(dot(sp.invMat[0], lat), dot(sp.invMat[1], lat), dot(sp.invMat[2], lat), dot(sp.invMat[3], lat)) * sp.invWeightLo + sp.meanLo;
     vec4 pbrHi = vec4(dot(sp.invMat[4], lat), dot(sp.invMat[5], lat), dot(sp.invMat[6], lat), dot(sp.invMat[7], lat)) * sp.invWeightHi + sp.meanHi;
-
-    vec3 alb = pow(clamp(pbrLo.rgb, 0.0, 1.0), vec3(2.2));
-    vec2 nxy = clamp(vec2(pbrLo.a, pbrHi.r), -1.0, 1.0);
-    vec3 N = normalize(vec3(nxy, sqrt(max(0.001, 1.0 - dot(nxy, nxy)))));
-    float rough = clamp(pbrHi.g, 0.04, 1.0);
-    float metal = clamp(pbrHi.b, 0.0, 1.0);
-    float ao = clamp(pbrHi.a, 0.0, 1.0);
-
-    vec3 V = normalize(vec3(0.25, 0.35, 0.90));
-    vec3 L = normalize(vec3(0.60, 0.50, 0.65));
-    vec3 H = normalize(V + L);
-    float NdotV = max(dot(N, V), 0.001);
-    float NdotL = max(dot(N, L), 0.0);
-    float NdotH = max(dot(N, H), 0.0);
-    float HdotV = max(dot(H, V), 0.0);
-    float a = rough * rough;
-    float a2 = a * a;
-    float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
-    float D = a2 / (3.14159265 * d * d + 1e-6);
-    float k = (rough + 1.0) * (rough + 1.0) * 0.125;
-    float G = (NdotV / (NdotV * (1.0 - k) + k)) * (NdotL / (NdotL * (1.0 - k) + k));
-    vec3 F0 = mix(vec3(0.04), alb, metal);
-    vec3 F = F0 + (1.0 - F0) * pow(1.0 - HdotV, 5.0);
-    vec3 spec = F * (D * G / (4.0 * NdotV * NdotL + 1e-5));
-    vec3 diff = (1.0 - F) * (1.0 - metal) * alb / 3.14159265;
-    vec3 col = (diff + spec) * vec3(2.6, 2.45, 2.2) * NdotL + (alb * (1.0 - metal) * 0.16 + F0 * 0.12 * (1.0 - rough)) * ao;
-    return clamp(pow((col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14), vec3(1.0 / 2.2)), 0.0, 1.0);
+    return shadeGGX(pbrLo.rgb, clamp(vec2(pbrLo.a, pbrHi.r), -1.0, 1.0),
+                    clamp(pbrHi.g, 0.04, 1.0), clamp(pbrHi.b, 0.0, 1.0), clamp(pbrHi.a, 0.0, 1.0));
 }
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= sp.screenW || px.y >= sp.screenH) return;
-
-    // Perspective grazed plane UV (same across all 1080p shaders)
-    vec2 ndc = (vec2(px) + 0.5) / vec2(sp.screenW, sp.screenH);
-    float z = 1.0 / max(0.08, (1.0 - ndc.y) * 0.92 + 0.08);
-    vec2 uv = vec2((ndc.x - 0.5) * z * 1.4, z * 0.65);
-
+    vec2 uv = planeUV(vec2(px), sp.screenW, sp.screenH);
     vec2 tc = uv * vec2(sp.texW, sp.texH) - 0.5;
     ivec2 ip = ivec2(floor(tc));
     vec4 lat;
@@ -755,11 +699,8 @@ void main() {
         lat = decodeSingleTexel(ip);
     } else {
         vec2 f = fract(tc);
-        vec4 v00 = decodeSingleTexel(ip);
-        vec4 v10 = decodeSingleTexel(ip + ivec2(1, 0));
-        vec4 v01 = decodeSingleTexel(ip + ivec2(0, 1));
-        vec4 v11 = decodeSingleTexel(ip + ivec2(1, 1));
-        lat = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+        lat = mix(mix(decodeSingleTexel(ip), decodeSingleTexel(ip + ivec2(1, 0)), f.x),
+                  mix(decodeSingleTexel(ip + ivec2(0, 1)), decodeSingleTexel(ip + ivec2(1, 1)), f.x), f.y);
     }
     imageStore(imgOut, px, vec4(shadePBR(lat), 1.0));
 }
@@ -768,205 +709,94 @@ void main() {
 // ---------------------------------------------------------------------------
 // 7. Compute Pass 2: 1920x1080 Borderless Latent-Space Anisotropic Filter +
 //    Single Per-Pixel KLT PBR Expand + GGX Shading
-// Uses a page-table indirection into an 8x8 borderless latent tile pool (zero borders!)
 // ---------------------------------------------------------------------------
 inline const char* SHADER_ANISO_LATENT_SHADE = R"GLSL(
 #version 460
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(set = 0, binding = 0, rgba16f) readonly uniform image2D imgLatentPool;
-layout(set = 0, binding = 1) uniform sampler2D texBaseMip; // hardware fallback for coarse mip >= 3
-layout(std430, set = 0, binding = 2) readonly buffer PageTable {
-    uint pageTable[]; // maps virtual (bx, by) -> physical tile (tx | (ty << 16))
-};
+layout(set = 0, binding = 1) uniform sampler2D texBaseMip;
+layout(std430, set = 0, binding = 2) readonly buffer PageTable { uint pageTable[]; };
 layout(set = 0, binding = 3, rgba8) writeonly uniform image2D imgOut;
-layout(set = 0, binding = 5) uniform sampler2D texLatentPoolHw; // hardware 16x aniso on 4-ch latent
+layout(set = 0, binding = 5) uniform sampler2D texLatentPoolHw;
 
 layout(std140, set = 0, binding = 4) uniform AnisoParams {
-    vec4 meanLo;
-    vec4 meanHi;
-    vec4 invWeightLo;
-    vec4 invWeightHi;
-    vec4 invMat[8];
-    int screenW;
-    int screenH;
-    int texW;
-    int texH;
-    int maxAniso;   // 1, 4, 8, or 16
-    int usePageTbl; // 0 = contiguous compute, 1 = borderless 8x8 page-table compute, 2 = HW 16x TMU on 4-ch latent
-    int pad0;
-    int pad1;
+    vec4 meanLo, meanHi, invWeightLo, invWeightHi, invMat[8];
+    int screenW, screenH, texW, texH, maxAniso, usePageTbl, pad0, pad1;
 } ap;
-
+)GLSL" GLSL_PLANE_GGX R"GLSL(
 vec4 fetchLatentTexel(ivec2 ip) {
-    ip.x = ip.x & (ap.texW - 1);
-    ip.y = ip.y & (ap.texH - 1);
+    ip.x = ip.x & (ap.texW - 1); ip.y = ip.y & (ap.texH - 1);
     if (ap.usePageTbl != 0) {
-        int bx = ip.x >> 3;
-        int by = ip.y >> 3;
-        uint pt = pageTable[by * (ap.texW >> 3) + bx];
-        ivec2 phys = ivec2(int(pt & 0xFFFFu), int(pt >> 16u)) * 8 + (ip & 7);
-        return imageLoad(imgLatentPool, phys);
+        uint pt = pageTable[(ip.y >> 3) * (ap.texW >> 3) + (ip.x >> 3)];
+        return imageLoad(imgLatentPool, ivec2(int(pt & 0xFFFFu), int(pt >> 16u)) * 8 + (ip & 7));
     }
     return imageLoad(imgLatentPool, ip);
 }
 
 vec4 sampleLatentBilinear(vec2 uv) {
     vec2 tc = uv * vec2(ap.texW, ap.texH) - 0.5;
-    ivec2 p0 = ivec2(floor(tc));
-    vec2 f = fract(tc);
-    vec4 v00 = fetchLatentTexel(p0);
-    vec4 v10 = fetchLatentTexel(p0 + ivec2(1, 0));
-    vec4 v01 = fetchLatentTexel(p0 + ivec2(0, 1));
-    vec4 v11 = fetchLatentTexel(p0 + ivec2(1, 1));
-    return mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
-}
-
-vec2 planeUV(vec2 pix) {
-    vec2 ndc = (pix + 0.5) / vec2(ap.screenW, ap.screenH);
-    float z = 1.0 / max(0.08, (1.0 - ndc.y) * 0.92 + 0.08);
-    return vec2((ndc.x - 0.5) * z * 1.4, z * 0.65);
+    ivec2 p0 = ivec2(floor(tc)); vec2 f = fract(tc);
+    return mix(mix(fetchLatentTexel(p0), fetchLatentTexel(p0 + ivec2(1, 0)), f.x),
+               mix(fetchLatentTexel(p0 + ivec2(0, 1)), fetchLatentTexel(p0 + ivec2(1, 1)), f.x), f.y);
 }
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= ap.screenW || px.y >= ap.screenH) return;
-
-    vec2 uv = planeUV(vec2(px));
-    vec2 dUVdx = planeUV(vec2(px) + vec2(1.0, 0.0)) - uv;
-    vec2 dUVdy = planeUV(vec2(px) + vec2(0.0, 1.0)) - uv;
-
-    // Texel-space Jacobian for elliptical anisotropic filtering
-    vec2 jx = dUVdx * vec2(ap.texW, ap.texH);
-    vec2 jy = dUVdy * vec2(ap.texW, ap.texH);
-    float lx = length(jx);
-    float ly = length(jy);
+    vec2 uv = planeUV(vec2(px), ap.screenW, ap.screenH);
+    vec2 dUVdx = planeUV(vec2(px) + vec2(1.0, 0.0), ap.screenW, ap.screenH) - uv;
+    vec2 dUVdy = planeUV(vec2(px) + vec2(0.0, 1.0), ap.screenW, ap.screenH) - uv;
+    float lx = length(dUVdx * vec2(ap.texW, ap.texH)), ly = length(dUVdy * vec2(ap.texW, ap.texH));
     vec2 majorDir = (lx >= ly) ? dUVdx : dUVdy;
-    float majorLen = max(lx, ly);
-    float minorLen = max(min(lx, ly), 1e-4);
-
-    float ratio = clamp(majorLen / minorLen, 1.0, float(ap.maxAniso));
-    int numTaps = clamp(int(ceil(ratio)), 1, ap.maxAniso);
+    float majorLen = max(lx, ly), minorLen = max(min(lx, ly), 1e-4);
+    int numTaps = clamp(int(ceil(clamp(majorLen / minorLen, 1.0, float(ap.maxAniso)))), 1, ap.maxAniso);
 
     vec4 lat;
-    if (ap.usePageTbl == 2) {
-        lat = textureGrad(texLatentPoolHw, uv, dUVdx, dUVdy);
-    } else if (minorLen >= 8.0) {
-        // Coarse mip >= 3: 100% free hardware anisotropic sampling of tiny base mip!
-        lat = textureGrad(texBaseMip, uv, dUVdx, dUVdy);
-    } else if (numTaps == 1) {
-        lat = sampleLatentBilinear(uv);
-    } else {
-        vec4 acc = vec4(0.0);
-        float invN = 1.0 / float(numTaps);
-        for (int i = 0; i < numTaps; ++i) {
-            float t = (float(i) + 0.5) * invN - 0.5;
-            acc += sampleLatentBilinear(uv + majorDir * t);
-        }
+    if (ap.usePageTbl == 2) lat = textureGrad(texLatentPoolHw, uv, dUVdx, dUVdy);
+    else if (minorLen >= 8.0) lat = textureGrad(texBaseMip, uv, dUVdx, dUVdy);
+    else if (numTaps == 1) lat = sampleLatentBilinear(uv);
+    else {
+        vec4 acc = vec4(0.0); float invN = 1.0 / float(numTaps);
+        for (int i = 0; i < numTaps; ++i) acc += sampleLatentBilinear(uv + majorDir * ((float(i) + 0.5) * invN - 0.5));
         lat = acc * invN;
     }
-
-    // Single per-pixel KLT expansion (4 latent -> 8 PBR channels, commutes with linear aniso filter!)
     vec4 pbrLo = vec4(dot(ap.invMat[0], lat), dot(ap.invMat[1], lat), dot(ap.invMat[2], lat), dot(ap.invMat[3], lat)) * ap.invWeightLo + ap.meanLo;
     vec4 pbrHi = vec4(dot(ap.invMat[4], lat), dot(ap.invMat[5], lat), dot(ap.invMat[6], lat), dot(ap.invMat[7], lat)) * ap.invWeightHi + ap.meanHi;
-
-    vec3 alb = pow(clamp(pbrLo.rgb, 0.0, 1.0), vec3(2.2));
     vec2 nxy = clamp(vec2(pbrLo.a, pbrHi.r), -1.0, 1.0);
     float nLen = sqrt(dot(nxy, nxy) + max(0.001, 1.0 - dot(nxy, nxy)));
-    vec3 N = normalize(vec3(nxy, sqrt(max(0.001, 1.0 - dot(nxy, nxy)))));
-    float rough = clamp(pbrHi.g + max(0.0, 1.0 - nLen) * 0.5, 0.04, 1.0);
-    float metal = clamp(pbrHi.b, 0.0, 1.0);
-    float ao = clamp(pbrHi.a, 0.0, 1.0);
-
-    vec3 V = normalize(vec3(0.25, 0.35, 0.90));
-    vec3 L = normalize(vec3(0.60, 0.50, 0.65));
-    vec3 H = normalize(V + L);
-    float NdotV = max(dot(N, V), 0.001);
-    float NdotL = max(dot(N, L), 0.0);
-    float NdotH = max(dot(N, H), 0.0);
-    float HdotV = max(dot(H, V), 0.0);
-    float a = rough * rough;
-    float a2 = a * a;
-    float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
-    float D = a2 / (3.14159265 * d * d + 1e-6);
-    float k = (rough + 1.0) * (rough + 1.0) * 0.125;
-    float G = (NdotV / (NdotV * (1.0 - k) + k)) * (NdotL / (NdotL * (1.0 - k) + k));
-    vec3 F0 = mix(vec3(0.04), alb, metal);
-    vec3 F = F0 + (1.0 - F0) * pow(1.0 - HdotV, 5.0);
-    vec3 spec = F * (D * G / (4.0 * NdotV * NdotL + 1e-5));
-    vec3 diff = (1.0 - F) * (1.0 - metal) * alb / 3.14159265;
-    vec3 col = (diff + spec) * vec3(2.6, 2.45, 2.2) * NdotL + (alb * (1.0 - metal) * 0.16 + F0 * 0.12 * (1.0 - rough)) * ao;
-    col = clamp(pow((col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14), vec3(1.0 / 2.2)), 0.0, 1.0);
-
+    vec3 col = shadeGGX(pbrLo.rgb, nxy, clamp(pbrHi.g + max(0.0, 1.0 - nLen) * 0.5, 0.04, 1.0),
+                        clamp(pbrHi.b, 0.0, 1.0), clamp(pbrHi.a, 0.0, 1.0));
     imageStore(imgOut, px, vec4(col, 1.0));
 }
 )GLSL";
 
 // ---------------------------------------------------------------------------
 // 8. Hardware TMU Baseline: 1920x1080 3x sampler2D (Albedo, Normal, ORM)
-//    with Hardware 16x Anisotropy + Identical GGX Shading
 // ---------------------------------------------------------------------------
 inline const char* SHADER_HW_TMU_SHADE = R"GLSL(
 #version 460
 layout(local_size_x = 16, local_size_y = 16) in;
-
 layout(set = 0, binding = 0) uniform sampler2D texAlbedo;
 layout(set = 0, binding = 1) uniform sampler2D texNormal;
 layout(set = 0, binding = 2) uniform sampler2D texOrm;
 layout(set = 0, binding = 3, rgba8) writeonly uniform image2D imgOut;
-
-layout(push_constant) uniform PC {
-    int screenW;
-    int screenH;
-} pc;
-
-vec2 planeUV(vec2 pix) {
-    vec2 ndc = (pix + 0.5) / vec2(pc.screenW, pc.screenH);
-    float z = 1.0 / max(0.08, (1.0 - ndc.y) * 0.92 + 0.08);
-    return vec2((ndc.x - 0.5) * z * 1.4, z * 0.65);
-}
-
+layout(push_constant) uniform PC { int screenW, screenH; } pc;
+)GLSL" GLSL_PLANE_GGX R"GLSL(
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= pc.screenW || px.y >= pc.screenH) return;
-
-    vec2 uv = planeUV(vec2(px));
-    vec2 dUVdx = planeUV(vec2(px) + vec2(1.0, 0.0)) - uv;
-    vec2 dUVdy = planeUV(vec2(px) + vec2(0.0, 1.0)) - uv;
-
+    vec2 uv = planeUV(vec2(px), pc.screenW, pc.screenH);
+    vec2 dUVdx = planeUV(vec2(px) + vec2(1.0, 0.0), pc.screenW, pc.screenH) - uv;
+    vec2 dUVdy = planeUV(vec2(px) + vec2(0.0, 1.0), pc.screenW, pc.screenH) - uv;
     vec3 albSrgb = textureGrad(texAlbedo, uv, dUVdx, dUVdy).rgb;
-    vec2 nrm01   = textureGrad(texNormal, uv, dUVdx, dUVdy).rg;
+    vec2 nxy     = textureGrad(texNormal, uv, dUVdx, dUVdy).rg * 2.0 - 1.0;
     vec3 orm     = textureGrad(texOrm, uv, dUVdx, dUVdy).rgb;
-
-    vec3 alb = pow(clamp(albSrgb, 0.0, 1.0), vec3(2.2));
-    vec2 nxy = nrm01 * 2.0 - 1.0;
-    vec3 N = normalize(vec3(nxy, sqrt(max(0.001, 1.0 - dot(nxy, nxy)))));
-    float ao = clamp(orm.r, 0.0, 1.0);
-    float rough = clamp(orm.g, 0.04, 1.0);
-    float metal = clamp(orm.b, 0.0, 1.0);
-
-    vec3 V = normalize(vec3(0.25, 0.35, 0.90));
-    vec3 L = normalize(vec3(0.60, 0.50, 0.65));
-    vec3 H = normalize(V + L);
-    float NdotV = max(dot(N, V), 0.001);
-    float NdotL = max(dot(N, L), 0.0);
-    float NdotH = max(dot(N, H), 0.0);
-    float HdotV = max(dot(H, V), 0.0);
-    float a = rough * rough;
-    float a2 = a * a;
-    float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
-    float D = a2 / (3.14159265 * d * d + 1e-6);
-    float k = (rough + 1.0) * (rough + 1.0) * 0.125;
-    float G = (NdotV / (NdotV * (1.0 - k) + k)) * (NdotL / (NdotL * (1.0 - k) + k));
-    vec3 F0 = mix(vec3(0.04), alb, metal);
-    vec3 F = F0 + (1.0 - F0) * pow(1.0 - HdotV, 5.0);
-    vec3 spec = F * (D * G / (4.0 * NdotV * NdotL + 1e-5));
-    vec3 diff = (1.0 - F) * (1.0 - metal) * alb / 3.14159265;
-    vec3 col = (diff + spec) * vec3(2.6, 2.45, 2.2) * NdotL + (alb * (1.0 - metal) * 0.16 + F0 * 0.12 * (1.0 - rough)) * ao;
-    col = clamp(pow((col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14), vec3(1.0 / 2.2)), 0.0, 1.0);
-
-    imageStore(imgOut, px, vec4(col, 1.0));
+    imageStore(imgOut, px, vec4(shadeGGX(albSrgb, nxy, clamp(orm.g, 0.04, 1.0), clamp(orm.b, 0.0, 1.0), clamp(orm.r, 0.0, 1.0)), 1.0));
 }
 )GLSL";
+
+#undef GLSL_DCT_ZIGZAG
+#undef GLSL_PLANE_GGX
 
 } // namespace jtc

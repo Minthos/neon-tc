@@ -1252,263 +1252,156 @@ class GpuUniverseSynth {
 public:
     void init(VkPhysicalDevice physDev, VkDevice dev, uint32_t queueFam, VkQueue q,
               int maxDim, VkImageView encScratchY0, VkImageView encScratchY1) {
-        pd = physDev; device = dev; qFamily = queueFam; queue = q; maxRes = maxDim;
+        pd = physDev; device = dev; queue = q;
+        vku::create_cmd_pool_and_fence(device, queueFam, cmdPool, cmdBuf, fence);
 
-        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        cpci.queueFamilyIndex = qFamily;
-        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        VK_CHECK(vkCreateCommandPool(device, &cpci, nullptr, &cmdPool));
-        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cbai.commandPool = cmdPool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
-        VK_CHECK(vkAllocateCommandBuffers(device, &cbai, &cmdBuf));
-        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VK_CHECK(vkCreateFence(device, &fci, nullptr, &fence));
+        imgA = vku::create_img(pd, device, maxDim, maxDim, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
+        imgB = vku::create_img(pd, device, maxDim, maxDim, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
+        constexpr VkMemoryPropertyFlags kHost = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        ubo = vku::create_buf(pd, device, 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, kHost);
+        rb  = vku::create_buf(pd, device, uint64_t(maxDim) * uint64_t(maxDim) * 4ull, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHost);
 
-        create_img_f16(maxDim, maxDim, imgA, memA, viewA);
-        create_img_f16(maxDim, maxDim, imgB, memB, viewB);
-        create_ubo(256, uboBuf, uboMem);
-        create_readback(uint64_t(maxDim) * uint64_t(maxDim) * 4ull, rbBuf, rbMem);
+        VkCommandBuffer cmd = vku::begin_cmd(cmdBuf);
+        vku::barrier_img(cmd, imgA.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+        vku::barrier_img(cmd, imgB.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+        vku::end_submit_wait(device, queue, fence, cmd);
 
-        // Transition imgA/imgB -> GENERAL once
-        VkCommandBuffer cmd = begin_cmd();
-        barrier_img(cmd, imgA, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
-        barrier_img(cmd, imgB, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
-        end_submit_wait(cmd);
-
-        VkDescriptorPoolSize ps[] = {
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
-        };
+        VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}};
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpci.maxSets = 4; dpci.poolSizeCount = 2; dpci.pPoolSizes = ps;
         VK_CHECK(vkCreateDescriptorPool(device, &dpci, nullptr, &descPool));
-
-        auto build_pipe = [&](const char* src, const char* name,
-                              const std::vector<VkDescriptorSetLayoutBinding>& bindings,
-                              VkDescriptorSetLayout& dsl, VkPipelineLayout& pl, VkPipeline& pipe, VkDescriptorSet& ds) {
-            VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            dci.bindingCount = uint32_t(bindings.size()); dci.pBindings = bindings.data();
-            VK_CHECK(vkCreateDescriptorSetLayout(device, &dci, nullptr, &dsl));
-            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
-            VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-            plci.setLayoutCount = 1; plci.pSetLayouts = &dsl;
-            plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pcr;
-            VK_CHECK(vkCreatePipelineLayout(device, &plci, nullptr, &pl));
-            auto spv = procmat::compile_glsl_comp(src, name);
-            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            smci.codeSize = spv.size() * 4; smci.pCode = spv.data();
-            VkShaderModule sm = VK_NULL_HANDLE;
-            VK_CHECK(vkCreateShaderModule(device, &smci, nullptr, &sm));
-            VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            pci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
-            pci.layout = pl;
-            VK_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipe));
-            vkDestroyShaderModule(device, sm, nullptr);
-            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-            dsai.descriptorPool = descPool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &dsl;
-            VK_CHECK(vkAllocateDescriptorSets(device, &dsai, &ds));
-        };
 
         std::vector<VkDescriptorSetLayoutBinding> bP1 = {
             {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         };
-        build_pipe(SHADER_UNIV_MAT_PASS1,     "univ_mat_p1.comp", bP1, dslMat, plMat, pipeMat, dsMat);
-        build_pipe(SHADER_UNIV_FOLIAGE_PASS1, "univ_fol_p1.comp", bP1, dslFol, plFol, pipeFol, dsFol);
-
         std::vector<VkDescriptorSetLayoutBinding> bP2 = {
             {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         };
-        build_pipe(SHADER_UNIV_MAT_PASS2, "univ_p2.comp", bP2, dslP2, plP2, pipeP2, dsP2);
+        pMat = vku::create_compute_pipe(device, SHADER_UNIV_MAT_PASS1,     "univ_mat_p1.comp", bP1, 16);
+        pFol = vku::create_compute_pipe(device, SHADER_UNIV_FOLIAGE_PASS1, "univ_fol_p1.comp", bP1, 16);
+        pP2  = vku::create_compute_pipe(device, SHADER_UNIV_MAT_PASS2,     "univ_p2.comp",     bP2, 16);
+        dsMat = vku::alloc_ds(device, descPool, pMat.dsl);
+        dsFol = vku::alloc_ds(device, descPool, pFol.dsl);
+        dsP2  = vku::alloc_ds(device, descPool, pP2.dsl);
 
-        // Bind static descriptors
-        VkDescriptorImageInfo iA{VK_NULL_HANDLE, viewA, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorImageInfo iB{VK_NULL_HANDLE, viewB, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorBufferInfo bU{uboBuf, 0, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo iA{VK_NULL_HANDLE, imgA.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo iB{VK_NULL_HANDLE, imgB.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo bU{ubo.buf, 0, VK_WHOLE_SIZE};
         VkDescriptorImageInfo iY0{VK_NULL_HANDLE, encScratchY0, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo iY1{VK_NULL_HANDLE, encScratchY1, VK_IMAGE_LAYOUT_GENERAL};
-
-        VkWriteDescriptorSet wm[3] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsMat, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iA, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsMat, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iB, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsMat, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
+        VkWriteDescriptorSet w[] = {
+            vku::w_img(dsMat, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iA),
+            vku::w_img(dsMat, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iB),
+            vku::w_buf(dsMat, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &bU),
+            vku::w_img(dsFol, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iA),
+            vku::w_img(dsFol, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iB),
+            vku::w_buf(dsFol, 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, &bU),
+            vku::w_img(dsP2,  0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iA),
+            vku::w_img(dsP2,  1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iB),
+            vku::w_img(dsP2,  2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0),
+            vku::w_img(dsP2,  3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1),
         };
-        VkWriteDescriptorSet wf[3] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsFol, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iA, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsFol, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iB, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsFol, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
-        };
-        VkWriteDescriptorSet w2[4] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP2, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iA, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP2, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iB, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP2, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP2, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1, nullptr, nullptr},
-        };
-        vkUpdateDescriptorSets(device, 3, wm, 0, nullptr);
-        vkUpdateDescriptorSets(device, 3, wf, 0, nullptr);
-        vkUpdateDescriptorSets(device, 4, w2, 0, nullptr);
+        vkUpdateDescriptorSets(device, 10, w, 0, nullptr);
         initialized = true;
     }
 
     void destroy() {
         if (!initialized) return;
         vkDeviceWaitIdle(device);
-        for (auto p : {pipeMat, pipeFol, pipeP2}) if (p) vkDestroyPipeline(device, p, nullptr);
-        for (auto l : {plMat, plFol, plP2}) if (l) vkDestroyPipelineLayout(device, l, nullptr);
-        for (auto d : {dslMat, dslFol, dslP2}) if (d) vkDestroyDescriptorSetLayout(device, d, nullptr);
+        vku::destroy_pipe(device, pMat); vku::destroy_pipe(device, pFol); vku::destroy_pipe(device, pP2);
         if (descPool) vkDestroyDescriptorPool(device, descPool, nullptr);
-        for (auto v : {viewA, viewB}) if (v) vkDestroyImageView(device, v, nullptr);
-        for (auto i : {imgA, imgB}) if (i) vkDestroyImage(device, i, nullptr);
-        for (auto m : {memA, memB}) if (m) vkFreeMemory(device, m, nullptr);
-        if (uboBuf) vkDestroyBuffer(device, uboBuf, nullptr);
-        if (uboMem) vkFreeMemory(device, uboMem, nullptr);
-        if (rbBuf) vkDestroyBuffer(device, rbBuf, nullptr);
-        if (rbMem) vkFreeMemory(device, rbMem, nullptr);
+        vku::destroy_img(device, imgA); vku::destroy_img(device, imgB);
+        vku::destroy_buf(device, ubo);  vku::destroy_buf(device, rb);
         if (fence) vkDestroyFence(device, fence, nullptr);
         if (cmdPool) vkDestroyCommandPool(device, cmdPool, nullptr);
         initialized = false;
     }
 
-    // Synthesize any MaterialGenomeGPU straight into encoder scratch Y0/Y1! Returns GPU ms.
     double synthesize_material_into_scratch(const MaterialGenomeGPU& genome, int W, int H) {
-        void* p = nullptr;
-        VK_CHECK(vkMapMemory(device, uboMem, 0, sizeof(genome), 0, &p));
-        std::memcpy(p, &genome, sizeof(genome));
-        vkUnmapMemory(device, uboMem);
-        return dispatch_two_pass(pipeMat, plMat, dsMat, W, H, /*wrapMode=*/1);
+        vku::upload_host_buf(device, ubo, &genome, sizeof(genome));
+        return dispatch_two_pass(pMat, dsMat, W, H, 1);
     }
 
-    // Synthesize any FoliageGenomeGPU straight into encoder scratch Y0/Y1! Returns GPU ms.
     double synthesize_foliage_into_scratch(const FoliageGenomeGPU& genome, int W, int H) {
-        void* p = nullptr;
-        VK_CHECK(vkMapMemory(device, uboMem, 0, sizeof(genome), 0, &p));
-        std::memcpy(p, &genome, sizeof(genome));
-        vkUnmapMemory(device, uboMem);
-        int wrap = (genome.family == FFAM_SUCCULENT_RIB) ? 1 : 0;
-        return dispatch_two_pass(pipeFol, plFol, dsFol, W, H, wrap);
+        vku::upload_host_buf(device, ubo, &genome, sizeof(genome));
+        return dispatch_two_pass(pFol, dsFol, W, H, (genome.family == FFAM_SUCCULENT_RIB) ? 1 : 0);
     }
 
-    // Readback encoder scratch Y0/Y1 into a lit PBR swatch preview RGB image (for Taxonomy Catalog!)
     std::vector<uint8_t> readback_lit_swatch(VkImage srcY0, VkImage srcY1, int W, int H,
                                              bool isCutout, bool hasEmissive) {
         auto readPlane = [&](VkImage img) -> std::vector<uint8_t> {
-            VkCommandBuffer cmd = begin_cmd();
-            barrier_img(cmd, img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            VkCommandBuffer cmd = vku::begin_cmd(cmdBuf);
+            vku::barrier_img(cmd, img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
             VkBufferImageCopy r{};
             r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             r.imageExtent = {uint32_t(W), uint32_t(H), 1};
-            vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbBuf, 1, &r);
-            barrier_img(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
-            end_submit_wait(cmd);
+            vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buf, 1, &r);
+            vku::barrier_img(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                             VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+            vku::end_submit_wait(device, queue, fence, cmd);
             std::vector<uint8_t> out(size_t(W) * size_t(H) * 4);
             void* ptr = nullptr;
-            VK_CHECK(vkMapMemory(device, rbMem, 0, out.size(), 0, &ptr));
+            VK_CHECK(vkMapMemory(device, rb.mem, 0, out.size(), 0, &ptr));
             std::memcpy(out.data(), ptr, out.size());
-            vkUnmapMemory(device, rbMem);
+            vkUnmapMemory(device, rb.mem);
             return out;
         };
-        auto y0 = readPlane(srcY0);
-        auto y1 = readPlane(srcY1);
+        auto y0 = readPlane(srcY0), y1 = readPlane(srcY1);
         std::vector<uint8_t> rgb(size_t(W) * size_t(H) * 3);
-        // Photorealistic GGX PBR + Fresnel + Heightfield Self-Shadowing + Warm Sun / Cool Sky + ACES!
-        const float lx = 0.56f, ly = 0.52f, lz = 0.64f; // low raking studio sunlight to showcase 3D micro-relief!
-        auto sampleH = [&](int x, int y) -> float {
-            x = ((x % W) + W) % W; y = ((y % H) + H) % H;
-            return y1[(y * W + x) * 4 + 3] / 255.0f;
-        };
-        auto aces = [](float x) -> float {
-            return std::clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.0f, 1.0f);
+        const float lx = 0.56f, ly = 0.52f, lz = 0.64f;
+        float hl = std::sqrt(lx * lx + ly * ly + (lz + 1.0f) * (lz + 1.0f));
+        float hx = lx / hl, hy = ly / hl, hz = (lz + 1.0f) / hl;
+        auto sampleH = [&](int x, int y) { return y1[((((y % H) + H) % H) * W + (((x % W) + W) % W)) * 4 + 3] / 255.0f; };
+        auto toU8 = [](float x) -> uint8_t {
+            x = std::max(0.0f, x);
+            float t = std::clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.0f, 1.0f);
+            return uint8_t(std::clamp(std::pow(t, 1.0f / 2.2f) * 255.0f + 0.5f, 0.0f, 255.0f));
         };
         for (int py = 0; py < H; ++py) {
             for (int px = 0; px < W; ++px) {
                 int i = py * W + px;
-                float r = y0[i * 4 + 0] / 255.0f;
-                float g = y0[i * 4 + 1] / 255.0f;
-                float b = y0[i * 4 + 2] / 255.0f;
-                float nx = (y0[i * 4 + 3] / 255.0f) * 2.0f - 1.0f;
-                float ny = (y1[i * 4 + 0] / 255.0f) * 2.0f - 1.0f;
-                float nz = std::sqrt(std::max(1e-4f, 1.0f - nx * nx - ny * ny));
-                float rough = std::clamp(y1[i * 4 + 1] / 255.0f, 0.06f, 0.99f);
-                float ch6   = y1[i * 4 + 2] / 255.0f;
-                float ch7   = y1[i * 4 + 3] / 255.0f;
-                float met   = isCutout ? 0.0f : ch6;
+                float alb[3] = {y0[i*4]/255.0f, y0[i*4+1]/255.0f, y0[i*4+2]/255.0f};
+                float nx = (y0[i*4+3]/255.0f)*2.0f - 1.0f, ny = (y1[i*4]/255.0f)*2.0f - 1.0f;
+                float nz = std::sqrt(std::max(1e-4f, 1.0f - nx*nx - ny*ny));
+                float rough = std::clamp(y1[i*4+1]/255.0f, 0.06f, 0.99f);
+                float ch6 = y1[i*4+2]/255.0f, ch7 = y1[i*4+3]/255.0f, met = isCutout ? 0.0f : ch6;
 
-                // Soft raymarched heightfield directional micro-shadowing for opaque surface swatches!
                 float selfShad = 1.0f;
                 if (!isCutout && !hasEmissive) {
-                    float h0 = ch7;
                     float maxPen = 0.0f;
                     for (int st = 1; st <= 8; ++st) {
                         float t = float(st) * 1.45f;
-                        float hs = sampleH(px + int(std::round(lx * t * 1.8f)), py + int(std::round(ly * t * 1.8f)));
-                        float pen = (hs - h0) - t * 0.022f;
-                        if (pen > maxPen) maxPen = pen;
+                        maxPen = std::max(maxPen, (sampleH(px + int(std::round(lx*t*1.8f)), py + int(std::round(ly*t*1.8f))) - ch7) - t*0.022f);
                     }
                     selfShad = std::clamp(1.0f - maxPen * 3.8f, 0.22f, 1.0f);
                 }
 
-                // True GGX Cook-Torrance BRDF (matching our Vulkan world renderer!)
-                float NdotL = std::max(0.0f, nx * lx + ny * ly + nz * lz);
-                float NdotV = std::max(0.001f, nz);
-                float hx = lx, hy = ly, hz = lz + 1.0f;
-                float hl = std::sqrt(hx * hx + hy * hy + hz * hz);
-                hx /= hl; hy /= hl; hz /= hl;
-                float NdotH = std::max(0.0f, nx * hx + ny * hy + nz * hz);
-                float VdotH = std::max(0.0f, hz);
-
-                float f0r = 0.04f * (1.0f - met) + r * met;
-                float f0g = 0.04f * (1.0f - met) + g * met;
-                float f0b = 0.04f * (1.0f - met) + b * met;
-                float f5  = std::pow(1.0f - VdotH, 5.0f);
-                float fr  = f0r + (1.0f - f0r) * f5;
-                float fg  = f0g + (1.0f - f0g) * f5;
-                float fb  = f0b + (1.0f - f0b) * f5;
-
-                float a = rough * rough, a2 = a * a;
-                float den = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+                float NdotL = std::max(0.0f, nx*lx + ny*ly + nz*lz), NdotV = std::max(0.001f, nz);
+                float NdotH = std::max(0.0f, nx*hx + ny*hy + nz*hz), f5 = std::pow(1.0f - std::max(0.0f, hz), 5.0f);
+                float a = rough * rough, a2 = a * a, den = NdotH*NdotH*(a2 - 1.0f) + 1.0f;
                 float D = a2 / std::max(3.14159265f * den * den, 1e-5f);
                 float k = (rough + 1.0f) * (rough + 1.0f) * 0.125f;
-                float G = (NdotV / (NdotV * (1.0f - k) + k)) * (NdotL / (NdotL * (1.0f - k) + k));
+                float G = (NdotV / (NdotV*(1.0f - k) + k)) * (NdotL / (NdotL*(1.0f - k) + k));
                 float specScale = (D * G) / std::max(4.0f * NdotV * NdotL, 1e-4f);
 
-                // Warm sunlight + cool sky hemisphere fill + subtle grazing specular environment
-                const float sunR = 2.65f, sunG = 2.48f, sunB = 2.22f;
-                float skyW = 0.5f + 0.5f * ny;
-                float ambR = 0.24f + 0.16f * (1.0f - skyW);
-                float ambG = 0.27f + 0.14f * (1.0f - skyW);
-                float ambB = 0.34f + 0.10f * (1.0f - skyW);
-
-                float cr = ((1.0f - fr) * (1.0f - met) * r / 3.14159265f + fr * specScale) * sunR * NdotL * selfShad
-                         + r * (1.0f - 0.7f * met) * ambR + fr * (1.0f - rough) * 0.45f;
-                float cg = ((1.0f - fg) * (1.0f - met) * g / 3.14159265f + fg * specScale) * sunG * NdotL * selfShad
-                         + g * (1.0f - 0.7f * met) * ambG + fg * (1.0f - rough) * 0.48f;
-                float cb = ((1.0f - fb) * (1.0f - met) * b / 3.14159265f + fb * specScale) * sunB * NdotL * selfShad
-                         + b * (1.0f - 0.7f * met) * ambB + fb * (1.0f - rough) * 0.54f;
-
-                if (hasEmissive) {
-                    cr += r * ch7 * 1.65f;
-                    cg += g * ch7 * 1.65f;
-                    cb += b * ch7 * 1.65f;
+                const float sun[3] = {2.65f, 2.48f, 2.22f}, skyW = 0.5f + 0.5f * ny;
+                const float amb[3] = {0.24f + 0.16f*(1.0f - skyW), 0.27f + 0.14f*(1.0f - skyW), 0.34f + 0.10f*(1.0f - skyW)};
+                const float env[3] = {0.45f, 0.48f, 0.54f};
+                float bg = 0.065f + 0.025f * (float(py) / float(H));
+                for (int c = 0; c < 3; ++c) {
+                    float f0 = 0.04f*(1.0f - met) + alb[c]*met, F = f0 + (1.0f - f0)*f5;
+                    float col = ((1.0f - F)*(1.0f - met)*alb[c]/3.14159265f + F*specScale)*sun[c]*NdotL*selfShad
+                              + alb[c]*(1.0f - 0.7f*met)*amb[c] + F*(1.0f - rough)*env[c];
+                    if (hasEmissive) col += alb[c] * ch7 * 1.65f;
+                    if (isCutout) col = (bg + (c == 2 ? 0.018f : 0.0f))*(1.0f - ch6) + col*ch6;
+                    rgb[i * 3 + c] = toU8(col);
                 }
-                if (isCutout) {
-                    float bg = 0.065f + 0.025f * (float(py) / float(H));
-                    cr = bg * (1.0f - ch6) + cr * ch6;
-                    cg = bg * (1.0f - ch6) + cg * ch6;
-                    cb = (bg + 0.018f) * (1.0f - ch6) + cb * ch6;
-                }
-                auto toU8 = [&](float v) -> uint8_t {
-                    v = std::pow(aces(std::max(0.0f, v)), 1.0f / 2.2f);
-                    return uint8_t(std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f));
-                };
-                rgb[i * 3 + 0] = toU8(cr);
-                rgb[i * 3 + 1] = toU8(cg);
-                rgb[i * 3 + 2] = toU8(cb);
             }
         }
         return rgb;
@@ -1517,130 +1410,32 @@ public:
 private:
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
-    uint32_t qFamily = 0;
     VkQueue queue = VK_NULL_HANDLE;
-    int maxRes = 512;
     bool initialized = false;
-
     VkCommandPool cmdPool = VK_NULL_HANDLE;
     VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkDescriptorPool descPool = VK_NULL_HANDLE;
-    VkImage imgA = VK_NULL_HANDLE, imgB = VK_NULL_HANDLE;
-    VkDeviceMemory memA = VK_NULL_HANDLE, memB = VK_NULL_HANDLE;
-    VkImageView viewA = VK_NULL_HANDLE, viewB = VK_NULL_HANDLE;
-    VkBuffer uboBuf = VK_NULL_HANDLE, rbBuf = VK_NULL_HANDLE;
-    VkDeviceMemory uboMem = VK_NULL_HANDLE, rbMem = VK_NULL_HANDLE;
-
-    VkDescriptorSetLayout dslMat = VK_NULL_HANDLE, dslFol = VK_NULL_HANDLE, dslP2 = VK_NULL_HANDLE;
-    VkPipelineLayout plMat = VK_NULL_HANDLE, plFol = VK_NULL_HANDLE, plP2 = VK_NULL_HANDLE;
-    VkPipeline pipeMat = VK_NULL_HANDLE, pipeFol = VK_NULL_HANDLE, pipeP2 = VK_NULL_HANDLE;
+    vku::Img imgA, imgB;
+    vku::Buf ubo, rb;
+    vku::CompPipe pMat, pFol, pP2;
     VkDescriptorSet dsMat = VK_NULL_HANDLE, dsFol = VK_NULL_HANDLE, dsP2 = VK_NULL_HANDLE;
 
-    uint32_t find_mem(uint32_t bits, VkMemoryPropertyFlags props) const {
-        VkPhysicalDeviceMemoryProperties mp{};
-        vkGetPhysicalDeviceMemoryProperties(pd, &mp);
-        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
-            if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & props) == props) return i;
-        throw std::runtime_error("GpuUniverseSynth: no matching memory type");
-    }
-
-    void create_img_f16(int w, int h, VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
-        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-        ci.extent = {uint32_t(w), uint32_t(h), 1}; ci.mipLevels = 1; ci.arrayLayers = 1;
-        ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ci.usage = VK_IMAGE_USAGE_STORAGE_BIT; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        VK_CHECK(vkCreateImage(device, &ci, nullptr, &img));
-        VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(device, img, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size;
-        ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &mem));
-        VK_CHECK(vkBindImageMemory(device, img, mem, 0));
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R16G16B16A16_SFLOAT;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VK_CHECK(vkCreateImageView(device, &vi, nullptr, &view));
-    }
-
-    void create_ubo(uint64_t sz, VkBuffer& buf, VkDeviceMemory& mem) {
-        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bci.size = sz; bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-        VK_CHECK(vkCreateBuffer(device, &bci, nullptr, &buf));
-        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(device, buf, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size;
-        ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &mem));
-        VK_CHECK(vkBindBufferMemory(device, buf, mem, 0));
-    }
-
-    void create_readback(uint64_t sz, VkBuffer& buf, VkDeviceMemory& mem) {
-        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bci.size = sz; bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        VK_CHECK(vkCreateBuffer(device, &bci, nullptr, &buf));
-        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(device, buf, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size;
-        ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &mem));
-        VK_CHECK(vkBindBufferMemory(device, buf, mem, 0));
-    }
-
-    VkCommandBuffer begin_cmd() const {
-        VK_CHECK(vkResetCommandBuffer(cmdBuf, 0));
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        VK_CHECK(vkBeginCommandBuffer(cmdBuf, &bi));
-        return cmdBuf;
-    }
-
-    void end_submit_wait(VkCommandBuffer cmd) const {
-        VK_CHECK(vkEndCommandBuffer(cmd));
-        VK_CHECK(vkResetFences(device, 1, &fence));
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-        VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
-        VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
-    }
-
-    void barrier_img(VkCommandBuffer cmd, VkImage img, VkImageLayout oldL, VkImageLayout newL,
-                     VkAccessFlags srcA, VkAccessFlags dstA) const {
-        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        b.oldLayout = oldL; b.newLayout = newL;
-        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = img; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        b.srcAccessMask = srcA; b.dstAccessMask = dstA;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &b);
-    }
-
-    double dispatch_two_pass(VkPipeline pipe1, VkPipelineLayout pl1, VkDescriptorSet ds1,
-                             int W, int H, int wrapMode) {
+    double dispatch_two_pass(const vku::CompPipe& p1, VkDescriptorSet ds1, int W, int H, int wrapMode) {
         auto t0 = std::chrono::steady_clock::now();
-        VkCommandBuffer cmd = begin_cmd();
-        int pc1[4] = {W, H, 0, 0};
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe1);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl1, 0, 1, &ds1, 0, nullptr);
-        vkCmdPushConstants(cmd, pl1, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc1);
+        VkCommandBuffer cmd = vku::begin_cmd(cmdBuf);
+        int pc1[4] = {W, H, 0, 0}, pc2[4] = {W, H, wrapMode, 0};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p1.pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p1.pl, 0, 1, &ds1, 0, nullptr);
+        vkCmdPushConstants(cmd, p1.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc1);
         vkCmdDispatch(cmd, (W + 15) / 16, (H + 15) / 16, 1);
-
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 1, &mb, 0, nullptr, 0, nullptr);
-
-        int pc2[4] = {W, H, wrapMode, 0};
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeP2);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plP2, 0, 1, &dsP2, 0, nullptr);
-        vkCmdPushConstants(cmd, plP2, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc2);
+        vku::barrier_comp(cmd, VK_ACCESS_SHADER_READ_BIT);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pP2.pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pP2.pl, 0, 1, &dsP2, 0, nullptr);
+        vkCmdPushConstants(cmd, pP2.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc2);
         vkCmdDispatch(cmd, (W + 15) / 16, (H + 15) / 16, 1);
-
-        end_submit_wait(cmd);
-        auto t1 = std::chrono::steady_clock::now();
-        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        vku::end_submit_wait(device, queue, fence, cmd);
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 };
 

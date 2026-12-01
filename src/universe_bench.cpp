@@ -35,109 +35,15 @@
 #include <shaderc/shaderc.hpp>
 #include <vulkan/vulkan.h>
 
-// -----------------------------------------------------------------------------
-// Minimal 4x4 Column-Major Camera Math
-// -----------------------------------------------------------------------------
-struct Mat4 { float m[16] = {}; };
-
-static Mat4 mat4_mul(const Mat4& a, const Mat4& b) {
-    Mat4 r{};
-    for (int c = 0; c < 4; ++c)
-        for (int row = 0; row < 4; ++row)
-            for (int k = 0; k < 4; ++k)
-                r.m[c * 4 + row] += a.m[k * 4 + row] * b.m[c * 4 + k];
-    return r;
-}
-
-static Mat4 mat4_lookat(univ::Vec3 eye, univ::Vec3 at, univ::Vec3 up) {
-    univ::Vec3 f = univ::norm3(at - eye);
-    univ::Vec3 s = univ::norm3(univ::cross3(f, up));
-    univ::Vec3 u = univ::cross3(s, f);
-    Mat4 r{};
-    r.m[0] = s.x;  r.m[4] = s.y;  r.m[8]  = s.z;  r.m[12] = -univ::dot3(s, eye);
-    r.m[1] = u.x;  r.m[5] = u.y;  r.m[9]  = u.z;  r.m[13] = -univ::dot3(u, eye);
-    r.m[2] = -f.x; r.m[6] = -f.y; r.m[10] = -f.z; r.m[14] =  univ::dot3(f, eye);
-    r.m[15] = 1.0f;
-    return r;
-}
-
-static Mat4 mat4_persp_vk(float fovYDeg, float aspect, float zn, float zf) {
-    float f = 1.0f / std::tan(fovYDeg * 3.14159265f / 360.0f);
-    Mat4 r{};
-    r.m[0] = f / aspect;
-    r.m[5] = -f; // Vulkan Y-down clip space
-    r.m[10] = zf / (zn - zf);
-    r.m[11] = -1.0f;
-    r.m[14] = (zf * zn) / (zn - zf);
-    return r;
-}
-
-static Mat4 mat4_ortho_vk(float l, float r, float b, float t, float zn, float zf) {
-    Mat4 m{};
-    m.m[0]  =  2.0f / (r - l);
-    m.m[5]  = -2.0f / (t - b); // Vulkan Y-down clip space
-    m.m[10] = -1.0f / (zf - zn);
-    m.m[12] = -(r + l) / (r - l);
-    m.m[13] =  (t + b) / (t - b);
-    m.m[14] = -zn / (zf - zn);
-    m.m[15] =  1.0f;
-    return m;
-}
-
-static Mat4 mat4_inv(const Mat4& M) {
-    const float* m = M.m;
-    float inv[16];
-    inv[0]  =  m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
-    inv[4]  = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
-    inv[8]  =  m[4]*m[9]*m[15]  - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
-    inv[12] = -m[4]*m[9]*m[14]  + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
-    inv[1]  = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
-    inv[5]  =  m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
-    inv[9]  = -m[0]*m[9]*m[15]  + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
-    inv[13] =  m[0]*m[9]*m[14]  - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
-    inv[2]  =  m[1]*m[6]*m[15]  - m[1]*m[7]*m[14]  - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7]  - m[13]*m[3]*m[6];
-    inv[6]  = -m[0]*m[6]*m[15]  + m[0]*m[7]*m[14]  + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7]  + m[12]*m[3]*m[6];
-    inv[10] =  m[0]*m[5]*m[15]  - m[0]*m[7]*m[13]  - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7]  - m[12]*m[3]*m[5];
-    inv[14] = -m[0]*m[5]*m[14]  + m[0]*m[6]*m[13]  + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6]  + m[12]*m[2]*m[5];
-    inv[3]  = -m[1]*m[6]*m[11]  + m[1]*m[7]*m[10]  + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7]   + m[9]*m[3]*m[6];
-    inv[7]  =  m[0]*m[6]*m[11]  - m[0]*m[7]*m[10]  - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7]   - m[8]*m[3]*m[6];
-    inv[11] = -m[0]*m[5]*m[11]  + m[0]*m[7]*m[9]   + m[4]*m[1]*m[11] - m[4]*m[3]*m[9]  - m[8]*m[1]*m[7]   + m[8]*m[3]*m[5];
-    inv[15] =  m[0]*m[5]*m[10]  - m[0]*m[6]*m[9]   - m[4]*m[1]*m[10] + m[4]*m[2]*m[9]  + m[8]*m[1]*m[6]   - m[8]*m[2]*m[5];
-    float det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
-    Mat4 r{};
-    if (std::fabs(det) > 1e-12f) {
-        float id = 1.0f / det;
-        for (int i = 0; i < 16; ++i) r.m[i] = inv[i] * id;
-    }
-    return r;
-}
-
-static std::vector<uint32_t> compile_glsl(const char* src, shaderc_shader_kind kind, const char* name) {
-    shaderc::Compiler c;
-    shaderc::CompileOptions o;
-    o.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
-    o.SetOptimizationLevel(shaderc_optimization_level_performance);
-    auto r = c.CompileGlslToSpv(src, kind, name, o);
-    if (r.GetCompilationStatus() != shaderc_compilation_status_success)
-        throw std::runtime_error(std::string("Shader compile error in ") + name + ":\n" + r.GetErrorMessage());
-    return {r.cbegin(), r.cend()};
-}
-
-static void write_ppm_rgb(const std::string& path, int W, int H, const std::vector<uint8_t>& rgb) {
-    std::ofstream f(path, std::ios::binary);
-    f << "P6\n" << W << " " << H << "\n255\n";
-    f.write(reinterpret_cast<const char*>(rgb.data()), std::streamsize(rgb.size()));
-}
-
-static void write_ppm_rgba(const std::string& path, int W, int H, const std::vector<uint8_t>& rgba) {
-    std::vector<uint8_t> rgb(size_t(W) * size_t(H) * 3);
-    for (int i = 0; i < W * H; ++i) {
-        rgb[i * 3 + 0] = rgba[i * 4 + 0];
-        rgb[i * 3 + 1] = rgba[i * 4 + 1];
-        rgb[i * 3 + 2] = rgba[i * 4 + 2];
-    }
-    write_ppm_rgb(path, W, H, rgb);
-}
+using vku::Mat4;
+using vku::mat4_mul;
+using vku::mat4_lookat;
+using vku::mat4_persp_vk;
+using vku::mat4_ortho_vk;
+using vku::mat4_inv;
+using vku::compile_glsl;
+using vku::write_ppm_rgb;
+using vku::write_ppm_rgba;
 
 // -----------------------------------------------------------------------------
 // Vulkan Universe Renderer App
@@ -222,173 +128,52 @@ struct UniverseApp {
     std::array<Bc7Tex, univ::PLANET_TOTAL_MATS> worldTex{};
     std::array<procmat::PlanetMatGPU, univ::PLANET_TOTAL_MATS> worldMats{};
 
-    uint32_t find_mem(uint32_t bits, VkMemoryPropertyFlags props) const {
-        VkPhysicalDeviceMemoryProperties mp{};
-        vkGetPhysicalDeviceMemoryProperties(pd, &mp);
-        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
-            if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & props) == props) return i;
-        throw std::runtime_error("UniverseApp: no matching memory type");
-    }
-
     Buf create_buf(uint64_t sz, VkBufferUsageFlags u, VkMemoryPropertyFlags props) {
-        Buf b{}; b.size = std::max<uint64_t>(sz, 64);
-        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        ci.size = b.size; ci.usage = u;
-        VK_CHECK(vkCreateBuffer(dev, &ci, nullptr, &b.buf));
-        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, b.buf, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size; ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, props);
-        VK_CHECK(vkAllocateMemory(dev, &ai, nullptr, &b.mem));
-        VK_CHECK(vkBindBufferMemory(dev, b.buf, b.mem, 0));
-        return b;
+        auto b = vku::create_buf(pd, dev, std::max<uint64_t>(sz, 64), u, props);
+        return {b.buf, b.mem, b.size};
     }
     void destroy_buf(Buf& b) {
-        if (b.buf) { vkDestroyBuffer(dev, b.buf, nullptr); b.buf = VK_NULL_HANDLE; }
-        if (b.mem) { vkFreeMemory(dev, b.mem, nullptr); b.mem = VK_NULL_HANDLE; }
-        b.size = 0;
+        vku::Buf vb{b.buf, b.mem, b.size, nullptr}; vku::destroy_buf(dev, vb); b = {};
     }
     void upload_buf(const Buf& b, const void* data, uint64_t sz) {
-        if (sz == 0) return;
-        void* p = nullptr;
-        VK_CHECK(vkMapMemory(dev, b.mem, 0, sz, 0, &p));
-        std::memcpy(p, data, sz);
-        vkUnmapMemory(dev, b.mem);
+        if (sz) vku::upload_host_buf(dev, {b.buf, b.mem, b.size, nullptr}, data, sz);
     }
-
-    void create_bc7_img(uint32_t w, uint32_t h, uint32_t mips,
-                        VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
-        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_BC7_UNORM_BLOCK;
-        ci.extent = {w, h, 1}; ci.mipLevels = mips; ci.arrayLayers = 1;
-        ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        VK_CHECK(vkCreateImage(dev, &ci, nullptr, &img));
-        VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(dev, img, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size; ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VK_CHECK(vkAllocateMemory(dev, &ai, nullptr, &mem));
-        VK_CHECK(vkBindImageMemory(dev, img, mem, 0));
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_BC7_UNORM_BLOCK;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1};
-        VK_CHECK(vkCreateImageView(dev, &vi, nullptr, &view));
+    void create_bc7_img(uint32_t w, uint32_t h, uint32_t mips, VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
+        auto im = vku::create_img(pd, dev, w, h, VK_FORMAT_BC7_UNORM_BLOCK,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, mips);
+        img = im.img; mem = im.mem; view = im.view;
     }
-
     void destroy_bc7_tex(Bc7Tex& t) {
-        if (t.v0) { vkDestroyImageView(dev, t.v0, nullptr); t.v0 = VK_NULL_HANDLE; }
-        if (t.p0) { vkDestroyImage(dev, t.p0, nullptr); t.p0 = VK_NULL_HANDLE; }
-        if (t.m0) { vkFreeMemory(dev, t.m0, nullptr); t.m0 = VK_NULL_HANDLE; }
-        if (t.v1) { vkDestroyImageView(dev, t.v1, nullptr); t.v1 = VK_NULL_HANDLE; }
-        if (t.p1) { vkDestroyImage(dev, t.p1, nullptr); t.p1 = VK_NULL_HANDLE; }
-        if (t.m1) { vkFreeMemory(dev, t.m1, nullptr); t.m1 = VK_NULL_HANDLE; }
-        t.bytes = 0;
+        vku::Img i0{t.p0, t.m0, t.v0}, i1{t.p1, t.m1, t.v1};
+        vku::destroy_img(dev, i0); vku::destroy_img(dev, i1);
+        t = {};
     }
 
     void init() {
-        VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-        ai.pApplicationName = "universe_bench"; ai.apiVersion = VK_API_VERSION_1_2;
-        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-        ici.pApplicationInfo = &ai;
-        VK_CHECK(vkCreateInstance(&ici, nullptr, &inst));
-
-        uint32_t nDev = 0; vkEnumeratePhysicalDevices(inst, &nDev, nullptr);
-        std::vector<VkPhysicalDevice> pds(nDev);
-        vkEnumeratePhysicalDevices(inst, &nDev, pds.data());
-        pd = pds[0];
-        for (auto p : pds) {
-            VkPhysicalDeviceProperties pr{}; vkGetPhysicalDeviceProperties(p, &pr);
-            if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { pd = p; break; }
-        }
-        VkPhysicalDeviceProperties props{}; vkGetPhysicalDeviceProperties(pd, &props);
-        gpuName = props.deviceName; tsPeriodNs = double(props.limits.timestampPeriod);
-
-        uint32_t nQ = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nQ, nullptr);
-        std::vector<VkQueueFamilyProperties> qps(nQ);
-        vkGetPhysicalDeviceQueueFamilyProperties(pd, &nQ, qps.data());
-        for (uint32_t i = 0; i < nQ; ++i)
-            if ((qps[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
-                (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) { qFam = i; break; }
-
-        float prio = 1.0f;
-        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-        qci.queueFamilyIndex = qFam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
-
-        VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-        f12.runtimeDescriptorArray = VK_TRUE;
-        f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
-        f12.descriptorBindingPartiallyBound = VK_TRUE;
-        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        f2.pNext = &f12; f2.features.samplerAnisotropy = VK_TRUE;
-
-        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-        dci.pNext = &f2; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
-        VK_CHECK(vkCreateDevice(pd, &dci, nullptr, &dev));
-        vkGetDeviceQueue(dev, qFam, 0, &queue);
-
-        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        cpci.queueFamilyIndex = qFam; cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        VK_CHECK(vkCreateCommandPool(dev, &cpci, nullptr, &cmdPool));
-        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cbai.commandPool = cmdPool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
-        VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmdBuf));
-        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VK_CHECK(vkCreateFence(dev, &fci, nullptr, &fence));
+        vku::init_device("universe_bench", false, inst, pd, dev, qFam, queue, gpuName, tsPeriodNs);
+        vku::create_cmd_pool_and_fence(dev, qFam, cmdPool, cmdBuf, fence);
         VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qpci.queryType = VK_QUERY_TYPE_TIMESTAMP; qpci.queryCount = 8;
         VK_CHECK(vkCreateQueryPool(dev, &qpci, nullptr, &tsPool));
 
-        VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        sci.magFilter = VK_FILTER_LINEAR; sci.minFilter = VK_FILTER_LINEAR;
-        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        sci.anisotropyEnable = VK_TRUE; sci.maxAnisotropy = 8.0f; sci.maxLod = 16.0f;
-        VK_CHECK(vkCreateSampler(dev, &sci, nullptr, &sampAniso));
+        auto mkSamp = [&](VkFilter f, VkSamplerMipmapMode mm, VkSamplerAddressMode am, float aniso, bool cmp) {
+            VkSamplerCreateInfo s{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            s.magFilter = s.minFilter = f; s.mipmapMode = mm;
+            s.addressModeU = s.addressModeV = s.addressModeW = am;
+            s.anisotropyEnable = aniso > 1.0f; s.maxAnisotropy = aniso; s.maxLod = 16.0f;
+            s.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+            s.compareEnable = cmp; s.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+            VkSampler out = VK_NULL_HANDLE; VK_CHECK(vkCreateSampler(dev, &s, nullptr, &out)); return out;
+        };
+        sampAniso        = mkSamp(VK_FILTER_LINEAR,  VK_SAMPLER_MIPMAP_MODE_LINEAR,  VK_SAMPLER_ADDRESS_MODE_REPEAT, 8.0f, false);
+        sampShadow       = mkSamp(VK_FILTER_LINEAR,  VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, 1.0f, true);
+        sampLinearClamp  = mkSamp(VK_FILTER_LINEAR,  VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1.0f, false);
+        sampNearestClamp = mkSamp(VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1.0f, false);
 
-        // Hardware PCF depth-comparison sampler for 2048x2048 directional sun shadow map
-        VkSamplerCreateInfo ssci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        ssci.magFilter = VK_FILTER_LINEAR; ssci.minFilter = VK_FILTER_LINEAR;
-        ssci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-        ssci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-        ssci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-        ssci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-        ssci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-        ssci.compareEnable = VK_TRUE;
-        ssci.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
-        VK_CHECK(vkCreateSampler(dev, &ssci, nullptr, &sampShadow));
-
-        // Linear clamp sampler for HDR bloom pyramid, post-processing & 512x512 terrain geomorphology map
-        VkSamplerCreateInfo lsci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        lsci.magFilter = VK_FILTER_LINEAR; lsci.minFilter = VK_FILTER_LINEAR;
-        lsci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-        lsci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        lsci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        lsci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        VK_CHECK(vkCreateSampler(dev, &lsci, nullptr, &sampLinearClamp));
-
-        // Nearest clamp sampler for crisp non-interpolated depth buffer sampling (GTAO + Contact Shadows)
-        lsci.magFilter = VK_FILTER_NEAREST; lsci.minFilter = VK_FILTER_NEAREST;
-        VK_CHECK(vkCreateSampler(dev, &lsci, nullptr, &sampNearestClamp));
-
-        // Offscreen 1080p HDR Color + Depth Framebuffer, 2048x2048 Shadow Map, Bloom Pyramid, GTAO & 512x512 Geomorphology Map
         auto makeFbImg = [&](uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags u, VkImageAspectFlags asp,
                              VkImage& img, VkDeviceMemory& mem, VkImageView& view) {
-            VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-            ci.imageType = VK_IMAGE_TYPE_2D; ci.format = fmt; ci.extent = {w, h, 1};
-            ci.mipLevels = 1; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
-            ci.tiling = VK_IMAGE_TILING_OPTIMAL; ci.usage = u; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            VK_CHECK(vkCreateImage(dev, &ci, nullptr, &img));
-            VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(dev, img, &mr);
-            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-            mai.allocationSize = mr.size; mai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &mem));
-            VK_CHECK(vkBindImageMemory(dev, img, mem, 0));
-            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-            vi.image = img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt;
-            vi.subresourceRange = {asp, 0, 1, 0, 1};
-            VK_CHECK(vkCreateImageView(dev, &vi, nullptr, &view));
+            auto im = vku::create_img(pd, dev, w, h, fmt, u, 1, asp);
+            img = im.img; mem = im.mem; view = im.view;
         };
         makeFbImg(FB_W, FB_H, VK_FORMAT_R16G16B16A16_SFLOAT,
                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -513,154 +298,78 @@ struct UniverseApp {
         plci.setLayoutCount = 1; plci.pSetLayouts = &dsl;
         VK_CHECK(vkCreatePipelineLayout(dev, &plci, nullptr, &pipeLayout));
 
-        // Grass compute cull layout (0: WorldUBO, 1: TerrainHeightMap, 2: GrassOutSSBO, 3: IndirectCmdSSBO)
-        {
-            VkDescriptorSetLayoutBinding bG[4] = {
-                {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            };
+        auto mkCompLayout = [&](std::initializer_list<VkDescriptorType> types, uint32_t pcBytes,
+                                VkDescriptorSetLayout& outDsl, VkPipelineLayout& outPl) {
+            std::vector<VkDescriptorSetLayoutBinding> b;
+            uint32_t idx = 0;
+            for (auto t : types) b.push_back({idx++, t, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
             VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            ci.bindingCount = 4; ci.pBindings = bG;
-            VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &dslGrass));
+            ci.bindingCount = uint32_t(b.size()); ci.pBindings = b.data();
+            VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &outDsl));
+            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, pcBytes};
             VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-            pl.setLayoutCount = 1; pl.pSetLayouts = &dslGrass;
-            VK_CHECK(vkCreatePipelineLayout(dev, &pl, nullptr, &plGrass));
-        }
-
-        // Post-processing compute descriptor layouts (Bloom + AgX Composite)
-        {
-            VkDescriptorSetLayoutBinding bB[2] = {
-                {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            };
-            VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            ci.bindingCount = 2; ci.pBindings = bB;
-            VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &dslBloom));
-            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
-            VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-            pl.setLayoutCount = 1; pl.pSetLayouts = &dslBloom;
-            pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &pcr;
-            VK_CHECK(vkCreatePipelineLayout(dev, &pl, nullptr, &plBloom));
-
-            VkDescriptorSetLayoutBinding bP[5] = {
-                {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            };
-            ci.bindingCount = 5; ci.pBindings = bP;
-            VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &dslPost));
-            pl.pSetLayouts = &dslPost;
-            VK_CHECK(vkCreatePipelineLayout(dev, &pl, nullptr, &plPost));
-
-            VkDescriptorSetLayoutBinding bA[3] = {
-                {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            };
-            ci.bindingCount = 3; ci.pBindings = bA;
-            VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &dslGtao));
-            pl.pSetLayouts = &dslGtao;
-            VK_CHECK(vkCreatePipelineLayout(dev, &pl, nullptr, &plGtao));
-        }
+            pl.setLayoutCount = 1; pl.pSetLayouts = &outDsl;
+            if (pcBytes) { pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &pcr; }
+            VK_CHECK(vkCreatePipelineLayout(dev, &pl, nullptr, &outPl));
+        };
+        constexpr auto UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        constexpr auto SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        constexpr auto CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        constexpr auto SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        mkCompLayout({UB, CS, SB, SB},      0, dslGrass, plGrass);
+        mkCompLayout({CS, SI},             16, dslBloom, plBloom);
+        mkCompLayout({CS, CS, SI, CS, CS}, 16, dslPost,  plPost);
+        mkCompLayout({UB, CS, SI},         16, dslGtao,  plGtao);
 
         VkDescriptorPoolSize psz[] = {
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         6},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         8},
-            {VK_DESCRIPTOR_TYPE_SAMPLER,                2},
-            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          MAX_TEXTURES},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 26},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          16},
+            {UB, 6}, {SB, 8}, {VK_DESCRIPTOR_TYPE_SAMPLER, 2},
+            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MAX_TEXTURES}, {CS, 26}, {SI, 16},
         };
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpci.maxSets = 24; dpci.poolSizeCount = 6; dpci.pPoolSizes = psz;
         VK_CHECK(vkCreateDescriptorPool(dev, &dpci, nullptr, &descPool));
-        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        dsai.descriptorPool = descPool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &dsl;
-        VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &ds));
+        ds = vku::alloc_ds(dev, descPool, dsl);
 
-        // Allocate post-processing descriptor sets & bind static HDR/Bloom/LDR views
         for (int i = 0; i < BLOOM_MIPS; ++i) {
-            dsai.pSetLayouts = &dslBloom;
-            VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &dsBloomDown[i]));
+            dsBloomDown[i] = vku::alloc_ds(dev, descPool, dslBloom);
             VkDescriptorImageInfo iSrc{sampLinearClamp, (i == 0) ? colorView : bloomView[i - 1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo iDst{VK_NULL_HANDLE, bloomView[i], VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet wb[2] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsBloomDown[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iSrc, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsBloomDown[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iDst, nullptr, nullptr},
-            };
+            VkWriteDescriptorSet wb[] = {vku::w_img(dsBloomDown[i], 0, CS, &iSrc), vku::w_img(dsBloomDown[i], 1, SI, &iDst)};
             vkUpdateDescriptorSets(dev, 2, wb, 0, nullptr);
         }
         for (int i = 0; i < BLOOM_MIPS - 1; ++i) {
-            dsai.pSetLayouts = &dslBloom;
-            VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &dsBloomUp[i]));
+            dsBloomUp[i] = vku::alloc_ds(dev, descPool, dslBloom);
             VkDescriptorImageInfo iSrc{sampLinearClamp, bloomView[i + 1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkDescriptorImageInfo iDst{VK_NULL_HANDLE, bloomView[i], VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet wb[2] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsBloomUp[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iSrc, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsBloomUp[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iDst, nullptr, nullptr},
-            };
+            VkWriteDescriptorSet wb[] = {vku::w_img(dsBloomUp[i], 0, CS, &iSrc), vku::w_img(dsBloomUp[i], 1, SI, &iDst)};
             vkUpdateDescriptorSets(dev, 2, wb, 0, nullptr);
         }
-        {
-            dsai.pSetLayouts = &dslPost;
-            VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &dsPost));
-            VkDescriptorImageInfo iH{sampLinearClamp, colorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkDescriptorImageInfo iB{sampLinearClamp, bloomView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkDescriptorImageInfo iO{VK_NULL_HANDLE, ldrView, VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo iA{sampLinearClamp, aoView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkDescriptorImageInfo iD{sampNearestClamp, depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet wp[5] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPost, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iH, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPost, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iB, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPost, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iO, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPost, 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iA, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPost, 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iD, nullptr, nullptr},
-            };
-            vkUpdateDescriptorSets(dev, 5, wp, 0, nullptr);
+        dsPost = vku::alloc_ds(dev, descPool, dslPost);
+        dsGtao = vku::alloc_ds(dev, descPool, dslGtao);
+        dsGrass = vku::alloc_ds(dev, descPool, dslGrass);
 
-            dsai.pSetLayouts = &dslGtao;
-            VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &dsGtao));
-            VkDescriptorBufferInfo bUg{uboWorld.buf, 0, sizeof(univ::WorldUniformGPU)};
-            VkDescriptorImageInfo iAoDst{VK_NULL_HANDLE, aoView, VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet wa[3] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGtao, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bUg, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGtao, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iD, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGtao, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iAoDst, nullptr, nullptr},
-            };
-            vkUpdateDescriptorSets(dev, 3, wa, 0, nullptr);
-        }
-
-        // Bind static buffer/sampler/shadow/heightmap/grass descriptors
-        VkDescriptorBufferInfo bU{uboWorld.buf, 0, sizeof(univ::WorldUniformGPU)};
-        VkDescriptorBufferInfo bM{ssboMats.buf, 0, VK_WHOLE_SIZE};
-        VkDescriptorBufferInfo bGr{bufGrass.buf, 0, VK_WHOLE_SIZE};
-        VkDescriptorBufferInfo bGi{bufGrassInd.buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo iH{sampLinearClamp, colorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo iB{sampLinearClamp, bloomView[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo iO{VK_NULL_HANDLE, ldrView, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo iA{sampLinearClamp, aoView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo iD{sampNearestClamp, depthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo iAoDst{VK_NULL_HANDLE, aoView, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo iS{sampAniso, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
         VkDescriptorImageInfo iSh{sampShadow, shadowView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
         VkDescriptorImageInfo iHm{sampLinearClamp, terrainHeightView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet ws[6] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bM, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &iS, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iSh, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iHm, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bGr, nullptr},
-        };
-        vkUpdateDescriptorSets(dev, 6, ws, 0, nullptr);
+        VkDescriptorBufferInfo bU{uboWorld.buf, 0, sizeof(univ::WorldUniformGPU)};
+        VkDescriptorBufferInfo bM{ssboMats.buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo bGr{bufGrass.buf, 0, VK_WHOLE_SIZE}, bGi{bufGrassInd.buf, 0, VK_WHOLE_SIZE};
 
-        dsai.pSetLayouts = &dslGrass;
-        VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &dsGrass));
-        VkWriteDescriptorSet wg[4] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGrass, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bU, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGrass, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iHm, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGrass, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bGr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsGrass, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bGi, nullptr},
+        VkWriteDescriptorSet wAll[] = {
+            vku::w_img(dsPost, 0, CS, &iH), vku::w_img(dsPost, 1, CS, &iB), vku::w_img(dsPost, 2, SI, &iO),
+            vku::w_img(dsPost, 3, CS, &iA), vku::w_img(dsPost, 4, CS, &iD),
+            vku::w_buf(dsGtao, 0, UB, &bU), vku::w_img(dsGtao, 1, CS, &iD), vku::w_img(dsGtao, 2, SI, &iAoDst),
+            vku::w_buf(ds, 0, UB, &bU), vku::w_buf(ds, 1, SB, &bM), vku::w_img(ds, 2, VK_DESCRIPTOR_TYPE_SAMPLER, &iS),
+            vku::w_img(ds, 4, CS, &iSh), vku::w_img(ds, 5, CS, &iHm), vku::w_buf(ds, 6, SB, &bGr),
+            vku::w_buf(dsGrass, 0, UB, &bU), vku::w_img(dsGrass, 1, CS, &iHm), vku::w_buf(dsGrass, 2, SB, &bGr), vku::w_buf(dsGrass, 3, SB, &bGi),
         };
-        vkUpdateDescriptorSets(dev, 4, wg, 0, nullptr);
+        vkUpdateDescriptorSets(dev, uint32_t(std::size(wAll)), wAll, 0, nullptr);
 
         // Compile graphics pipelines (Sky, Opaque, Cutout + Opaque/Cutout Shadow Map Passes)
         auto mkMod = [&](const std::vector<uint32_t>& code) {
@@ -669,7 +378,7 @@ struct UniverseApp {
             VkShaderModule m = VK_NULL_HANDLE; VK_CHECK(vkCreateShaderModule(dev, &ci, nullptr, &m));
             return m;
         };
-        auto make_gfx = [&](const char* vsSrc, const std::string& fsSrc, const char* tag,
+        auto make_gfx = [&](const std::string& vsSrc, const std::string& fsSrc, const char* tag,
                             bool hasVertexInput, bool depthWrite, VkCullModeFlags cull,
                             VkRenderPass targetRp, uint32_t vpW, uint32_t vpH,
                             bool isShadowPass, VkCompareOp depthOp = VK_COMPARE_OP_LESS_OR_EQUAL,
@@ -745,7 +454,7 @@ struct UniverseApp {
         pipeShadowCutout = make_gfx(univ::SHADER_UNIV_SHADOW_VERT, univ::build_univ_shadow_cutout_frag(),"univ_sh_ct", true,  true,  VK_CULL_MODE_NONE, rpShadow, SHADOW_RES, SHADOW_RES, true);
 
         // Compile HDR Bloom, AgX Post-Processing & GPU Grass Cull compute pipelines
-        auto make_comp = [&](const char* src, const char* tag, VkPipelineLayout layout) -> VkPipeline {
+        auto make_comp = [&](const std::string& src, const char* tag, VkPipelineLayout layout) -> VkPipeline {
             auto spv = compile_glsl(src, shaderc_glsl_compute_shader, tag);
             VkShaderModule sm = mkMod(spv);
             VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};

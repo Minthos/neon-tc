@@ -12,6 +12,7 @@
 // =============================================================================
 
 #include "gpu_jtc_direct_enc.hpp"
+#include "vk_utils.hpp"
 
 #include <array>
 #include <chrono>
@@ -20,20 +21,10 @@
 #include <string>
 #include <vector>
 
-#include <shaderc/shaderc.hpp>
-
 namespace procmat {
 
 inline std::vector<uint32_t> compile_glsl_comp(const char* src, const char* name) {
-    shaderc::Compiler comp;
-    shaderc::CompileOptions opts;
-    opts.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
-    opts.SetOptimizationLevel(shaderc_optimization_level_performance);
-    auto res = comp.CompileGlslToSpv(src, shaderc_glsl_compute_shader, name, opts);
-    if (res.GetCompilationStatus() != shaderc_compilation_status_success) {
-        throw std::runtime_error(std::string("Compute shader compile error in ") + name + ":\n" + res.GetErrorMessage());
-    }
-    return {res.cbegin(), res.cend()};
+    return vku::compile_glsl(src, shaderc_glsl_compute_shader, name);
 }
 
 // -----------------------------------------------------------------------------
@@ -500,211 +491,91 @@ class GpuProcMaterialSynth {
 public:
     void init(VkPhysicalDevice physDev, VkDevice dev, uint32_t queueFam, VkQueue q,
               uint32_t maxDim, VkImageView encScratchY0, VkImageView encScratchY1) {
-        pd = physDev; device = dev; qFamily = queueFam; queue = q; capDim = maxDim;
-
-        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        cpci.queueFamilyIndex = qFamily;
-        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        VK_CHECK(vkCreateCommandPool(device, &cpci, nullptr, &cmdPool));
-        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cbai.commandPool = cmdPool;
-        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbai.commandBufferCount = 1;
-        VK_CHECK(vkAllocateCommandBuffers(device, &cbai, &cmdBuf));
-        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VK_CHECK(vkCreateFence(device, &fci, nullptr, &fence));
+        pd = physDev; device = dev; queue = q;
+        vku::create_cmd_pool_and_fence(device, queueFam, cmdPool, cmdBuf, fence);
 
         VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16};
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpci.maxSets = 4; dpci.poolSizeCount = 1; dpci.pPoolSizes = &ps;
         VK_CHECK(vkCreateDescriptorPool(device, &dpci, nullptr, &descPool));
 
-        imgA = create_img(capDim, capDim, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
-        imgB = create_img(capDim, capDim, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
+        imgA = vku::create_img(pd, device, maxDim, maxDim, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
+        imgB = vku::create_img(pd, device, maxDim, maxDim, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT);
 
-        // Transition intermediate images to GENERAL once
-        {
-            VkCommandBuffer cmd = begin_cmd();
-            barrier_img(cmd, imgA.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
-            barrier_img(cmd, imgB.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
-            end_submit_wait(cmd);
-        }
+        VkCommandBuffer cmd = vku::begin_cmd(cmdBuf);
+        vku::barrier_img(cmd, imgA.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+        vku::barrier_img(cmd, imgB.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+        vku::end_submit_wait(device, queue, fence, cmd);
 
-        auto make_pipe = [&](const char* glsl, const char* name, uint32_t numImg, uint32_t pcBytes,
-                             VkDescriptorSetLayout& dsl, VkPipelineLayout& pl, VkPipeline& pipe) {
-            std::vector<VkDescriptorSetLayoutBinding> b(numImg);
-            for (uint32_t i = 0; i < numImg; ++i)
-                b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-            VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            dci.bindingCount = numImg; dci.pBindings = b.data();
-            VK_CHECK(vkCreateDescriptorSetLayout(device, &dci, nullptr, &dsl));
-            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, pcBytes};
-            VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-            plci.setLayoutCount = 1; plci.pSetLayouts = &dsl;
-            plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pcr;
-            VK_CHECK(vkCreatePipelineLayout(device, &plci, nullptr, &pl));
-            auto spv = compile_glsl_comp(glsl, name);
-            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            smci.codeSize = spv.size() * 4; smci.pCode = spv.data();
-            VkShaderModule sm = VK_NULL_HANDLE;
-            VK_CHECK(vkCreateShaderModule(device, &smci, nullptr, &sm));
-            VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            pci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
-            pci.layout = pl;
-            VK_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipe));
-            vkDestroyShaderModule(device, sm, nullptr);
+        auto mkImgBindings = [](uint32_t n) {
+            std::vector<VkDescriptorSetLayoutBinding> b(n);
+            for (uint32_t i = 0; i < n; ++i) b[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            return b;
         };
-
-        make_pipe(SHADER_PROCMAT_PASS1, "procmat_p1.comp", 2, 16, dslP1, plP1, pipeP1);
-        make_pipe(SHADER_PROCMAT_PASS2, "procmat_p2.comp", 4, 16, dslP2, plP2, pipeP2);
-
-        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        dsai.descriptorPool = descPool; dsai.descriptorSetCount = 1;
-        dsai.pSetLayouts = &dslP1; VK_CHECK(vkAllocateDescriptorSets(device, &dsai, &dsP1));
-        dsai.pSetLayouts = &dslP2; VK_CHECK(vkAllocateDescriptorSets(device, &dsai, &dsP2));
+        p1 = vku::create_compute_pipe(device, SHADER_PROCMAT_PASS1, "procmat_p1.comp", mkImgBindings(2), 16);
+        p2 = vku::create_compute_pipe(device, SHADER_PROCMAT_PASS2, "procmat_p2.comp", mkImgBindings(4), 16);
+        dsP1 = vku::alloc_ds(device, descPool, p1.dsl);
+        dsP2 = vku::alloc_ds(device, descPool, p2.dsl);
 
         VkDescriptorImageInfo iA{VK_NULL_HANDLE, imgA.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo iB{VK_NULL_HANDLE, imgB.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo iY0{VK_NULL_HANDLE, encScratchY0, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo iY1{VK_NULL_HANDLE, encScratchY1, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet w1[2] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP1, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iA, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP1, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iB, nullptr, nullptr},
+        VkWriteDescriptorSet w[] = {
+            vku::w_img(dsP1, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iA),
+            vku::w_img(dsP1, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iB),
+            vku::w_img(dsP2, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iA),
+            vku::w_img(dsP2, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iB),
+            vku::w_img(dsP2, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0),
+            vku::w_img(dsP2, 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1),
         };
-        VkWriteDescriptorSet w2[4] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP2, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iA, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP2, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iB, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP2, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsP2, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1, nullptr, nullptr},
-        };
-        vkUpdateDescriptorSets(device, 2, w1, 0, nullptr);
-        vkUpdateDescriptorSets(device, 4, w2, 0, nullptr);
+        vkUpdateDescriptorSets(device, 6, w, 0, nullptr);
         initialized = true;
     }
 
     void destroy() {
         if (!initialized) return;
         vkDeviceWaitIdle(device);
-        auto kill = [&](VkPipeline& p, VkPipelineLayout& pl, VkDescriptorSetLayout& dsl) {
-            if (p) vkDestroyPipeline(device, p, nullptr);
-            if (pl) vkDestroyPipelineLayout(device, pl, nullptr);
-            if (dsl) vkDestroyDescriptorSetLayout(device, dsl, nullptr);
-            p = VK_NULL_HANDLE; pl = VK_NULL_HANDLE; dsl = VK_NULL_HANDLE;
-        };
-        kill(pipeP1, plP1, dslP1);
-        kill(pipeP2, plP2, dslP2);
-        destroy_img(imgA); destroy_img(imgB);
+        vku::destroy_pipe(device, p1);
+        vku::destroy_pipe(device, p2);
+        vku::destroy_img(device, imgA);
+        vku::destroy_img(device, imgB);
         if (descPool) vkDestroyDescriptorPool(device, descPool, nullptr);
         if (fence) vkDestroyFence(device, fence, nullptr);
         if (cmdPool) vkDestroyCommandPool(device, cmdPool, nullptr);
         initialized = false;
     }
 
-    // Synthesizes material `matId` at (W, H) directly into GpuJtcDirectEncoder's scratch_y0 / scratch_y1!
-    // Returns GPU synthesis time in ms.
     double synthesize_to_encoder_scratch(int W, int H, int matId, int seed = 1337) {
         auto t0 = std::chrono::steady_clock::now();
-        VkCommandBuffer cmd = begin_cmd();
+        VkCommandBuffer cmd = vku::begin_cmd(cmdBuf);
         int pc1[4] = {W, H, matId, seed};
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeP1);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plP1, 0, 1, &dsP1, 0, nullptr);
-        vkCmdPushConstants(cmd, plP1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), pc1);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p1.pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p1.pl, 0, 1, &dsP1, 0, nullptr);
+        vkCmdPushConstants(cmd, p1.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc1), pc1);
         vkCmdDispatch(cmd, uint32_t((W + 15) / 16), uint32_t((H + 15) / 16), 1);
-
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
-
-        int wrapMode = (matId == PMAT_LEAF_ATLAS) ? 0 : 1;
-        int pc2[4] = {W, H, wrapMode, 0};
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeP2);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plP2, 0, 1, &dsP2, 0, nullptr);
-        vkCmdPushConstants(cmd, plP2, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), pc2);
+        vku::barrier_comp(cmd, VK_ACCESS_SHADER_READ_BIT);
+        int pc2[4] = {W, H, (matId == PMAT_LEAF_ATLAS) ? 0 : 1, 0};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p2.pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p2.pl, 0, 1, &dsP2, 0, nullptr);
+        vkCmdPushConstants(cmd, p2.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc2), pc2);
         vkCmdDispatch(cmd, uint32_t((W + 15) / 16), uint32_t((H + 15) / 16), 1);
-        end_submit_wait(cmd);
-        auto t1 = std::chrono::steady_clock::now();
-        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        vku::end_submit_wait(device, queue, fence, cmd);
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
 private:
-    struct Img { VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; };
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
-    uint32_t qFamily = 0, capDim = 0;
     VkQueue queue = VK_NULL_HANDLE;
     bool initialized = false;
-
     VkCommandPool cmdPool = VK_NULL_HANDLE;
     VkCommandBuffer cmdBuf = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkDescriptorPool descPool = VK_NULL_HANDLE;
-    Img imgA, imgB;
-    VkDescriptorSetLayout dslP1 = VK_NULL_HANDLE, dslP2 = VK_NULL_HANDLE;
-    VkPipelineLayout plP1 = VK_NULL_HANDLE, plP2 = VK_NULL_HANDLE;
-    VkPipeline pipeP1 = VK_NULL_HANDLE, pipeP2 = VK_NULL_HANDLE;
+    vku::Img imgA, imgB;
+    vku::CompPipe p1, p2;
     VkDescriptorSet dsP1 = VK_NULL_HANDLE, dsP2 = VK_NULL_HANDLE;
-
-    uint32_t find_mem(uint32_t bits, VkMemoryPropertyFlags props) const {
-        VkPhysicalDeviceMemoryProperties mp{};
-        vkGetPhysicalDeviceMemoryProperties(pd, &mp);
-        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
-            if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & props) == props) return i;
-        throw std::runtime_error("GpuProcMaterialSynth: no matching memory type");
-    }
-
-    Img create_img(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage) const {
-        Img im{};
-        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ci.imageType = VK_IMAGE_TYPE_2D; ci.format = fmt; ci.extent = {w, h, 1};
-        ci.mipLevels = 1; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
-        ci.tiling = VK_IMAGE_TILING_OPTIMAL; ci.usage = usage; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        VK_CHECK(vkCreateImage(device, &ci, nullptr, &im.img));
-        VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(device, im.img, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size; ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &im.mem));
-        VK_CHECK(vkBindImageMemory(device, im.img, im.mem, 0));
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = im.img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VK_CHECK(vkCreateImageView(device, &vi, nullptr, &im.view));
-        return im;
-    }
-
-    void destroy_img(Img& im) const {
-        if (im.view) vkDestroyImageView(device, im.view, nullptr);
-        if (im.img) vkDestroyImage(device, im.img, nullptr);
-        if (im.mem) vkFreeMemory(device, im.mem, nullptr);
-        im = {};
-    }
-
-    VkCommandBuffer begin_cmd() const {
-        VK_CHECK(vkResetCommandBuffer(cmdBuf, 0));
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        VK_CHECK(vkBeginCommandBuffer(cmdBuf, &bi));
-        return cmdBuf;
-    }
-
-    void end_submit_wait(VkCommandBuffer cmd) const {
-        VK_CHECK(vkEndCommandBuffer(cmd));
-        VK_CHECK(vkResetFences(device, 1, &fence));
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-        VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
-        VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
-    }
-
-    void barrier_img(VkCommandBuffer cmd, VkImage img, VkImageLayout oldL, VkImageLayout newL,
-                     VkAccessFlags srcA, VkAccessFlags dstA) const {
-        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        b.srcAccessMask = srcA; b.dstAccessMask = dstA;
-        b.oldLayout = oldL; b.newLayout = newL;
-        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = img; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-    }
 };
 
 } // namespace procmat

@@ -51,81 +51,24 @@ inline float lenv(V3 a) { return std::sqrt(dotv(a, a)); }
 inline V3 normv(V3 a) { float l = lenv(a); return (l > 1e-8f) ? a * (1.0f / l) : V3{0, 1, 0}; }
 
 struct M4 {
-    float m[16]{}; // column-major
-    static M4 identity() {
-        M4 r{}; r.m[0] = r.m[5] = r.m[10] = r.m[15] = 1.0f; return r;
-    }
-    static M4 translate(V3 t) {
-        M4 r = identity(); r.m[12] = t.x; r.m[13] = t.y; r.m[14] = t.z; return r;
-    }
-    static M4 scale(V3 s) {
-        M4 r{}; r.m[0] = s.x; r.m[5] = s.y; r.m[10] = s.z; r.m[15] = 1.0f; return r;
-    }
-    static M4 rotY(float a) {
-        M4 r = identity(); float c = std::cos(a), s = std::sin(a);
-        r.m[0] = c; r.m[2] = -s; r.m[8] = s; r.m[10] = c; return r;
-    }
-    static M4 rotX(float a) {
-        M4 r = identity(); float c = std::cos(a), s = std::sin(a);
-        r.m[5] = c; r.m[6] = s; r.m[9] = -s; r.m[10] = c; return r;
-    }
-    static M4 rotZ(float a) {
-        M4 r = identity(); float c = std::cos(a), s = std::sin(a);
-        r.m[0] = c; r.m[1] = s; r.m[4] = -s; r.m[5] = c; return r;
-    }
+    float m[16]{};
+    static M4 from(const vku::Mat4& a) { M4 r; std::memcpy(r.m, a.m, sizeof(r.m)); return r; }
+    static M4 identity() { return from(vku::mat4_identity()); }
+    static M4 translate(V3 t) { M4 r = identity(); r.m[12] = t.x; r.m[13] = t.y; r.m[14] = t.z; return r; }
+    static M4 scale(V3 s) { M4 r{}; r.m[0] = s.x; r.m[5] = s.y; r.m[10] = s.z; r.m[15] = 1.0f; return r; }
+    static M4 rotY(float a) { M4 r = identity(); float c = std::cos(a), s = std::sin(a); r.m[0]=c; r.m[2]=-s; r.m[8]=s; r.m[10]=c; return r; }
+    static M4 rotX(float a) { M4 r = identity(); float c = std::cos(a), s = std::sin(a); r.m[5]=c; r.m[6]=s; r.m[9]=-s; r.m[10]=c; return r; }
+    static M4 rotZ(float a) { M4 r = identity(); float c = std::cos(a), s = std::sin(a); r.m[0]=c; r.m[1]=s; r.m[4]=-s; r.m[5]=c; return r; }
     static M4 mul(const M4& a, const M4& b) {
-        M4 r{};
-        for (int col = 0; col < 4; ++col)
-            for (int row = 0; row < 4; ++row)
-                for (int k = 0; k < 4; ++k)
-                    r.m[col * 4 + row] += a.m[k * 4 + row] * b.m[col * 4 + k];
-        return r;
+        vku::Mat4 va, vb; std::memcpy(va.m, a.m, 64); std::memcpy(vb.m, b.m, 64);
+        return from(vku::mat4_mul(va, vb));
     }
-    static M4 lookAt(V3 eye, V3 center, V3 up) {
-        V3 f = normv(center - eye);
-        V3 s = normv(crossv(f, up));
-        V3 u = crossv(s, f);
-        M4 r = identity();
-        r.m[0] = s.x; r.m[4] = s.y; r.m[8]  = s.z; r.m[12] = -dotv(s, eye);
-        r.m[1] = u.x; r.m[5] = u.y; r.m[9]  = u.z; r.m[13] = -dotv(u, eye);
-        r.m[2] = -f.x; r.m[6] = -f.y; r.m[10] = -f.z; r.m[14] = dotv(f, eye);
-        return r;
-    }
-    static M4 perspectiveVk(float fovYRad, float aspect, float zNear, float zFar) {
-        float f = 1.0f / std::tan(fovYRad * 0.5f);
-        M4 r{};
-        r.m[0]  = f / aspect;
-        r.m[5]  = -f; // Vulkan clip-space Y flip
-        r.m[10] = zFar / (zNear - zFar);
-        r.m[11] = -1.0f;
-        r.m[14] = (zFar * zNear) / (zNear - zFar);
-        return r;
+    static M4 lookAt(V3 eye, V3 center, V3 up) { return from(vku::mat4_lookat(eye, center, up)); }
+    static M4 perspectiveVk(float fovYRad, float aspect, float zn, float zf) {
+        return from(vku::mat4_persp_vk(fovYRad * 180.0f / 3.1415926535f, aspect, zn, zf));
     }
     static M4 invert(const M4& in) {
-        double inv[16], m[16];
-        for (int i = 0; i < 16; ++i) m[i] = double(in.m[i]);
-        inv[0]  =  m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
-        inv[4]  = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
-        inv[8]  =  m[4]*m[9]*m[15]  - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
-        inv[12] = -m[4]*m[9]*m[14]  + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
-        inv[1]  = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
-        inv[5]  =  m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
-        inv[9]  = -m[0]*m[9]*m[15]  + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
-        inv[13] =  m[0]*m[9]*m[14]  - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
-        inv[2]  =  m[1]*m[6]*m[15]  - m[1]*m[7]*m[14]  - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7]  - m[13]*m[3]*m[6];
-        inv[6]  = -m[0]*m[6]*m[15]  + m[0]*m[7]*m[14]  + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7]  + m[12]*m[3]*m[6];
-        inv[10] =  m[0]*m[5]*m[15]  - m[0]*m[7]*m[13]  - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7]  - m[12]*m[3]*m[5];
-        inv[14] = -m[0]*m[5]*m[14]  + m[0]*m[6]*m[13]  + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6]  + m[12]*m[2]*m[5];
-        inv[3]  = -m[1]*m[6]*m[11]  + m[1]*m[7]*m[10]  + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7]   + m[9]*m[3]*m[6];
-        inv[7]  =  m[0]*m[6]*m[11]  - m[0]*m[7]*m[10]  - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7]   - m[8]*m[3]*m[6];
-        inv[11] = -m[0]*m[5]*m[11]  + m[0]*m[7]*m[9]   + m[4]*m[1]*m[11] - m[4]*m[3]*m[9]  - m[8]*m[1]*m[7]   + m[8]*m[3]*m[5];
-        inv[15] =  m[0]*m[5]*m[10]  - m[0]*m[6]*m[9]   - m[4]*m[1]*m[10] + m[4]*m[2]*m[9]  + m[8]*m[1]*m[6]   - m[8]*m[2]*m[5];
-        double det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
-        M4 out{};
-        if (std::abs(det) < 1e-18) return identity();
-        double id = 1.0 / det;
-        for (int i = 0; i < 16; ++i) out.m[i] = float(inv[i] * id);
-        return out;
+        vku::Mat4 v; std::memcpy(v.m, in.m, 64); return from(vku::mat4_inv(v));
     }
 };
 
@@ -501,15 +444,7 @@ struct VkBuf { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDL
 struct VkTex { VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; uint64_t bytes = 0; };
 
 void write_ppm(const std::string& path, int W, int H, const std::vector<uint8_t>& rgba) {
-    std::ofstream ofs(path, std::ios::binary);
-    ofs << "P6\n" << W << " " << H << "\n255\n";
-    std::vector<uint8_t> rgb(size_t(W) * H * 3);
-    for (size_t i = 0; i < size_t(W) * H; ++i) {
-        rgb[i * 3 + 0] = rgba[i * 4 + 0];
-        rgb[i * 3 + 1] = rgba[i * 4 + 1];
-        rgb[i * 3 + 2] = rgba[i * 4 + 2];
-    }
-    ofs.write(reinterpret_cast<const char*>(rgb.data()), std::streamsize(rgb.size()));
+    vku::write_ppm_rgba(path, W, H, rgba);
 }
 
 double compute_psnr_rgba(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
@@ -604,15 +539,7 @@ RawMipChain build_raw_mips_toksvig(int W, int H, const std::vector<uint8_t>& y0_
 }
 
 std::vector<uint32_t> compile_glsl_stage(const std::string& src, shaderc_shader_kind kind, const char* name) {
-    shaderc::Compiler comp;
-    shaderc::CompileOptions opts;
-    opts.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
-    opts.SetOptimizationLevel(shaderc_optimization_level_performance);
-    auto res = comp.CompileGlslToSpv(src, kind, name, opts);
-    if (res.GetCompilationStatus() != shaderc_compilation_status_success) {
-        throw std::runtime_error(std::string("GLSL compile error in ") + name + ":\n" + res.GetErrorMessage());
-    }
-    return {res.cbegin(), res.cend()};
+    return vku::compile_glsl(src.c_str(), kind, name);
 }
 
 // -----------------------------------------------------------------------------
@@ -672,97 +599,33 @@ struct PlanetApp {
     std::vector<PropInstance> props;
     std::vector<int> leafTileIds; // maps leaf index -> quadtree.tiles index
 
-    uint32_t find_mem(uint32_t bits, VkMemoryPropertyFlags propsFlags) const {
-        VkPhysicalDeviceMemoryProperties mp{};
-        vkGetPhysicalDeviceMemoryProperties(pd, &mp);
-        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
-            if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & propsFlags) == propsFlags) return i;
-        throw std::runtime_error("PlanetApp: no matching memory type");
-    }
-
     VkBuf create_buf(size_t sz, VkBufferUsageFlags usage, VkMemoryPropertyFlags mprops) const {
-        VkBuf b{}; b.sz = sz;
-        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        ci.size = sz; ci.usage = usage; ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        VK_CHECK(vkCreateBuffer(dev, &ci, nullptr, &b.buf));
-        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(dev, b.buf, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size; ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, mprops);
-        VK_CHECK(vkAllocateMemory(dev, &ai, nullptr, &b.mem));
-        VK_CHECK(vkBindBufferMemory(dev, b.buf, b.mem, 0));
-        return b;
+        auto b = vku::create_buf(pd, dev, sz, usage, mprops); return {b.buf, b.mem, b.size};
     }
-
     void destroy_buf(VkBuf& b) const {
-        if (b.buf) vkDestroyBuffer(dev, b.buf, nullptr);
-        if (b.mem) vkFreeMemory(dev, b.mem, nullptr);
-        b = {};
+        vku::Buf vb{b.buf, b.mem, b.sz, nullptr}; vku::destroy_buf(dev, vb); b = {};
     }
-
     VkTex create_tex(uint32_t w, uint32_t h, uint32_t mips, VkFormat fmt, VkImageUsageFlags usage,
                      VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) const {
-        VkTex t{};
-        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ci.imageType = VK_IMAGE_TYPE_2D; ci.format = fmt; ci.extent = {w, h, 1};
-        ci.mipLevels = mips; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
-        ci.tiling = VK_IMAGE_TILING_OPTIMAL; ci.usage = usage; ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        VK_CHECK(vkCreateImage(dev, &ci, nullptr, &t.img));
-        VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(dev, t.img, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size; ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VK_CHECK(vkAllocateMemory(dev, &ai, nullptr, &t.mem));
-        VK_CHECK(vkBindImageMemory(dev, t.img, t.mem, 0));
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = t.img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = fmt;
-        vi.subresourceRange = {aspect, 0, mips, 0, 1};
-        VK_CHECK(vkCreateImageView(dev, &vi, nullptr, &t.view));
-        t.bytes = mr.size;
-        return t;
+        auto im = vku::create_img(pd, dev, w, h, fmt, usage, mips, aspect);
+        VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(dev, im.img, &mr);
+        return {im.img, im.mem, im.view, mr.size};
     }
-
     void destroy_tex(VkTex& t) const {
-        if (t.view) vkDestroyImageView(dev, t.view, nullptr);
-        if (t.img)  vkDestroyImage(dev, t.img, nullptr);
-        if (t.mem)  vkFreeMemory(dev, t.mem, nullptr);
-        t = {};
+        vku::Img vi{t.img, t.mem, t.view}; vku::destroy_img(dev, vi); t = {};
     }
-
-    VkCommandBuffer begin_cmd() const {
-        VK_CHECK(vkResetCommandBuffer(cmdBuf, 0));
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        VK_CHECK(vkBeginCommandBuffer(cmdBuf, &bi));
-        return cmdBuf;
-    }
-
-    void end_submit_wait(VkCommandBuffer cmd) const {
-        VK_CHECK(vkEndCommandBuffer(cmd));
-        VK_CHECK(vkResetFences(dev, 1, &fence));
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-        VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
-        VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
-    }
-
+    VkCommandBuffer begin_cmd() const { return vku::begin_cmd(cmdBuf); }
+    void end_submit_wait(VkCommandBuffer cmd) const { vku::end_submit_wait(dev, queue, fence, cmd); }
     void barrier_img(VkCommandBuffer cmd, VkImage img, uint32_t mips,
                      VkImageLayout oldL, VkImageLayout newL, VkAccessFlags srcA, VkAccessFlags dstA,
                      VkImageAspectFlags asp = VK_IMAGE_ASPECT_COLOR_BIT) const {
-        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        b.srcAccessMask = srcA; b.dstAccessMask = dstA;
-        b.oldLayout = oldL; b.newLayout = newL;
-        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = img; b.subresourceRange = {asp, 0, mips, 0, 1};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        vku::barrier_img(cmd, img, oldL, newL, srcA, dstA, 0, mips,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, asp);
     }
-
     void upload_to_buf(VkBuf& dst, const void* data, size_t bytes) const {
-        void* p = nullptr;
-        VK_CHECK(vkMapMemory(dev, bufStage.mem, 0, bytes, 0, &p));
-        std::memcpy(p, data, bytes);
-        vkUnmapMemory(dev, bufStage.mem);
+        vku::upload_host_buf(dev, {bufStage.buf, bufStage.mem, bufStage.sz, nullptr}, data, bytes);
         VkCommandBuffer cmd = begin_cmd();
-        VkBufferCopy c{0, 0, bytes};
-        vkCmdCopyBuffer(cmd, bufStage.buf, dst.buf, 1, &c);
+        VkBufferCopy c{0, 0, bytes}; vkCmdCopyBuffer(cmd, bufStage.buf, dst.buf, 1, &c);
         end_submit_wait(cmd);
     }
 
@@ -891,73 +754,8 @@ struct PlanetApp {
     }
 
     void init_vulkan() {
-        VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-        ai.pApplicationName = "planet_bench"; ai.apiVersion = VK_API_VERSION_1_2;
-        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-        ici.pApplicationInfo = &ai;
-        VK_CHECK(vkCreateInstance(&ici, nullptr, &inst));
-
-        uint32_t nDev = 0; vkEnumeratePhysicalDevices(inst, &nDev, nullptr);
-        std::vector<VkPhysicalDevice> pds(nDev);
-        vkEnumeratePhysicalDevices(inst, &nDev, pds.data());
-        pd = pds[0];
-        for (auto p : pds) {
-            VkPhysicalDeviceProperties pr{}; vkGetPhysicalDeviceProperties(p, &pr);
-            if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { pd = p; break; }
-        }
-        VkPhysicalDeviceProperties props{}; vkGetPhysicalDeviceProperties(pd, &props);
-        gpuName = props.deviceName;
-        tsPeriodNs = double(props.limits.timestampPeriod);
-
-        uint32_t nQ = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nQ, nullptr);
-        std::vector<VkQueueFamilyProperties> qps(nQ);
-        vkGetPhysicalDeviceQueueFamilyProperties(pd, &nQ, qps.data());
-        for (uint32_t i = 0; i < nQ; ++i) {
-            if ((qps[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
-                (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) { qFam = i; break; }
-        }
-
-        float prio = 1.0f;
-        VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-        qci.queueFamilyIndex = qFam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
-
-        VkPhysicalDeviceVulkan12Features feat12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-        feat12.runtimeDescriptorArray = VK_TRUE;
-        feat12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
-        feat12.descriptorBindingPartiallyBound = VK_TRUE;
-
-        VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        feat2.pNext = &feat12;
-        feat2.features.samplerAnisotropy = VK_TRUE;
-
-        std::vector<const char*> devExts;
-        {
-            uint32_t ec = 0; vkEnumerateDeviceExtensionProperties(pd, nullptr, &ec, nullptr);
-            std::vector<VkExtensionProperties> eps(ec);
-            vkEnumerateDeviceExtensionProperties(pd, nullptr, &ec, eps.data());
-            for (const auto& ep : eps) {
-                if (std::strcmp(ep.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) {
-                    devExts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-                    break;
-                }
-            }
-        }
-
-        VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-        dci.pNext = &feat2; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = uint32_t(devExts.size());
-        dci.ppEnabledExtensionNames = devExts.empty() ? nullptr : devExts.data();
-        VK_CHECK(vkCreateDevice(pd, &dci, nullptr, &dev));
-        vkGetDeviceQueue(dev, qFam, 0, &queue);
-
-        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        cpci.queueFamilyIndex = qFam; cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        VK_CHECK(vkCreateCommandPool(dev, &cpci, nullptr, &cmdPool));
-        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cbai.commandPool = cmdPool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
-        VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmdBuf));
-        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VK_CHECK(vkCreateFence(dev, &fci, nullptr, &fence));
+        vku::init_device("planet_bench", true, inst, pd, dev, qFam, queue, gpuName, tsPeriodNs);
+        vku::create_cmd_pool_and_fence(dev, qFam, cmdPool, cmdBuf, fence);
         VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qpci.queryType = VK_QUERY_TYPE_TIMESTAMP; qpci.queryCount = 4;
         VK_CHECK(vkCreateQueryPool(dev, &qpci, nullptr, &tsPool));

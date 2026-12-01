@@ -13,6 +13,7 @@
 
 #include "jtc_direct.hpp"
 #include "vk_bench.hpp"
+#include "vk_utils.hpp"
 
 #include <shaderc/shaderc.hpp>
 #include <vulkan/vulkan.h>
@@ -1779,26 +1780,14 @@ public:
         queue = q;
         capDim = maxDim;
 
-        // Command pool + persistent reusable command buffer & fence (zero per-submit alloc/free!)
-        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        cpci.queueFamilyIndex = qFamily;
-        VK_CHECK(vkCreateCommandPool(device, &cpci, nullptr, &cmdPool));
+        // Command pool + persistent reusable command buffer, fence & timestamp pool
+        vku::create_cmd_pool_and_fence(device, qFamily, cmdPool, cmdBuf, cmdFence);
         {
-            VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-            ai.commandPool = cmdPool;
-            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-            ai.commandBufferCount = 1;
-            VK_CHECK(vkAllocateCommandBuffers(device, &ai, &cmdBuf));
-            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            VK_CHECK(vkCreateFence(device, &fci, nullptr, &cmdFence));
-
             VkPhysicalDeviceProperties pdp{};
             vkGetPhysicalDeviceProperties(pd, &pdp);
             tsPeriodNs = double(pdp.limits.timestampPeriod);
             VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-            qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qci.queryCount = 5;
+            qci.queryType = VK_QUERY_TYPE_TIMESTAMP; qci.queryCount = 5;
             VK_CHECK(vkCreateQueryPool(device, &qci, nullptr, &tsPool));
         }
 
@@ -1932,191 +1921,74 @@ public:
                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         VK_CHECK(vkMapMemory(device, bufReadback.mem, 0, rbBytes, 0, &readbackPtr));
 
-        // Build the 7 compute pipelines
-        make_pipe(SHADER_DIR_ENC_STATS, "dir_enc_stats.comp", {
-            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        }, 20, dslStats, plStats, pipeStats);
+        auto mkBnd = [](std::initializer_list<VkDescriptorType> types) {
+            std::vector<VkDescriptorSetLayoutBinding> b;
+            uint32_t idx = 0;
+            for (auto t : types) b.push_back({idx++, t, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+            return b;
+        };
+        constexpr auto SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        constexpr auto SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        constexpr auto UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        constexpr auto CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 
-        make_pipe(SHADER_DIR_ENC_REDUCE, "dir_enc_reduce.comp", {
-            {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        }, 8, dslReduce, plReduce, pipeReduce);
+        make_pipe(SHADER_DIR_ENC_STATS,        "dir_enc_stats.comp",    mkBnd({SI, SI, SB}),                20, dslStats,   plStats,   pipeStats);
+        make_pipe(SHADER_DIR_ENC_REDUCE,       "dir_enc_reduce.comp",   mkBnd({SB, SB}),                     8, dslReduce,  plReduce,  pipeReduce);
+        make_pipe(SHADER_DIR_ENC_PART35,       "dir_enc_part35.comp",   mkBnd({SI, SI, UB, SB}),            16, dslPart35,  plPart35,  pipePart35);
+        make_pipe(SHADER_DIR_ENC_PROJECT,      "dir_enc_project.comp",  mkBnd({SI, SI, SI, SI, UB, SB, SB}),20, dslProj,    plProj,    pipeProj);
+        make_pipe(SHADER_DIR_ENC_DOWNSAMPLE,   "dir_enc_down.comp",     mkBnd({SI, SI, SI, SI}),            20, dslDown,    plDown,    pipeDown);
+        make_pipe(SHADER_DIR_ENC_TOK_INIT,     "dir_enc_tok_init.comp", mkBnd({SI, SI, SI}),                 8, dslTokInit, plTokInit, pipeTokInit);
+        make_pipe(SHADER_DIR_ENC_DOWNSAMPLE_TOK,"dir_enc_down_tok.comp",mkBnd({SI, SI, SI, SI, SI, SI}),    64, dslDownTok, plDownTok, pipeDownTok);
+        make_pipe(SHADER_DIR_ENC_BC7,          "dir_enc_bc7.comp",      mkBnd({SI, SB}),                    64, dslBc7,     plBc7,     pipeBc7);
+        make_pipe(SHADER_DIR_ENC_RIDGE,        "dir_enc_ridge.comp",    mkBnd({SI, SI, CS, CS, SB}),        20, dslRidge,   plRidge,   pipeRidge);
 
-        make_pipe(SHADER_DIR_ENC_PART35, "dir_enc_part35.comp", {
-            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        }, 16, dslPart35, plPart35, pipePart35);
-
-        make_pipe(SHADER_DIR_ENC_PROJECT, "dir_enc_project.comp", {
-            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        }, 20, dslProj, plProj, pipeProj);
-
-        make_pipe(SHADER_DIR_ENC_DOWNSAMPLE, "dir_enc_down.comp", {
-            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        }, 20, dslDown, plDown, pipeDown);
-
-        make_pipe(SHADER_DIR_ENC_TOK_INIT, "dir_enc_tok_init.comp", {
-            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        }, 8, dslTokInit, plTokInit, pipeTokInit);
-
-        make_pipe(SHADER_DIR_ENC_DOWNSAMPLE_TOK, "dir_enc_down_tok.comp", {
-            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        }, 64, dslDownTok, plDownTok, pipeDownTok);
-
-        make_pipe(SHADER_DIR_ENC_BC7, "dir_enc_bc7.comp", {
-            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        }, 64, dslBc7, plBc7, pipeBc7);
-
-        make_pipe(SHADER_DIR_ENC_RIDGE, "dir_enc_ridge.comp", {
-            {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        }, 20, dslRidge, plRidge, pipeRidge);
-
-        // Pre-allocate and permanently bind all static descriptor sets!
-        dsStats    = alloc_ds(dslStats);
-        dsRedStats = alloc_ds(dslReduce);
-        dsRedRidge = alloc_ds(dslReduce);
-        dsPart35   = alloc_ds(dslPart35);
-        dsProj     = alloc_ds(dslProj);
-        dsRidge    = alloc_ds(dslRidge);
-        dsTokInit  = alloc_ds(dslTokInit);
+        // Pre-allocate and permanently bind all static descriptor sets
+        dsStats = alloc_ds(dslStats); dsRedStats = alloc_ds(dslReduce); dsRedRidge = alloc_ds(dslReduce);
+        dsPart35 = alloc_ds(dslPart35); dsProj = alloc_ds(dslProj); dsRidge = alloc_ds(dslRidge); dsTokInit = alloc_ds(dslTokInit);
 
         VkDescriptorImageInfo iY0{VK_NULL_HANDLE, imgY0.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo iY1{VK_NULL_HANDLE, imgY1.view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo iL00{VK_NULL_HANDLE, lat0Views[0], VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo iL10{VK_NULL_HANDLE, lat1Views[0], VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorBufferInfo bSt{bufStats.buf, 0, VK_WHOLE_SIZE};
-        VkDescriptorBufferInfo bRd{bufRidge.buf, 0, VK_WHOLE_SIZE};
-        VkDescriptorBufferInfo bRedOut{bufReduceOut.buf, 0, VK_WHOLE_SIZE};
-        VkDescriptorBufferInfo bPU{bufProjU.buf, 0, VK_WHOLE_SIZE};
-        VkDescriptorBufferInfo bQ{bufQuant.buf, 0, VK_WHOLE_SIZE};
-        VkDescriptorBufferInfo bPart{bufPartOut.buf, 0, VK_WHOLE_SIZE};
-        VkDescriptorBufferInfo bBc{bufBc7Out.buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorImageInfo iT0{VK_NULL_HANDLE, tokViews[0], VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo bSt{bufStats.buf, 0, VK_WHOLE_SIZE}, bRd{bufRidge.buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo bRedOut{bufReduceOut.buf, 0, VK_WHOLE_SIZE}, bPU{bufProjU.buf, 0, VK_WHOLE_SIZE};
+        VkDescriptorBufferInfo bQ{bufQuant.buf, 0, VK_WHOLE_SIZE}, bPart{bufPartOut.buf, 0, VK_WHOLE_SIZE}, bBc{bufBc7Out.buf, 0, VK_WHOLE_SIZE};
 
-        {
-            VkWriteDescriptorSet w[3] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsStats, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsStats, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsStats, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bSt, nullptr},
-            };
-            vkUpdateDescriptorSets(device, 3, w, 0, nullptr);
-        }
-        {
-            VkWriteDescriptorSet w[4] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsRedStats, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bSt, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsRedStats, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bRedOut, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsRedRidge, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bRd, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsRedRidge, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bRedOut, nullptr},
-            };
-            vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
-        }
-        {
-            VkWriteDescriptorSet w[4] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPart35, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPart35, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPart35, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bPU, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsPart35, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bPart, nullptr},
-            };
-            vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
-        }
-        {
-            VkWriteDescriptorSet w[7] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsProj, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsProj, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsProj, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iL00, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsProj, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iL10, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsProj, 4, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bPU, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsProj, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bQ, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsProj, 6, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bPart, nullptr},
-            };
-            vkUpdateDescriptorSets(device, 7, w, 0, nullptr);
-        }
+        VkWriteDescriptorSet wStatic[] = {
+            vku::w_img(dsStats, 0, SI, &iY0), vku::w_img(dsStats, 1, SI, &iY1), vku::w_buf(dsStats, 2, SB, &bSt),
+            vku::w_buf(dsRedStats, 0, SB, &bSt), vku::w_buf(dsRedStats, 1, SB, &bRedOut),
+            vku::w_buf(dsRedRidge, 0, SB, &bRd), vku::w_buf(dsRedRidge, 1, SB, &bRedOut),
+            vku::w_img(dsPart35, 0, SI, &iY0), vku::w_img(dsPart35, 1, SI, &iY1), vku::w_buf(dsPart35, 2, UB, &bPU), vku::w_buf(dsPart35, 3, SB, &bPart),
+            vku::w_img(dsProj, 0, SI, &iY0), vku::w_img(dsProj, 1, SI, &iY1), vku::w_img(dsProj, 2, SI, &iL00), vku::w_img(dsProj, 3, SI, &iL10),
+            vku::w_buf(dsProj, 4, UB, &bPU), vku::w_buf(dsProj, 5, SB, &bQ), vku::w_buf(dsProj, 6, SB, &bPart),
+            vku::w_img(dsTokInit, 0, SI, &iY0), vku::w_img(dsTokInit, 1, SI, &iY1), vku::w_img(dsTokInit, 2, SI, &iT0),
+        };
+        vkUpdateDescriptorSets(device, uint32_t(std::size(wStatic)), wStatic, 0, nullptr);
 
         dsDown.resize(capMips - 1);
-        for (uint32_t m = 0; m + 1 < capMips; ++m) {
-            dsDown[m] = alloc_ds(dslDown);
-            VkDescriptorImageInfo s0{VK_NULL_HANDLE, lat0Views[m], VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo s1{VK_NULL_HANDLE, lat1Views[m], VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo d0{VK_NULL_HANDLE, lat0Views[m + 1], VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo d1{VK_NULL_HANDLE, lat1Views[m + 1], VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet w[4] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDown[m], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &s0, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDown[m], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &s1, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDown[m], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &d0, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDown[m], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &d1, nullptr, nullptr},
-            };
-            vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
-        }
-
-        dsBc7P0.resize(capMips);
-        dsBc7P1.resize(capMips);
-        {
-            VkDescriptorImageInfo iT0{VK_NULL_HANDLE, tokViews[0], VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet wt[3] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsTokInit, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsTokInit, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsTokInit, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iT0, nullptr, nullptr},
-            };
-            vkUpdateDescriptorSets(device, 3, wt, 0, nullptr);
-        }
         dsDownTok.resize(capMips > 1 ? capMips - 1 : 0);
         for (uint32_t m = 0; m + 1 < capMips; ++m) {
-            dsDownTok[m] = alloc_ds(dslDownTok);
-            VkDescriptorImageInfo s0{VK_NULL_HANDLE, lat0Views[m], VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo s1{VK_NULL_HANDLE, lat1Views[m], VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo d0{VK_NULL_HANDLE, lat0Views[m + 1], VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo d1{VK_NULL_HANDLE, lat1Views[m + 1], VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo st{VK_NULL_HANDLE, tokViews[m], VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo dt{VK_NULL_HANDLE, tokViews[m + 1], VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet wt[6] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDownTok[m], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &s0, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDownTok[m], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &s1, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDownTok[m], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &d0, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDownTok[m], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &d1, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDownTok[m], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &st, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsDownTok[m], 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dt, nullptr, nullptr},
+            dsDown[m] = alloc_ds(dslDown); dsDownTok[m] = alloc_ds(dslDownTok);
+            VkDescriptorImageInfo s0{VK_NULL_HANDLE, lat0Views[m], VK_IMAGE_LAYOUT_GENERAL}, s1{VK_NULL_HANDLE, lat1Views[m], VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo d0{VK_NULL_HANDLE, lat0Views[m+1], VK_IMAGE_LAYOUT_GENERAL}, d1{VK_NULL_HANDLE, lat1Views[m+1], VK_IMAGE_LAYOUT_GENERAL};
+            VkDescriptorImageInfo st{VK_NULL_HANDLE, tokViews[m], VK_IMAGE_LAYOUT_GENERAL}, dt{VK_NULL_HANDLE, tokViews[m+1], VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w[] = {
+                vku::w_img(dsDown[m], 0, SI, &s0), vku::w_img(dsDown[m], 1, SI, &s1), vku::w_img(dsDown[m], 2, SI, &d0), vku::w_img(dsDown[m], 3, SI, &d1),
+                vku::w_img(dsDownTok[m], 0, SI, &s0), vku::w_img(dsDownTok[m], 1, SI, &s1), vku::w_img(dsDownTok[m], 2, SI, &d0),
+                vku::w_img(dsDownTok[m], 3, SI, &d1), vku::w_img(dsDownTok[m], 4, SI, &st), vku::w_img(dsDownTok[m], 5, SI, &dt),
             };
-            vkUpdateDescriptorSets(device, 6, wt, 0, nullptr);
+            vkUpdateDescriptorSets(device, 10, w, 0, nullptr);
         }
+        dsBc7P0.resize(capMips); dsBc7P1.resize(capMips);
         for (uint32_t m = 0; m < capMips; ++m) {
-            dsBc7P0[m] = alloc_ds(dslBc7);
-            dsBc7P1[m] = alloc_ds(dslBc7);
-            VkDescriptorImageInfo l0{VK_NULL_HANDLE, lat0Views[m], VK_IMAGE_LAYOUT_GENERAL};
-            VkDescriptorImageInfo l1{VK_NULL_HANDLE, lat1Views[m], VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet w0[2] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsBc7P0[m], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &l0, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsBc7P0[m], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bBc, nullptr},
+            dsBc7P0[m] = alloc_ds(dslBc7); dsBc7P1[m] = alloc_ds(dslBc7);
+            VkDescriptorImageInfo l0{VK_NULL_HANDLE, lat0Views[m], VK_IMAGE_LAYOUT_GENERAL}, l1{VK_NULL_HANDLE, lat1Views[m], VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet w[] = {
+                vku::w_img(dsBc7P0[m], 0, SI, &l0), vku::w_buf(dsBc7P0[m], 1, SB, &bBc),
+                vku::w_img(dsBc7P1[m], 0, SI, &l1), vku::w_buf(dsBc7P1[m], 1, SB, &bBc),
             };
-            VkWriteDescriptorSet w1[2] = {
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsBc7P1[m], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &l1, nullptr, nullptr},
-                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsBc7P1[m], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bBc, nullptr},
-            };
-            vkUpdateDescriptorSets(device, 2, w0, 0, nullptr);
-            vkUpdateDescriptorSets(device, 2, w1, 0, nullptr);
+            vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
         }
         initialized = true;
     }
@@ -2679,127 +2551,54 @@ public:
         double eigVar[8]{};
         bool useGpuPart = false;
         constexpr double alphaBc7 = 0.10;
-        if (plane1_div == 1) {
-            // 1x+1x: diagonalize covTot (minimizes global bounding-box spans for 7/5-bit BC7
-            // endpoints), then solve for the optimal 4+4 channel partition across all C(8,4)/2 = 35
-            // splits 100% on GPU Compute (SHADER_DIR_ENC_PART35 inside Submit 2, zero CPU pixel reads!).
-            double A[64], V[64];
-            for (int r = 0; r < 8; ++r)
-                for (int c = 0; c < 8; ++c)
-                    A[r * 8 + c] = covTot[r][c];
-            jacobi(8, A, V);
-            std::array<int, 8> eigOrd = {0, 1, 2, 3, 4, 5, 6, 7};
-            std::sort(eigOrd.begin(), eigOrd.end(), [&](int a, int b) { return A[a * 8 + a] > A[b * 8 + b]; });
-            double Vord[8][8];
-            for (int k = 0; k < 8; ++k) {
-                int col = eigOrd[k];
-                eigVar[k] = std::max(0.0, A[col * 8 + col]);
-                for (int r = 0; r < 8; ++r) Vord[r][k] = V[r * 8 + col];
-            }
-
-            if (W0 >= 16 && H0 >= 16) {
-                useGpuPart = true;
-                for (int k = 0; k < 8; ++k)
-                    for (int r = 0; r < 8; ++r) Vfinal[r][k] = Vord[r][k];
-            } else {
-                const int fallbackPerm[8] = {0, 2, 4, 6, 1, 3, 5, 7};
-                for (int k = 0; k < 8; ++k) {
-                    int col = fallbackPerm[k];
-                    for (int r = 0; r < 8; ++r) Vfinal[r][k] = Vord[r][col];
-                }
-            }
-        } else if (p1Const) {
-            // 1x+const (div==0): keep exact Eckart-Young-Mirsky top-4 covTot subspace in Plane 0,
-            // then rotate INSIDE that 4D subspace to diagonalize within-4x4-BC7-block covariance!
-            double A[64], V[64];
-            for (int r = 0; r < 8; ++r) for (int c = 0; c < 8; ++c) A[r * 8 + c] = covTot[r][c];
-            jacobi(8, A, V);
-            std::array<int, 8> eigOrd = {0, 1, 2, 3, 4, 5, 6, 7};
-            std::sort(eigOrd.begin(), eigOrd.end(), [&](int a, int b) { return A[a * 8 + a] > A[b * 8 + b]; });
-            double U[8][4]{};
-            for (int k = 0; k < 4; ++k) {
-                int col = eigOrd[k];
-                for (int r = 0; r < 8; ++r) U[r][k] = V[r * 8 + col];
-            }
-            double S[16]{}, Q[16]{};
-            for (int i = 0; i < 4; ++i) {
+        auto diagSubspace4 = [&](const double V[64], const std::array<int, 8>& eigOrd, int colOff,
+                                 const double M[8][8], double alphaM, const double M2[8][8]) {
+            double U[8][4]{}, S[16]{}, Q[16]{};
+            for (int k = 0; k < 4; ++k)
+                for (int r = 0; r < 8; ++r) U[r][k] = V[r * 8 + eigOrd[colOff + k]];
+            for (int i = 0; i < 4; ++i)
                 for (int j = i; j < 4; ++j) {
                     double acc = 0.0;
-                    for (int r = 0; r < 8; ++r) {
-                        double uir = U[r][i];
+                    for (int r = 0; r < 8; ++r)
                         for (int c = 0; c < 8; ++c)
-                            acc += uir * (covHi4[r][c] + alphaBc7 * covTot[r][c]) * U[c][j];
-                    }
+                            acc += U[r][i] * (M[r][c] + alphaM * M2[r][c]) * U[c][j];
                     S[i * 4 + j] = S[j * 4 + i] = acc;
                 }
-            }
             jacobi(4, S, Q);
             std::array<int, 4> ord4 = {0, 1, 2, 3};
             std::sort(ord4.begin(), ord4.end(), [&](int a, int b) { return S[a * 4 + a] > S[b * 4 + b]; });
-            for (int k = 0; k < 4; ++k) {
-                int qc = ord4[k];
+            for (int k = 0; k < 4; ++k)
                 for (int r = 0; r < 8; ++r) {
                     double acc = 0.0;
-                    for (int m = 0; m < 4; ++m) acc += U[r][m] * Q[m * 4 + qc];
-                    Vfinal[r][k] = acc;
+                    for (int m = 0; m < 4; ++m) acc += U[r][m] * Q[m * 4 + ord4[k]];
+                    Vfinal[r][colOff + k] = acc;
                 }
-            }
-            for (int k = 4; k < 8; ++k) {
-                int col = eigOrd[k];
+        };
+
+        double A[64], V[64];
+        const auto& covHiSel = (plane1_div == 4) ? covHi4 : covHi2;
+        for (int r = 0; r < 8; ++r)
+            for (int c = 0; c < 8; ++c)
+                A[r * 8 + c] = (plane1_div == 1 || p1Const) ? covTot[r][c] : (covHiSel[r][c] + 0.05 * covTot[r][c]);
+        jacobi(8, A, V);
+        std::array<int, 8> eigOrd = {0, 1, 2, 3, 4, 5, 6, 7};
+        std::sort(eigOrd.begin(), eigOrd.end(), [&](int a, int b) { return A[a * 8 + a] > A[b * 8 + b]; });
+
+        if (plane1_div == 1) {
+            useGpuPart = (W0 >= 16 && H0 >= 16);
+            const int fallbackPerm[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+            for (int k = 0; k < 8; ++k) {
+                int col = eigOrd[useGpuPart ? k : fallbackPerm[k]];
+                eigVar[k] = std::max(0.0, A[eigOrd[k] * 8 + eigOrd[k]]);
                 for (int r = 0; r < 8; ++r) Vfinal[r][k] = V[r * 8 + col];
             }
+        } else if (p1Const) {
+            diagSubspace4(V, eigOrd, 0, covHi4, alphaBc7, covTot);
+            for (int k = 4; k < 8; ++k)
+                for (int r = 0; r < 8; ++r) Vfinal[r][k] = V[r * 8 + eigOrd[k]];
         } else {
-            // Multi-scale (1x + 1/div x):
-            //   1. Eckart-Young-Mirsky optimal 4D subspace split via Sigma_blend = Sigma_high + alpha * Sigma_tot
-            //      (keeps highest spatial-frequency + quantization-critical modes in 1x Plane 0,
-            //       and puts the spatially smoothest orthogonal 4D subspace in 1/div x Plane 1!)
-            //   2. Inside 1x Plane 0, diagonalize within-4x4-BC7-block covariance (covHi4 + alphaBc7 * covTot)
-            //      to align local variation with BC7 Mode 5/4 rotation axes; inside downsampled Plane 1,
-            //      diagonalize covTot (since 4x4 BC7 blocks span 8x8/16x16 texels).
-            const auto& covHiSel = (plane1_div == 4) ? covHi4 : covHi2;
-            const double alpha = 0.05;
-            double A[64], V[64];
-            for (int r = 0; r < 8; ++r)
-                for (int c = 0; c < 8; ++c)
-                    A[r * 8 + c] = covHiSel[r][c] + alpha * covTot[r][c];
-            jacobi(8, A, V);
-            std::array<int, 8> eigOrd = {0, 1, 2, 3, 4, 5, 6, 7};
-            std::sort(eigOrd.begin(), eigOrd.end(), [&](int a, int b) { return A[a * 8 + a] > A[b * 8 + b]; });
-
-            for (int plane = 0; plane < 2; ++plane) {
-                double U[8][4]{};
-                for (int k = 0; k < 4; ++k) {
-                    int col = eigOrd[plane * 4 + k];
-                    for (int r = 0; r < 8; ++r) U[r][k] = V[r * 8 + col];
-                }
-                double S[16]{}, Q[16]{};
-                for (int i = 0; i < 4; ++i) {
-                    for (int j = i; j < 4; ++j) {
-                        double acc = 0.0;
-                        for (int r = 0; r < 8; ++r) {
-                            double uir = U[r][i];
-                            for (int c = 0; c < 8; ++c) {
-                                double cv = (plane == 0)
-                                    ? (covHi4[r][c] + alphaBc7 * covTot[r][c])
-                                    : covTot[r][c];
-                                acc += uir * cv * U[c][j];
-                            }
-                        }
-                        S[i * 4 + j] = S[j * 4 + i] = acc;
-                    }
-                }
-                jacobi(4, S, Q);
-                std::array<int, 4> ord4 = {0, 1, 2, 3};
-                std::sort(ord4.begin(), ord4.end(), [&](int a, int b) { return S[a * 4 + a] > S[b * 4 + b]; });
-                for (int k = 0; k < 4; ++k) {
-                    int qc = ord4[k];
-                    for (int r = 0; r < 8; ++r) {
-                        double acc = 0.0;
-                        for (int m = 0; m < 4; ++m) acc += U[r][m] * Q[m * 4 + qc];
-                        Vfinal[r][plane * 4 + k] = acc;
-                    }
-                }
-            }
+            diagSubspace4(V, eigOrd, 0, covHi4, alphaBc7, covTot);
+            diagSubspace4(V, eigOrd, 4, covTot, 0.0, covTot);
         }
 
         double Wmat[8][8]{}, Fmat[8][8]{};
@@ -3338,186 +3137,38 @@ private:
     VkDescriptorSet dsStats = VK_NULL_HANDLE, dsRedStats = VK_NULL_HANDLE, dsRedRidge = VK_NULL_HANDLE, dsPart35 = VK_NULL_HANDLE, dsProj = VK_NULL_HANDLE, dsRidge = VK_NULL_HANDLE, dsTokInit = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> dsDown, dsDownTok, dsBc7P0, dsBc7P1;
 
-    uint32_t find_mem(uint32_t bits, VkMemoryPropertyFlags props) const {
-        VkPhysicalDeviceMemoryProperties mp{};
-        vkGetPhysicalDeviceMemoryProperties(pd, &mp);
-        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
-            if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & props) == props) return i;
-        if (props & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) {
-            VkMemoryPropertyFlags fb = props & ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-            for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
-                if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & fb) == fb) return i;
-        }
-        throw std::runtime_error("JtcDirectBC7GpuEncoder: no matching Vulkan memory type");
-    }
-
     Buf create_buf(size_t sz, VkBufferUsageFlags usage, VkMemoryPropertyFlags props) const {
-        Buf b{}; b.size = sz;
-        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        ci.size = sz; ci.usage = usage; ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        VK_CHECK(vkCreateBuffer(device, &ci, nullptr, &b.buf));
-        VkMemoryRequirements mr{};
-        vkGetBufferMemoryRequirements(device, b.buf, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size;
-        ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, props);
-        VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &b.mem));
-        VK_CHECK(vkBindBufferMemory(device, b.buf, b.mem, 0));
-        return b;
+        auto b = vku::create_buf(pd, device, sz, usage, props);
+        return {b.buf, b.mem, b.size};
     }
-
     void destroy_buf(Buf& b) const {
-        if (b.buf) vkDestroyBuffer(device, b.buf, nullptr);
-        if (b.mem) vkFreeMemory(device, b.mem, nullptr);
-        b = {};
+        vku::Buf vb{b.buf, b.mem, b.size, nullptr}; vku::destroy_buf(device, vb); b = {};
     }
-
     Img create_img(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, uint32_t mips) const {
-        Img im{};
-        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ci.imageType = VK_IMAGE_TYPE_2D;
-        ci.format = fmt;
-        ci.extent = {w, h, 1};
-        ci.mipLevels = mips;
-        ci.arrayLayers = 1;
-        ci.samples = VK_SAMPLE_COUNT_1_BIT;
-        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ci.usage = usage;
-        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        VK_CHECK(vkCreateImage(device, &ci, nullptr, &im.img));
-        VkMemoryRequirements mr{};
-        vkGetImageMemoryRequirements(device, im.img, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size;
-        ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &im.mem));
-        VK_CHECK(vkBindImageMemory(device, im.img, im.mem, 0));
-
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = im.img;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = fmt;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1};
-        VK_CHECK(vkCreateImageView(device, &vi, nullptr, &im.view));
-        return im;
+        auto im = vku::create_img(pd, device, w, h, fmt, usage, mips);
+        return {im.img, im.mem, im.view};
     }
-
     VkImageView create_mip_view(VkImage img, VkFormat fmt, uint32_t mip) const {
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = img;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = fmt;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, 0, 1};
-        VkImageView v = VK_NULL_HANDLE;
-        VK_CHECK(vkCreateImageView(device, &vi, nullptr, &v));
-        return v;
+        return vku::make_view(device, img, fmt, mip, 1);
     }
-
     void destroy_img(Img& im) const {
-        if (im.view) vkDestroyImageView(device, im.view, nullptr);
-        if (im.img) vkDestroyImage(device, im.img, nullptr);
-        if (im.mem) vkFreeMemory(device, im.mem, nullptr);
-        im = {};
+        vku::Img vi{im.img, im.mem, im.view}; vku::destroy_img(device, vi); im = {};
     }
-
-    VkCommandBuffer begin_cmd() const {
-        VK_CHECK(vkResetCommandBuffer(cmdBuf, 0));
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        VK_CHECK(vkBeginCommandBuffer(cmdBuf, &bi));
-        return cmdBuf;
-    }
-
-    void end_submit_wait(VkCommandBuffer cmd) const {
-        VK_CHECK(vkEndCommandBuffer(cmd));
-        VK_CHECK(vkResetFences(device, 1, &cmdFence));
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
-        VK_CHECK(vkQueueSubmit(queue, 1, &si, cmdFence));
-        VK_CHECK(vkWaitForFences(device, 1, &cmdFence, VK_TRUE, UINT64_MAX));
-    }
-
+    VkCommandBuffer begin_cmd() const { return vku::begin_cmd(cmdBuf); }
+    void end_submit_wait(VkCommandBuffer cmd) const { vku::end_submit_wait(device, queue, cmdFence, cmd); }
     static void barrier_img(VkCommandBuffer cmd, VkImage img, uint32_t mips,
-                            VkImageLayout oldL, VkImageLayout newL,
-                            VkAccessFlags srcA, VkAccessFlags dstA) {
-        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        b.oldLayout = oldL; b.newLayout = newL;
-        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = img;
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1};
-        b.srcAccessMask = srcA; b.dstAccessMask = dstA;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             0, 0, nullptr, 0, nullptr, 1, &b);
+                            VkImageLayout oldL, VkImageLayout newL, VkAccessFlags srcA, VkAccessFlags dstA) {
+        vku::barrier_img(cmd, img, oldL, newL, srcA, dstA, 0, mips);
     }
-
-    static void barrier_comp(VkCommandBuffer cmd) {
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 1, &mb, 0, nullptr, 0, nullptr);
-    }
-
+    static void barrier_comp(VkCommandBuffer cmd) { vku::barrier_comp(cmd); }
     static void barrier_comp_to_xfer(VkCommandBuffer cmd) {
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 1, &mb, 0, nullptr, 0, nullptr);
+        vku::barrier_comp(cmd, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     }
-
-    VkDescriptorSet alloc_ds(VkDescriptorSetLayout dsl) const {
-        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = descPool;
-        ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &dsl;
-        VkDescriptorSet ds = VK_NULL_HANDLE;
-        VK_CHECK(vkAllocateDescriptorSets(device, &ai, &ds));
-        return ds;
-    }
-
-    void make_pipe(const char* glsl, const char* name,
-                   const std::vector<VkDescriptorSetLayoutBinding>& bnds,
-                   uint32_t pcBytes,
-                   VkDescriptorSetLayout& dsl, VkPipelineLayout& pl, VkPipeline& pipe) const {
-        shaderc::Compiler comp;
-        shaderc::CompileOptions opt;
-        opt.SetOptimizationLevel(shaderc_optimization_level_performance);
-        opt.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
-        auto res = comp.CompileGlslToSpv(glsl, shaderc_glsl_compute_shader, name, opt);
-        if (res.GetCompilationStatus() != shaderc_compilation_status_success) {
-            throw std::runtime_error(std::string("GLSL compile error in ") + name + ":\n" + res.GetErrorMessage());
-        }
-        std::vector<uint32_t> spv(res.cbegin(), res.cend());
-
-        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        smci.codeSize = spv.size() * 4;
-        smci.pCode = spv.data();
-        VkShaderModule sm = VK_NULL_HANDLE;
-        VK_CHECK(vkCreateShaderModule(device, &smci, nullptr, &sm));
-
-        VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dci.bindingCount = uint32_t(bnds.size());
-        dci.pBindings = bnds.data();
-        VK_CHECK(vkCreateDescriptorSetLayout(device, &dci, nullptr, &dsl));
-
-        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, pcBytes};
-        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        plci.setLayoutCount = 1;
-        plci.pSetLayouts = &dsl;
-        if (pcBytes > 0) { plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pcr; }
-        VK_CHECK(vkCreatePipelineLayout(device, &plci, nullptr, &pl));
-
-        VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        cpci.stage.module = sm;
-        cpci.stage.pName = "main";
-        cpci.layout = pl;
-        VK_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe));
-        vkDestroyShaderModule(device, sm, nullptr);
+    VkDescriptorSet alloc_ds(VkDescriptorSetLayout dsl) const { return vku::alloc_ds(device, descPool, dsl); }
+    void make_pipe(const char* glsl, const char* name, const std::vector<VkDescriptorSetLayoutBinding>& bnds,
+                   uint32_t pcBytes, VkDescriptorSetLayout& dsl, VkPipelineLayout& pl, VkPipeline& pipe) const {
+        auto cp = vku::create_compute_pipe(device, glsl, name, bnds, pcBytes);
+        dsl = cp.dsl; pl = cp.pl; pipe = cp.pipe;
     }
 };
 

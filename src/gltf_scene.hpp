@@ -232,98 +232,36 @@ public:
         out.height = dh;
 
         // Decode as UNORM so sRGB bit values pass straight through without double gamma!
-        VkFormat fmt = VK_FORMAT_BC7_UNORM_BLOCK;
-        // Create temporary image, decode, and destroy immediately so we don't leak VRAM across 343 textures!
-        VkImage srcImg = VK_NULL_HANDLE, dstImg = VK_NULL_HANDLE;
-        VkDeviceMemory srcMem = VK_NULL_HANDLE, dstMem = VK_NULL_HANDLE;
-        VkImageView srcView = VK_NULL_HANDLE, dstView = VK_NULL_HANDLE;
-
-        auto make_tmp_img = [&](uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags u,
-                                VkImage& im, VkDeviceMemory& mem, VkImageView& view) {
-            VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-            ici.imageType = VK_IMAGE_TYPE_2D;
-            ici.format = f;
-            ici.extent = {w, h, 1};
-            ici.mipLevels = 1;
-            ici.arrayLayers = 1;
-            ici.samples = VK_SAMPLE_COUNT_1_BIT;
-            ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-            ici.usage = u;
-            VK_CHECK(vkCreateImage(vk->device, &ici, nullptr, &im));
-            VkMemoryRequirements mr{};
-            vkGetImageMemoryRequirements(vk->device, im, &mr);
-            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-            mai.allocationSize = mr.size;
-            mai.memoryTypeIndex = vk->find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            VK_CHECK(vkAllocateMemory(vk->device, &mai, nullptr, &mem));
-            VK_CHECK(vkBindImageMemory(vk->device, im, mem, 0));
-            VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-            ivci.image = im;
-            ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            ivci.format = f;
-            ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            VK_CHECK(vkCreateImageView(vk->device, &ivci, nullptr, &view));
-        };
-
-        make_tmp_img(mw, mh, fmt, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, srcImg, srcMem, srcView);
-        make_tmp_img(uint32_t(dw), uint32_t(dh), VK_FORMAT_R8G8B8A8_UNORM,
-                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, dstImg, dstMem, dstView);
-
-        // Staging buffers (temporary, destroyed right after!)
-        auto make_stg = [&](VkDeviceSize sz, VkBufferUsageFlags u, VkBuffer& b, VkDeviceMemory& m) {
-            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-            bci.size = sz; bci.usage = u; bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-            VK_CHECK(vkCreateBuffer(vk->device, &bci, nullptr, &b));
-            VkMemoryRequirements mr{};
-            vkGetBufferMemoryRequirements(vk->device, b, &mr);
-            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-            mai.allocationSize = mr.size;
-            mai.memoryTypeIndex = vk->find_mem(mr.memoryTypeBits,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            VK_CHECK(vkAllocateMemory(vk->device, &mai, nullptr, &m));
-            VK_CHECK(vkBindBufferMemory(vk->device, b, m, 0));
-        };
-
-        VkBuffer upBuf, dnBuf;
-        VkDeviceMemory upMem, dnMem;
-        make_stg(mipBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, upBuf, upMem);
+        // Create temporary images/buffers and destroy immediately so we don't leak VRAM across 343 textures!
+        vku::Img srcImg = vku::create_img(vk->phys, vk->device, mw, mh, VK_FORMAT_BC7_UNORM_BLOCK,
+                                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        vku::Img dstImg = vku::create_img(vk->phys, vk->device, uint32_t(dw), uint32_t(dh), VK_FORMAT_R8G8B8A8_UNORM,
+                                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        constexpr auto hostFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        vku::Buf upBuf = vku::create_buf(vk->phys, vk->device, mipBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostFlags);
         size_t outBytes = size_t(dw) * dh * 4;
-        make_stg(outBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, dnBuf, dnMem);
+        vku::Buf dnBuf = vku::create_buf(vk->phys, vk->device, outBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostFlags);
+        vku::upload_host_buf(vk->device, upBuf, dds.data.data() + mipOffset, mipBytes);
 
-        void* p = nullptr;
-        VK_CHECK(vkMapMemory(vk->device, upMem, 0, mipBytes, 0, &p));
-        std::memcpy(p, dds.data.data() + mipOffset, mipBytes);
-        vkUnmapMemory(vk->device, upMem);
-
-        // Descriptor set (reusable pool? create tiny temporary pool or reset!)
-        VkDescriptorPoolSize ps[2] = {
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
-        };
+        VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         dpci.maxSets = 1; dpci.poolSizeCount = 2; dpci.pPoolSizes = ps;
-        VkDescriptorPool tmpPool;
-        VK_CHECK(vkCreateDescriptorPool(vk->device, &dpci, nullptr, &tmpPool));
-        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        dsai.descriptorPool = tmpPool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &pipe.dsl;
-        VkDescriptorSet ds;
-        VK_CHECK(vkAllocateDescriptorSets(vk->device, &dsai, &ds));
-        VkDescriptorImageInfo i0{samp, srcView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkDescriptorImageInfo i1{VK_NULL_HANDLE, dstView, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorPool tmpPool; VK_CHECK(vkCreateDescriptorPool(vk->device, &dpci, nullptr, &tmpPool));
+        VkDescriptorSet ds = vku::alloc_ds(vk->device, tmpPool, pipe.dsl);
+        VkDescriptorImageInfo i0{samp, srcImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo i1{VK_NULL_HANDLE, dstImg.view, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet wds[2] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &i0, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &i1, nullptr, nullptr},
+            vku::w_img(ds, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &i0),
+            vku::w_img(ds, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &i1),
         };
         vkUpdateDescriptorSets(vk->device, 2, wds, 0, nullptr);
 
         VkCommandBuffer cmd = vk->begin_cmd();
-        VkContext::img_barrier(cmd, srcImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
-        VkContext::img_barrier(cmd, dstImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
-        VkBufferImageCopy rUp{};
-        rUp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        rUp.imageExtent = {mw, mh, 1};
-        vkCmdCopyBufferToImage(cmd, upBuf, srcImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rUp);
-        VkContext::img_barrier(cmd, srcImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VkContext::img_barrier(cmd, srcImg.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkContext::img_barrier(cmd, dstImg.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+        VkBufferImageCopy rUp{}; rUp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rUp.imageExtent = {mw, mh, 1};
+        vkCmdCopyBufferToImage(cmd, upBuf.buf, srcImg.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rUp);
+        VkContext::img_barrier(cmd, srcImg.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
 
         struct { int w, h, srgb; } pc{dw, dh, 0};
@@ -332,24 +270,21 @@ public:
         vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, (dw + 15) / 16, (dh + 15) / 16, 1);
 
-        VkContext::img_barrier(cmd, dstImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VkContext::img_barrier(cmd, dstImg.img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        VkBufferImageCopy rDn{};
-        rDn.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        rDn.imageExtent = {uint32_t(dw), uint32_t(dh), 1};
-        vkCmdCopyImageToBuffer(cmd, dstImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dnBuf, 1, &rDn);
+        VkBufferImageCopy rDn{}; rDn.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; rDn.imageExtent = {uint32_t(dw), uint32_t(dh), 1};
+        vkCmdCopyImageToBuffer(cmd, dstImg.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dnBuf.buf, 1, &rDn);
         vk->end_submit_wait(cmd);
 
         out.rgba.resize(outBytes);
-        VK_CHECK(vkMapMemory(vk->device, dnMem, 0, outBytes, 0, &p));
+        void* p = nullptr;
+        VK_CHECK(vkMapMemory(vk->device, dnBuf.mem, 0, outBytes, 0, &p));
         std::memcpy(out.rgba.data(), p, outBytes);
-        vkUnmapMemory(vk->device, dnMem);
+        vkUnmapMemory(vk->device, dnBuf.mem);
 
         vkDestroyDescriptorPool(vk->device, tmpPool, nullptr);
-        vkDestroyBuffer(vk->device, upBuf, nullptr); vkFreeMemory(vk->device, upMem, nullptr);
-        vkDestroyBuffer(vk->device, dnBuf, nullptr); vkFreeMemory(vk->device, dnMem, nullptr);
-        vkDestroyImageView(vk->device, srcView, nullptr); vkDestroyImage(vk->device, srcImg, nullptr); vkFreeMemory(vk->device, srcMem, nullptr);
-        vkDestroyImageView(vk->device, dstView, nullptr); vkDestroyImage(vk->device, dstImg, nullptr); vkFreeMemory(vk->device, dstMem, nullptr);
+        vku::destroy_buf(vk->device, upBuf); vku::destroy_buf(vk->device, dnBuf);
+        vku::destroy_img(vk->device, srcImg); vku::destroy_img(vk->device, dstImg);
         return true;
     }
 };

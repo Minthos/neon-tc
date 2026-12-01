@@ -552,25 +552,14 @@ public:
 
     void init(VkPhysicalDevice physDev, VkDevice dev, uint32_t queueFam, VkQueue q,
               VkImageView encScratchY0, VkImageView encScratchY1) {
-        pd = physDev; device = dev; qFamily = queueFam; queue = q;
+        pd = physDev; device = dev; queue = q;
         scratchY0View = encScratchY0; scratchY1View = encScratchY1;
-
-        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        cpci.queueFamilyIndex = qFamily;
-        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        VK_CHECK(vkCreateCommandPool(device, &cpci, nullptr, &cmdPool));
-        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cbai.commandPool = cmdPool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
-        VK_CHECK(vkAllocateCommandBuffers(device, &cbai, &cmdBuf));
-        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VK_CHECK(vkCreateFence(device, &fci, nullptr, &fence));
+        vku::create_cmd_pool_and_fence(device, queueFam, cmdPool, cmdBuf, fence);
 
         VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        sci.magFilter = VK_FILTER_NEAREST; sci.minFilter = VK_FILTER_NEAREST;
+        sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
         sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         VK_CHECK(vkCreateSampler(device, &sci, nullptr, &sampNearestClamp));
 
         VkDescriptorPoolSize ps[] = {
@@ -582,71 +571,30 @@ public:
         dpci.maxSets = 8; dpci.poolSizeCount = 3; dpci.pPoolSizes = ps;
         VK_CHECK(vkCreateDescriptorPool(device, &dpci, nullptr, &descPool));
 
-        // Feature & Edit host-visible SSBOs (64 slots each)
-        bufFeats = create_buf(sizeof(MacroFeatureGPU) * 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        bufEdits = create_buf(sizeof(DynamicEditGPU) * 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        bufReadback = create_buf(TILE_TEX_RES * TILE_TEX_RES * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        constexpr VkMemoryPropertyFlags kHost = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        bufFeats    = vku::create_buf(pd, device, sizeof(MacroFeatureGPU) * 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHost);
+        bufEdits    = vku::create_buf(pd, device, sizeof(DynamicEditGPU) * 64,  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHost);
+        bufReadback = vku::create_buf(pd, device, TILE_TEX_RES * TILE_TEX_RES * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHost);
 
-        // Compile compute pipelines
-        auto make_pipe = [&](const std::string& glsl, const char* name,
-                             const std::vector<VkDescriptorSetLayoutBinding>& b, uint32_t pcBytes,
-                             VkDescriptorSetLayout& dsl, VkPipelineLayout& pl, VkPipeline& pipe) {
-            VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            dci.bindingCount = uint32_t(b.size()); dci.pBindings = b.data();
-            VK_CHECK(vkCreateDescriptorSetLayout(device, &dci, nullptr, &dsl));
-            VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, pcBytes};
-            VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-            plci.setLayoutCount = 1; plci.pSetLayouts = &dsl;
-            plci.pushConstantRangeCount = 1; plci.pPushConstantRanges = &pcr;
-            VK_CHECK(vkCreatePipelineLayout(device, &plci, nullptr, &pl));
-            auto spv = procmat::compile_glsl_comp(glsl.c_str(), name);
-            VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            smci.codeSize = spv.size() * 4; smci.pCode = spv.data();
-            VkShaderModule sm = VK_NULL_HANDLE;
-            VK_CHECK(vkCreateShaderModule(device, &smci, nullptr, &sm));
-            VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            pci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
-            pci.layout = pl;
-            VK_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipe));
-            vkDestroyShaderModule(device, sm, nullptr);
-        };
-
-        make_pipe(build_shader_quadtree_height(), "qt_height.comp", {
+        pHeight = vku::create_compute_pipe(device, build_shader_quadtree_height().c_str(), "qt_height.comp", {
             {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        }, 48, dslHeight, plHeight, pipeHeight);
-
-        make_pipe(build_shader_terrain_pbr_synth(), "qt_pbr_synth.comp", {
+        }, 48);
+        pSynth = vku::create_compute_pipe(device, build_shader_terrain_pbr_synth().c_str(), "qt_pbr_synth.comp", {
             {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        }, 32, dslSynth, plSynth, pipeSynth);
+        }, 32);
+        dsHeight = vku::alloc_ds(device, descPool, pHeight.dsl);
+        dsSynth  = vku::alloc_ds(device, descPool, pSynth.dsl);
 
-        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        dsai.descriptorPool = descPool; dsai.descriptorSetCount = 1;
-        dsai.pSetLayouts = &dslHeight; VK_CHECK(vkAllocateDescriptorSets(device, &dsai, &dsHeight));
-        dsai.pSetLayouts = &dslSynth;  VK_CHECK(vkAllocateDescriptorSets(device, &dsai, &dsSynth));
-
-        // Populate deliberate planetary macro features!
         populate_default_planet_features();
         upload_feature_buffers();
-
-        // Build cascaded 5-level quadtree focused on the showcase region (world [-2048, 2048] down to 128m tiles!):
-        //   Level 0: 1 root tile   (4096 m x 4096 m, [-2048, +2048])
-        //   Level 1: 4 tiles       (2048 m x 2048 m)
-        //   Level 2: 4 inner tiles (1024 m x 1024 m around center [-1024, +1024])
-        //   Level 3: 4 inner tiles ( 512 m x  512 m around center [-512, +512])
-        //   Level 4: 4 inner tiles ( 256 m x  256 m around center [-256, +256])
-        //   Level 5: 4 inner tiles ( 128 m x  128 m around center [-128, +128] -> 0.51 m/texel macro+meso!)
         build_cascaded_hierarchy();
         detect_memory_budget_ext();
-
         initialized = true;
     }
 
@@ -655,26 +603,18 @@ public:
         vkDeviceWaitIdle(device);
         destroy_raw_tile_pool();
         for (auto& t : tiles) {
-            if (t.heightView) vkDestroyImageView(device, t.heightView, nullptr);
-            if (t.heightImg)  vkDestroyImage(device, t.heightImg, nullptr);
-            if (t.heightMem)  vkFreeMemory(device, t.heightMem, nullptr);
-            if (t.bc7P0View)  vkDestroyImageView(device, t.bc7P0View, nullptr);
-            if (t.bc7P0Img)   vkDestroyImage(device, t.bc7P0Img, nullptr);
-            if (t.bc7P0Mem)   vkFreeMemory(device, t.bc7P0Mem, nullptr);
-            if (t.bc7P1View)  vkDestroyImageView(device, t.bc7P1View, nullptr);
-            if (t.bc7P1Img)   vkDestroyImage(device, t.bc7P1Img, nullptr);
-            if (t.bc7P1Mem)   vkFreeMemory(device, t.bc7P1Mem, nullptr);
+            auto kill3 = [&](VkImageView& v, VkImage& im, VkDeviceMemory& m) {
+                if (v) vkDestroyImageView(device, v, nullptr);
+                if (im) vkDestroyImage(device, im, nullptr);
+                if (m) vkFreeMemory(device, m, nullptr);
+            };
+            kill3(t.heightView, t.heightImg, t.heightMem);
+            kill3(t.bc7P0View, t.bc7P0Img, t.bc7P0Mem);
+            kill3(t.bc7P1View, t.bc7P1Img, t.bc7P1Mem);
         }
         tiles.clear();
-        auto kill = [&](VkPipeline& p, VkPipelineLayout& pl, VkDescriptorSetLayout& dsl) {
-            if (p) vkDestroyPipeline(device, p, nullptr);
-            if (pl) vkDestroyPipelineLayout(device, pl, nullptr);
-            if (dsl) vkDestroyDescriptorSetLayout(device, dsl, nullptr);
-            p = VK_NULL_HANDLE; pl = VK_NULL_HANDLE; dsl = VK_NULL_HANDLE;
-        };
-        kill(pipeHeight, plHeight, dslHeight);
-        kill(pipeSynth, plSynth, dslSynth);
-        destroy_buf(bufFeats); destroy_buf(bufEdits); destroy_buf(bufReadback);
+        vku::destroy_pipe(device, pHeight); vku::destroy_pipe(device, pSynth);
+        vku::destroy_buf(device, bufFeats); vku::destroy_buf(device, bufEdits); vku::destroy_buf(device, bufReadback);
         if (sampNearestClamp) vkDestroySampler(device, sampNearestClamp, nullptr);
         if (descPool) vkDestroyDescriptorPool(device, descPool, nullptr);
         if (fence) vkDestroyFence(device, fence, nullptr);
@@ -688,187 +628,64 @@ public:
     uint32_t num_edits() const { return uint32_t(dynamicEdits.size()); }
 
     void populate_default_planet_features() {
-        macroFeatures.clear();
-        // Deliberate planetary composition visible both from orbit AND from the ground showcase at (0, 0):
-        // 1. Broad central highland continent
-        macroFeatures.push_back({   0.0f,    0.0f, 1900.0f,  52.0f, 1.0f, 0.0f, 0.5f, FEAT_CONTINENT});
-        // 2. Dramatic ridged alpine mountain range sweeping across the northern horizon
-        macroFeatures.push_back({ -80.0f, -520.0f,  980.0f, 185.0f, 0.94f, 0.34f, 0.30f, FEAT_RIDGE});
-        // 3. Secondary eastern ridge framing the valley
-        macroFeatures.push_back({ 680.0f,  120.0f,  720.0f, 140.0f, -0.30f, 0.95f, 0.32f, FEAT_RIDGE});
-        // 4. Iconic stratovolcano with sunken caldera to the northwest
-        macroFeatures.push_back({-580.0f, -440.0f,  460.0f, 245.0f, 0.0f, 0.0f, 0.19f, FEAT_VOLCANO});
-        // 5. Large ancient asteroid impact basin with central peak to the southwest
-        macroFeatures.push_back({-460.0f,  430.0f,  340.0f,  72.0f, 0.0f, 0.0f, 1.0f, FEAT_CRATER});
-        // 6. Medium crisp crater on the eastern flank
-        macroFeatures.push_back({ 280.0f, -210.0f,  145.0f,  34.0f, 0.0f, 0.0f, 0.0f, FEAT_CRATER});
-        // 7. Small fresh crater near the showcase overlook
-        macroFeatures.push_back({  95.0f,  105.0f,   58.0f,  14.0f, 0.0f, 0.0f, 0.0f, FEAT_CRATER});
-        // 8. Winding river valley / canyon south-east of the showcase plateau
-        macroFeatures.push_back({ 240.0f,  340.0f,  900.0f,  44.0f, 0.78f, -0.62f, 0.14f, FEAT_VALLEY});
+        macroFeatures = {
+            {   0.0f,    0.0f, 1900.0f,  52.0f,  1.00f,  0.00f, 0.50f, FEAT_CONTINENT},
+            { -80.0f, -520.0f,  980.0f, 185.0f,  0.94f,  0.34f, 0.30f, FEAT_RIDGE},
+            { 680.0f,  120.0f,  720.0f, 140.0f, -0.30f,  0.95f, 0.32f, FEAT_RIDGE},
+            {-580.0f, -440.0f,  460.0f, 245.0f,  0.00f,  0.00f, 0.19f, FEAT_VOLCANO},
+            {-460.0f,  430.0f,  340.0f,  72.0f,  0.00f,  0.00f, 1.00f, FEAT_CRATER},
+            { 280.0f, -210.0f,  145.0f,  34.0f,  0.00f,  0.00f, 0.00f, FEAT_CRATER},
+            {  95.0f,  105.0f,   58.0f,  14.0f,  0.00f,  0.00f, 0.00f, FEAT_CRATER},
+            { 240.0f,  340.0f,  900.0f,  44.0f,  0.78f, -0.62f, 0.14f, FEAT_VALLEY},
+        };
     }
 
     void upload_feature_buffers() {
-        void* p = nullptr;
-        if (!macroFeatures.empty()) {
-            VK_CHECK(vkMapMemory(device, bufFeats.mem, 0, sizeof(MacroFeatureGPU) * macroFeatures.size(), 0, &p));
-            std::memcpy(p, macroFeatures.data(), sizeof(MacroFeatureGPU) * macroFeatures.size());
-            vkUnmapMemory(device, bufFeats.mem);
-        }
-        if (!dynamicEdits.empty()) {
-            VK_CHECK(vkMapMemory(device, bufEdits.mem, 0, sizeof(DynamicEditGPU) * dynamicEdits.size(), 0, &p));
-            std::memcpy(p, dynamicEdits.data(), sizeof(DynamicEditGPU) * dynamicEdits.size());
-            vkUnmapMemory(device, bufEdits.mem);
-        }
+        if (!macroFeatures.empty()) vku::upload_host_buf(device, bufFeats, macroFeatures.data(), sizeof(MacroFeatureGPU) * macroFeatures.size());
+        if (!dynamicEdits.empty())  vku::upload_host_buf(device, bufEdits, dynamicEdits.data(),  sizeof(DynamicEditGPU)  * dynamicEdits.size());
     }
 
-    // Add a persistent dynamic edit (player dig, fresh meteor crater, etc.) and mark overlapping tiles dirty!
     int add_dynamic_edit(const DynamicEditGPU& edit) {
         dynamicEdits.push_back(edit);
         upload_feature_buffers();
         int marked = 0;
         const float rPad = edit.radius * 1.9f;
         for (auto& t : tiles) {
-            float gutterW = (float(TILE_GUTTER) / float(TILE_INNER_RES)) * t.size;
-            float minX = t.originX - gutterW - rPad;
-            float maxX = t.originX + t.size + gutterW + rPad;
-            float minZ = t.originZ - gutterW - rPad;
-            float maxZ = t.originZ + t.size + gutterW + rPad;
-            if (edit.cx >= minX && edit.cx <= maxX && edit.cz >= minZ && edit.cz <= maxZ) {
-                t.dirty = true;
-                ++marked;
-            }
+            float g = (float(TILE_GUTTER) / float(TILE_INNER_RES)) * t.size + rPad;
+            if (edit.cx >= t.originX - g && edit.cx <= t.originX + t.size + g &&
+                edit.cz >= t.originZ - g && edit.cz <= t.originZ + t.size + g) { t.dirty = true; ++marked; }
         }
         return marked;
     }
 
-    // Re-bake all dirty tiles top-down (height cascade + PBR synth + zero-copy JTC-Direct-BC7 encode).
-    // If `onTileBaked` is provided, caller can also capture raw RGBA8 scratch images before encoding.
     RebakeStats bake_dirty_tiles(jtc::JtcDirectBC7GpuEncoder& enc, double rdLambda,
                                  bool toksvigNormals = true,
                                  const std::function<void(QuadTile&)>& afterSynthHook = nullptr) {
         RebakeStats st{};
         auto tAll0 = std::chrono::steady_clock::now();
-
-        // Sort order: tiles are already stored top-down (level 0 -> level 5), so parents always bake before children!
-        static const float kOctFreq[6] = {0.0005f, 0.0022f, 0.0052f, 0.0115f, 0.026f, 0.062f};
-        static const float kOctAmp[6]  = {0.0f,    14.0f,   7.2f,    3.4f,    1.45f,  0.55f};
+        static constexpr float kOctFreq[6] = {0.0005f, 0.0022f, 0.0052f, 0.0115f, 0.026f, 0.062f};
+        static constexpr float kOctAmp[6]  = {0.0f,    14.0f,   7.2f,    3.4f,    1.45f,  0.55f};
 
         for (auto& t : tiles) {
             if (!t.dirty) continue;
-
-            // Step 1: Cascaded GPU heightfield (parent bicubic + single simplex octave + features/edits)
             auto th0 = std::chrono::steady_clock::now();
-            {
-                VkImageView pView = (t.parentId >= 0) ? tiles[t.parentId].heightView : t.heightView;
-                VkDescriptorImageInfo iPar{sampNearestClamp, pView, VK_IMAGE_LAYOUT_GENERAL};
-                VkDescriptorImageInfo iDst{VK_NULL_HANDLE, t.heightView, VK_IMAGE_LAYOUT_GENERAL};
-                VkDescriptorBufferInfo bF{bufFeats.buf, 0, VK_WHOLE_SIZE};
-                VkDescriptorBufferInfo bE{bufEdits.buf, 0, VK_WHOLE_SIZE};
-                VkWriteDescriptorSet w[4] = {
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHeight, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iPar, nullptr, nullptr},
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHeight, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iDst, nullptr, nullptr},
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHeight, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bF, nullptr},
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHeight, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bE, nullptr},
-                };
-                vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
+            dispatch_tile_height(t, kOctFreq[std::min(t.level, 5)], kOctAmp[std::min(t.level, 5)]);
+            st.heightMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
+            if (!t.isLeaf) { t.dirty = false; continue; }
 
-                struct HeightPC {
-                    float ox, oz, size; int level;
-                    float pux, puz, pscale; uint32_t nFeats;
-                    uint32_t nEdits; int hasParent; float freq, amp;
-                } pc{};
-                pc.ox = t.originX; pc.oz = t.originZ; pc.size = t.size; pc.level = t.level;
-                if (t.parentId >= 0) {
-                    const auto& pt = tiles[t.parentId];
-                    pc.pux = (t.originX - pt.originX) / pt.size;
-                    pc.puz = (t.originZ - pt.originZ) / pt.size;
-                    pc.pscale = t.size / pt.size;
-                    pc.hasParent = 1;
-                } else {
-                    pc.hasParent = 0;
-                }
-                pc.nFeats = uint32_t(macroFeatures.size());
-                pc.nEdits = uint32_t(dynamicEdits.size());
-                pc.freq = kOctFreq[std::min(t.level, 5)];
-                pc.amp  = kOctAmp[std::min(t.level, 5)];
-
-                VkCommandBuffer cmd = begin_cmd();
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHeight);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plHeight, 0, 1, &dsHeight, 0, nullptr);
-                vkCmdPushConstants(cmd, plHeight, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-                vkCmdDispatch(cmd, TILE_TEX_RES / 16, TILE_TEX_RES / 16, 1);
-                end_submit_wait(cmd);
-            }
-            auto th1 = std::chrono::steady_clock::now();
-            st.heightMs += std::chrono::duration<double, std::milli>(th1 - th0).count();
-
-            // Only leaf tiles (tiles actually rendered) need PBR synth & BC7 texture bake!
-            // Non-leaf interior nodes serve purely as cascaded heightfield parents (still fast!).
-            if (!t.isLeaf) {
-                t.dirty = false;
-                continue;
-            }
-
-            // Step 2: Synthesize 8-ch PBR surface directly into GpuJtcDirectEncoder scratch images!
             auto ts0 = std::chrono::steady_clock::now();
-            {
-                VkDescriptorImageInfo iH{VK_NULL_HANDLE, t.heightView, VK_IMAGE_LAYOUT_GENERAL};
-                VkDescriptorImageInfo iY0{VK_NULL_HANDLE, scratchY0View, VK_IMAGE_LAYOUT_GENERAL};
-                VkDescriptorImageInfo iY1{VK_NULL_HANDLE, scratchY1View, VK_IMAGE_LAYOUT_GENERAL};
-                VkDescriptorBufferInfo bF{bufFeats.buf, 0, VK_WHOLE_SIZE};
-                VkWriteDescriptorSet w[4] = {
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsSynth, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iH, nullptr, nullptr},
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsSynth, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0, nullptr, nullptr},
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsSynth, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1, nullptr, nullptr},
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsSynth, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bF, nullptr},
-                };
-                vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
-
-                struct SynthPC { float ox, oz, size; uint32_t nFeats; int level, p0, p1, p2; } pc{};
-                pc.ox = t.originX; pc.oz = t.originZ; pc.size = t.size;
-                pc.nFeats = uint32_t(macroFeatures.size()); pc.level = t.level;
-
-                VkCommandBuffer cmd = begin_cmd();
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeSynth);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plSynth, 0, 1, &dsSynth, 0, nullptr);
-                vkCmdPushConstants(cmd, plSynth, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-                vkCmdDispatch(cmd, TILE_TEX_RES / 16, TILE_TEX_RES / 16, 1);
-                end_submit_wait(cmd);
-            }
-            auto ts1 = std::chrono::steady_clock::now();
-            st.synthMs += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
-
+            dispatch_tile_synth(t, scratchY0View, scratchY1View, nullptr);
+            st.synthMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
             if (afterSynthHook) afterSynthHook(t);
 
-            // Step 3: Zero-copy GPU encode -> JTC-Direct-BC7!
             auto te0 = std::chrono::steady_clock::now();
-            auto allocTile = [&](int chosenDiv, int numMips0, int w1, int h1, int numMips1,
-                                 VkImage& p0, VkImageView& v0, VkImage& p1, VkImageView& v1) {
-                t.chosenDiv = chosenDiv;
-                if (t.bc7P0View) vkDestroyImageView(device, t.bc7P0View, nullptr);
-                if (t.bc7P0Img)  vkDestroyImage(device, t.bc7P0Img, nullptr);
-                if (t.bc7P0Mem)  vkFreeMemory(device, t.bc7P0Mem, nullptr);
-                if (t.bc7P1View) vkDestroyImageView(device, t.bc7P1View, nullptr);
-                if (t.bc7P1Img)  vkDestroyImage(device, t.bc7P1Img, nullptr);
-                if (t.bc7P1Mem)  vkFreeMemory(device, t.bc7P1Mem, nullptr);
-                create_bc7_img(TILE_TEX_RES, TILE_TEX_RES, uint32_t(numMips0), t.bc7P0Img, t.bc7P0Mem, t.bc7P0View);
-                create_bc7_img(uint32_t(w1), uint32_t(h1), uint32_t(numMips1), t.bc7P1Img, t.bc7P1Mem, t.bc7P1View);
-                p0 = t.bc7P0Img; v0 = t.bc7P0View; p1 = t.bc7P1Img; v1 = t.bc7P1View;
-            };
-            t.bc7Bytes = enc.encode_from_gpu_images_adaptive(
-                TILE_TEX_RES, TILE_TEX_RES, /*hasCh7=*/true, rdLambda, allocTile,
-                t.matGPU.M0, t.matGPU.M1, t.matGPU.bias, &t.chosenDiv,
-                toksvigNormals, t.matGPU.latMean0, t.matGPU.latMean1);
-            t.matGPU.flags = 1u;
-            auto te1 = std::chrono::steady_clock::now();
-            st.encMs += std::chrono::duration<double, std::milli>(te1 - te0).count();
+            t.bc7Bytes = encode_tile_bc7(t, enc, rdLambda, toksvigNormals, VK_NULL_HANDLE, VK_NULL_HANDLE);
+            st.encMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
             st.totalBc7Bytes += t.bc7Bytes;
             ++st.tilesBaked;
             t.dirty = false;
         }
-        auto tAll1 = std::chrono::steady_clock::now();
-        st.totalMs = std::chrono::duration<double, std::milli>(tAll1 - tAll0).count();
+        st.totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tAll0).count();
         return st;
     }
 
@@ -1044,43 +861,10 @@ public:
             }
             t.lastTouchedFrame = curFrame;
 
-            // Step 2: Synthesize 8-ch PBR straight into rawPool[slot] Mip 0 + GPU Blit Mip Chain!
             auto ts0 = std::chrono::steady_clock::now();
             auto& rs = rawPool[t.rawSlot];
-            {
-                VkDescriptorImageInfo iH{VK_NULL_HANDLE, t.heightView, VK_IMAGE_LAYOUT_GENERAL};
-                VkDescriptorImageInfo iY0{VK_NULL_HANDLE, rs.y0Mip0View, VK_IMAGE_LAYOUT_GENERAL};
-                VkDescriptorImageInfo iY1{VK_NULL_HANDLE, rs.y1Mip0View, VK_IMAGE_LAYOUT_GENERAL};
-                VkDescriptorBufferInfo bF{bufFeats.buf, 0, VK_WHOLE_SIZE};
-                VkWriteDescriptorSet w[4] = {
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsSynth, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iH, nullptr, nullptr},
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsSynth, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0, nullptr, nullptr},
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsSynth, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1, nullptr, nullptr},
-                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsSynth, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bF, nullptr},
-                };
-                vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
-
-                struct SynthPC { float ox, oz, size; uint32_t nFeats; int level, p0, p1, p2; } pc{};
-                pc.ox = t.originX; pc.oz = t.originZ; pc.size = t.size;
-                pc.nFeats = uint32_t(macroFeatures.size()); pc.level = t.level;
-
-                VkCommandBuffer cmd = begin_cmd();
-                // Transition Mip 0 -> GENERAL for compute write
-                barrier_img_mips(cmd, rs.y0Img, 0, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
-                barrier_img_mips(cmd, rs.y1Img, 0, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
-
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeSynth);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plSynth, 0, 1, &dsSynth, 0, nullptr);
-                vkCmdPushConstants(cmd, plSynth, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-                vkCmdDispatch(cmd, TILE_TEX_RES / 16, TILE_TEX_RES / 16, 1);
-
-                // Generate full mip chain (Mips 1..6) on GPU via hardware vkCmdBlitImage!
-                generate_raw_mips_cmd(cmd, rs.y0Img);
-                generate_raw_mips_cmd(cmd, rs.y1Img);
-                end_submit_wait(cmd);
-            }
-            auto ts1 = std::chrono::steady_clock::now();
-            st.synthMs += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+            dispatch_tile_synth(t, rs.y0Mip0View, rs.y1Mip0View, &rs);
+            st.synthMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
 
             // Set zero-branch identity PlanetMatGPU so the existing DirectBC7 shader reads raw RGBA8 directly!
             t.matGPU = make_identity_raw_mat();
@@ -1121,19 +905,18 @@ public:
         return cs;
     }
 
-    // Readback a specific leaf tile's heightfield to CPU so ground-level props sit flush on the terrain!
     std::vector<float> readback_tile_heights(int tileId) const {
         const auto& t = tiles[tileId];
-        VkCommandBuffer cmd = begin_cmd();
-        barrier_img(cmd, t.heightImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        VkCommandBuffer cmd = vku::begin_cmd(cmdBuf);
+        vku::barrier_img(cmd, t.heightImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         VkBufferImageCopy r{};
         r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         r.imageExtent = {TILE_TEX_RES, TILE_TEX_RES, 1};
         vkCmdCopyImageToBuffer(cmd, t.heightImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, bufReadback.buf, 1, &r);
-        barrier_img(cmd, t.heightImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
-        end_submit_wait(cmd);
+        vku::barrier_img(cmd, t.heightImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
+        vku::end_submit_wait(device, queue, fence, cmd);
 
         std::vector<float> out(TILE_TEX_RES * TILE_TEX_RES);
         void* p = nullptr;
@@ -1144,43 +927,29 @@ public:
         return out;
     }
 
-    // Query world height at (wx, wz) using cached CPU height arrays for leaf tiles
     float sample_world_height(float wx, float wz, const std::vector<std::vector<float>>& leafHeights) const {
-        // Pick finest leaf tile containing (wx, wz)
         int bestIdx = -1;
         float bestSize = 1e30f;
         for (size_t i = 0; i < tiles.size(); ++i) {
             const auto& t = tiles[i];
-            if (!t.isLeaf || leafHeights[i].empty()) continue;
-            if (wx >= t.originX && wx <= t.originX + t.size &&
-                wz >= t.originZ && wz <= t.originZ + t.size && t.size < bestSize) {
-                bestSize = t.size;
-                bestIdx = int(i);
-            }
+            if (t.isLeaf && !leafHeights[i].empty() && wx >= t.originX && wx <= t.originX + t.size &&
+                wz >= t.originZ && wz <= t.originZ + t.size && t.size < bestSize) { bestSize = t.size; bestIdx = int(i); }
         }
         if (bestIdx < 0) return 0.0f;
         const auto& t = tiles[bestIdx];
         const auto& h = leafHeights[bestIdx];
-        float u = (wx - t.originX) / t.size;
-        float v = (wz - t.originZ) / t.size;
-        float px = u * float(TILE_INNER_RES) + float(TILE_GUTTER) - 0.5f;
-        float py = v * float(TILE_INNER_RES) + float(TILE_GUTTER) - 0.5f;
+        float px = ((wx - t.originX) / t.size) * float(TILE_INNER_RES) + float(TILE_GUTTER) - 0.5f;
+        float py = ((wz - t.originZ) / t.size) * float(TILE_INNER_RES) + float(TILE_GUTTER) - 0.5f;
         int x0 = std::clamp(int(std::floor(px)), 0, TILE_TEX_RES - 2);
         int y0 = std::clamp(int(std::floor(py)), 0, TILE_TEX_RES - 2);
-        float fx = std::clamp(px - float(x0), 0.0f, 1.0f);
-        float fy = std::clamp(py - float(y0), 0.0f, 1.0f);
-        float h00 = h[y0 * TILE_TEX_RES + x0];
-        float h10 = h[y0 * TILE_TEX_RES + x0 + 1];
-        float h01 = h[(y0 + 1) * TILE_TEX_RES + x0];
-        float h11 = h[(y0 + 1) * TILE_TEX_RES + x0 + 1];
-        return (h00 * (1 - fx) + h10 * fx) * (1 - fy) + (h01 * (1 - fx) + h11 * fx) * fy;
+        float fx = std::clamp(px - float(x0), 0.0f, 1.0f), fy = std::clamp(py - float(y0), 0.0f, 1.0f);
+        return (h[y0*TILE_TEX_RES + x0]*(1 - fx) + h[y0*TILE_TEX_RES + x0 + 1]*fx)*(1 - fy)
+             + (h[(y0+1)*TILE_TEX_RES + x0]*(1 - fx) + h[(y0+1)*TILE_TEX_RES + x0 + 1]*fx)*fy;
     }
 
 private:
-    struct Buf { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; size_t size = 0; };
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
-    uint32_t qFamily = 0;
     VkQueue queue = VK_NULL_HANDLE;
     VkImageView scratchY0View = VK_NULL_HANDLE, scratchY1View = VK_NULL_HANDLE;
     bool initialized = false;
@@ -1191,13 +960,10 @@ private:
     VkSampler sampNearestClamp = VK_NULL_HANDLE;
     VkDescriptorPool descPool = VK_NULL_HANDLE;
 
-    Buf bufFeats, bufEdits, bufReadback;
-    VkDescriptorSetLayout dslHeight = VK_NULL_HANDLE, dslSynth = VK_NULL_HANDLE;
-    VkPipelineLayout plHeight = VK_NULL_HANDLE, plSynth = VK_NULL_HANDLE;
-    VkPipeline pipeHeight = VK_NULL_HANDLE, pipeSynth = VK_NULL_HANDLE;
+    vku::Buf bufFeats, bufEdits, bufReadback;
+    vku::CompPipe pHeight, pSynth;
     VkDescriptorSet dsHeight = VK_NULL_HANDLE, dsSynth = VK_NULL_HANDLE;
 
-    // Dynamic VRAM-driven uncompressed scratch pool (grows lazily up to live available GPU VRAM)
     bool hasMemBudgetExt = false;
     struct RawTileSlot {
         VkImage y0Img = VK_NULL_HANDLE, y1Img = VK_NULL_HANDLE;
@@ -1216,72 +982,43 @@ private:
         std::vector<VkExtensionProperties> exts(cnt);
         vkEnumerateDeviceExtensionProperties(pd, nullptr, &cnt, exts.data());
         hasMemBudgetExt = false;
-        for (const auto& e : exts) {
-            if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) {
-                hasMemBudgetExt = true;
-                break;
-            }
-        }
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) { hasMemBudgetExt = true; break; }
     }
 
     bool init_raw_slot(RawTileSlot& s) {
         auto makePlane = [&](VkImage& img, VkDeviceMemory& mem, VkImageView& mip0V, VkImageView& fullV) -> bool {
             VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_R8G8B8A8_UNORM;
-            ci.extent = {TILE_TEX_RES, TILE_TEX_RES, 1};
-            ci.mipLevels = RAW_TILE_MIPS; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
-            ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ci.extent = {TILE_TEX_RES, TILE_TEX_RES, 1}; ci.mipLevels = RAW_TILE_MIPS;
+            ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
             ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             if (vkCreateImage(device, &ci, nullptr, &img) != VK_SUCCESS) return false;
             VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(device, img, &mr);
             VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             ai.allocationSize = mr.size;
-            ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            if (vkAllocateMemory(device, &ai, nullptr, &mem) != VK_SUCCESS) {
-                vkDestroyImage(device, img, nullptr); img = VK_NULL_HANDLE;
-                return false;
-            }
+            ai.memoryTypeIndex = vku::find_mem(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (vkAllocateMemory(device, &ai, nullptr, &mem) != VK_SUCCESS) { vkDestroyImage(device, img, nullptr); img = VK_NULL_HANDLE; return false; }
             if (vkBindImageMemory(device, img, mem, 0) != VK_SUCCESS) return false;
-
-            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-            vi.image = img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R8G8B8A8_UNORM;
-            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            if (vkCreateImageView(device, &vi, nullptr, &mip0V) != VK_SUCCESS) return false;
-            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, RAW_TILE_MIPS, 0, 1};
-            if (vkCreateImageView(device, &vi, nullptr, &fullV) != VK_SUCCESS) return false;
+            mip0V = vku::make_view(device, img, VK_FORMAT_R8G8B8A8_UNORM, 0, 1);
+            fullV = vku::make_view(device, img, VK_FORMAT_R8G8B8A8_UNORM, 0, RAW_TILE_MIPS);
             return true;
         };
         if (!makePlane(s.y0Img, s.y0Mem, s.y0Mip0View, s.y0FullView) ||
-            !makePlane(s.y1Img, s.y1Mem, s.y1Mip0View, s.y1FullView)) {
-            destroy_raw_slot(s);
-            return false;
-        }
-        s.bytes = raw_slot_bytes_exact();
-        s.inUse = false;
-        s.ownerTile = -1;
+            !makePlane(s.y1Img, s.y1Mem, s.y1Mip0View, s.y1FullView)) { destroy_raw_slot(s); return false; }
+        s.bytes = raw_slot_bytes_exact(); s.inUse = false; s.ownerTile = -1;
         return true;
     }
 
     void destroy_raw_slot(RawTileSlot& s) {
-        if (s.y0Mip0View) { vkDestroyImageView(device, s.y0Mip0View, nullptr); s.y0Mip0View = VK_NULL_HANDLE; }
-        if (s.y0FullView) { vkDestroyImageView(device, s.y0FullView, nullptr); s.y0FullView = VK_NULL_HANDLE; }
-        if (s.y0Img)      { vkDestroyImage(device, s.y0Img, nullptr); s.y0Img = VK_NULL_HANDLE; }
-        if (s.y0Mem)      { vkFreeMemory(device, s.y0Mem, nullptr); s.y0Mem = VK_NULL_HANDLE; }
-        if (s.y1Mip0View) { vkDestroyImageView(device, s.y1Mip0View, nullptr); s.y1Mip0View = VK_NULL_HANDLE; }
-        if (s.y1FullView) { vkDestroyImageView(device, s.y1FullView, nullptr); s.y1FullView = VK_NULL_HANDLE; }
-        if (s.y1Img)      { vkDestroyImage(device, s.y1Img, nullptr); s.y1Img = VK_NULL_HANDLE; }
-        if (s.y1Mem)      { vkFreeMemory(device, s.y1Mem, nullptr); s.y1Mem = VK_NULL_HANDLE; }
-        s.bytes = 0;
-        s.inUse = false;
-        s.ownerTile = -1;
+        for (auto* v : {&s.y0Mip0View, &s.y0FullView, &s.y1Mip0View, &s.y1FullView}) if (*v) { vkDestroyImageView(device, *v, nullptr); *v = VK_NULL_HANDLE; }
+        for (auto* i : {&s.y0Img, &s.y1Img}) if (*i) { vkDestroyImage(device, *i, nullptr); *i = VK_NULL_HANDLE; }
+        for (auto* m : {&s.y0Mem, &s.y1Mem}) if (*m) { vkFreeMemory(device, *m, nullptr); *m = VK_NULL_HANDLE; }
+        s.bytes = 0; s.inUse = false; s.ownerTile = -1;
     }
 
-    void destroy_raw_tile_pool() {
-        for (auto& s : rawPool) destroy_raw_slot(s);
-        rawPool.clear();
-    }
+    void destroy_raw_tile_pool() { for (auto& s : rawPool) destroy_raw_slot(s); rawPool.clear(); }
 
     int find_free_allocated_raw_slot() const {
         for (size_t i = 0; i < rawPool.size(); ++i)
@@ -1290,67 +1027,38 @@ private:
     }
 
     int acquire_or_grow_raw_slot() {
-        // 1. Reuse any already-allocated free slot (zero Vulkan allocation cost)
         int slot = find_free_allocated_raw_slot();
         if (slot >= 0) return slot;
-
-        // 2. Check live GPU VRAM headroom (no arbitrary slot cap!)
         VramBudget vb = query_vram_budget();
         if (vb.freeBytes <= vb.reserveBytes + raw_slot_bytes_exact()) return -1;
-
-        // 3. Reuse an empty vector entry or append a new one lazily
         int emptyIdx = -1;
-        for (size_t i = 0; i < rawPool.size(); ++i) {
-            if (!rawPool[i].inUse && rawPool[i].y0Img == VK_NULL_HANDLE) {
-                emptyIdx = int(i);
-                break;
-            }
-        }
-        if (emptyIdx < 0) {
-            rawPool.emplace_back();
-            emptyIdx = int(rawPool.size()) - 1;
-        }
-        if (!init_raw_slot(rawPool[emptyIdx])) return -1;
-        return emptyIdx;
-    }
-
-    int find_oldest_hot_tile() const {
-        int best = -1;
-        uint64_t bestFrame = UINT64_MAX;
-        for (const auto& t : tiles) {
-            if (t.isLeaf && t.isUncompressed && t.rawSlot >= 0 && t.lastTouchedFrame < bestFrame) {
-                bestFrame = t.lastTouchedFrame;
-                best = t.id;
-            }
-        }
-        return best;
+        for (size_t i = 0; i < rawPool.size(); ++i)
+            if (!rawPool[i].inUse && rawPool[i].y0Img == VK_NULL_HANDLE) { emptyIdx = int(i); break; }
+        if (emptyIdx < 0) { rawPool.emplace_back(); emptyIdx = int(rawPool.size()) - 1; }
+        return init_raw_slot(rawPool[emptyIdx]) ? emptyIdx : -1;
     }
 
     int find_compaction_candidate(uint64_t curFrame, uint64_t cooldownFrames) const {
-        int best = -1;
-        uint64_t bestFrame = UINT64_MAX;
-        for (const auto& t : tiles) {
+        int best = -1; uint64_t bestFrame = UINT64_MAX;
+        for (const auto& t : tiles)
             if (t.isLeaf && t.isUncompressed && t.rawSlot >= 0 &&
-                curFrame >= t.lastTouchedFrame + cooldownFrames &&
-                t.lastTouchedFrame < bestFrame) {
-                bestFrame = t.lastTouchedFrame;
-                best = t.id;
+                curFrame >= t.lastTouchedFrame + cooldownFrames && t.lastTouchedFrame < bestFrame) {
+                bestFrame = t.lastTouchedFrame; best = t.id;
             }
-        }
         return best;
     }
+    int find_oldest_hot_tile() const { return find_compaction_candidate(UINT64_MAX, 0); }
 
     void dispatch_tile_height(QuadTile& t, float freq, float amp) {
         VkImageView pView = (t.parentId >= 0) ? tiles[t.parentId].heightView : t.heightView;
         VkDescriptorImageInfo iPar{sampNearestClamp, pView, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo iDst{VK_NULL_HANDLE, t.heightView, VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorBufferInfo bF{bufFeats.buf, 0, VK_WHOLE_SIZE};
-        VkDescriptorBufferInfo bE{bufEdits.buf, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet w[4] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHeight, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iPar, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHeight, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iDst, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHeight, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bF, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsHeight, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bE, nullptr},
+        VkDescriptorBufferInfo bF{bufFeats.buf, 0, VK_WHOLE_SIZE}, bE{bufEdits.buf, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w[] = {
+            vku::w_img(dsHeight, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iPar),
+            vku::w_img(dsHeight, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iDst),
+            vku::w_buf(dsHeight, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bF),
+            vku::w_buf(dsHeight, 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bE),
         };
         vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
 
@@ -1358,48 +1066,96 @@ private:
             float ox, oz, size; int level;
             float pux, puz, pscale; uint32_t nFeats;
             uint32_t nEdits; int hasParent; float freq, amp;
-        } pc{};
-        pc.ox = t.originX; pc.oz = t.originZ; pc.size = t.size; pc.level = t.level;
+        } pc{t.originX, t.originZ, t.size, t.level, 0, 0, 0, uint32_t(macroFeatures.size()),
+             uint32_t(dynamicEdits.size()), 0, freq, amp};
         if (t.parentId >= 0) {
             const auto& pt = tiles[t.parentId];
             pc.pux = (t.originX - pt.originX) / pt.size;
             pc.puz = (t.originZ - pt.originZ) / pt.size;
-            pc.pscale = t.size / pt.size;
-            pc.hasParent = 1;
+            pc.pscale = t.size / pt.size; pc.hasParent = 1;
         }
-        pc.nFeats = uint32_t(macroFeatures.size());
-        pc.nEdits = uint32_t(dynamicEdits.size());
-        pc.freq = freq; pc.amp = amp;
-
-        VkCommandBuffer cmd = begin_cmd();
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeHeight);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, plHeight, 0, 1, &dsHeight, 0, nullptr);
-        vkCmdPushConstants(cmd, plHeight, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        VkCommandBuffer cmd = vku::begin_cmd(cmdBuf);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pHeight.pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pHeight.pl, 0, 1, &dsHeight, 0, nullptr);
+        vkCmdPushConstants(cmd, pHeight.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(cmd, TILE_TEX_RES / 16, TILE_TEX_RES / 16, 1);
-        end_submit_wait(cmd);
+        vku::end_submit_wait(device, queue, fence, cmd);
+    }
+
+    void dispatch_tile_synth(QuadTile& t, VkImageView dstY0, VkImageView dstY1, RawTileSlot* rawMipsTarget) {
+        VkDescriptorImageInfo iH{VK_NULL_HANDLE, t.heightView, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo iY0{VK_NULL_HANDLE, dstY0, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorImageInfo iY1{VK_NULL_HANDLE, dstY1, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo bF{bufFeats.buf, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w[] = {
+            vku::w_img(dsSynth, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iH),
+            vku::w_img(dsSynth, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY0),
+            vku::w_img(dsSynth, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iY1),
+            vku::w_buf(dsSynth, 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &bF),
+        };
+        vkUpdateDescriptorSets(device, 4, w, 0, nullptr);
+
+        struct SynthPC { float ox, oz, size; uint32_t nFeats; int level, p0, p1, p2; }
+        pc{t.originX, t.originZ, t.size, uint32_t(macroFeatures.size()), t.level, 0, 0, 0};
+
+        VkCommandBuffer cmd = vku::begin_cmd(cmdBuf);
+        if (rawMipsTarget) {
+            vku::barrier_img(cmd, rawMipsTarget->y0Img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+            vku::barrier_img(cmd, rawMipsTarget->y1Img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pSynth.pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pSynth.pl, 0, 1, &dsSynth, 0, nullptr);
+        vkCmdPushConstants(cmd, pSynth.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, TILE_TEX_RES / 16, TILE_TEX_RES / 16, 1);
+        if (rawMipsTarget) {
+            generate_raw_mips_cmd(cmd, rawMipsTarget->y0Img);
+            generate_raw_mips_cmd(cmd, rawMipsTarget->y1Img);
+        }
+        vku::end_submit_wait(device, queue, fence, cmd);
+    }
+
+    uint64_t encode_tile_bc7(QuadTile& t, jtc::JtcDirectBC7GpuEncoder& enc, double rdLambda,
+                             bool toksvigNormals, VkImage srcY0, VkImage srcY1) {
+        auto allocTile = [&](int chosenDiv, int numMips0, int w1, int h1, int numMips1,
+                             VkImage& p0, VkImageView& v0, VkImage& p1, VkImageView& v1) {
+            t.chosenDiv = chosenDiv;
+            for (auto* v : {&t.bc7P0View, &t.bc7P1View}) if (*v) { vkDestroyImageView(device, *v, nullptr); *v = VK_NULL_HANDLE; }
+            for (auto* i : {&t.bc7P0Img,  &t.bc7P1Img})  if (*i) { vkDestroyImage(device, *i, nullptr); *i = VK_NULL_HANDLE; }
+            for (auto* m : {&t.bc7P0Mem,  &t.bc7P1Mem})  if (*m) { vkFreeMemory(device, *m, nullptr); *m = VK_NULL_HANDLE; }
+            auto im0 = vku::create_img(pd, device, TILE_TEX_RES, TILE_TEX_RES, VK_FORMAT_BC7_UNORM_BLOCK,
+                                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(numMips0));
+            auto im1 = vku::create_img(pd, device, uint32_t(w1), uint32_t(h1), VK_FORMAT_BC7_UNORM_BLOCK,
+                                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, uint32_t(numMips1));
+            t.bc7P0Img = p0 = im0.img; t.bc7P0Mem = im0.mem; t.bc7P0View = v0 = im0.view;
+            t.bc7P1Img = p1 = im1.img; t.bc7P1Mem = im1.mem; t.bc7P1View = v1 = im1.view;
+        };
+        uint64_t bytes = enc.encode_from_gpu_images_adaptive(
+            TILE_TEX_RES, TILE_TEX_RES, /*hasCh7=*/true, rdLambda, allocTile,
+            t.matGPU.M0, t.matGPU.M1, t.matGPU.bias, &t.chosenDiv,
+            toksvigNormals, t.matGPU.latMean0, t.matGPU.latMean1, srcY0, srcY1);
+        t.matGPU.flags = 1u;
+        return bytes;
     }
 
     void generate_raw_mips_cmd(VkCommandBuffer cmd, VkImage img) const {
-        barrier_img_mips(cmd, img, 0, 1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        barrier_img_mips(cmd, img, 1, RAW_TILE_MIPS - 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        vku::barrier_img(cmd, img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, 0, 1);
+        vku::barrier_img(cmd, img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         0, VK_ACCESS_TRANSFER_WRITE_BIT, 1, RAW_TILE_MIPS - 1);
         int mw = TILE_TEX_RES, mh = TILE_TEX_RES;
         for (uint32_t m = 1; m < RAW_TILE_MIPS; ++m) {
             int nw = std::max(1, mw >> 1), nh = std::max(1, mh >> 1);
             VkImageBlit bl{};
-            bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 0, 1};
-            bl.srcOffsets[1] = {mw, mh, 1};
-            bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
-            bl.dstOffsets[1] = {nw, nh, 1};
+            bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 0, 1}; bl.srcOffsets[1] = {mw, mh, 1};
+            bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};     bl.dstOffsets[1] = {nw, nh, 1};
             vkCmdBlitImage(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
-            barrier_img_mips(cmd, img, m, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            vku::barrier_img(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, m, 1);
             mw = nw; mh = nh;
         }
-        barrier_img_mips(cmd, img, 0, RAW_TILE_MIPS, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
+        vku::barrier_img(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT, 0, RAW_TILE_MIPS);
     }
 
     double compact_single_tile(int tid, jtc::JtcDirectBC7GpuEncoder& enc, double rdLambda, bool toksvigNormals) {
@@ -1407,211 +1163,58 @@ private:
         auto& rs = rawPool[t.rawSlot];
         auto t0 = std::chrono::steady_clock::now();
 
-        // Transition Mip 0 from SHADER_READ_ONLY_OPTIMAL -> GENERAL so encoder copies zero-copy on GPU!
-        {
-            VkCommandBuffer cmd = begin_cmd();
-            barrier_img_mips(cmd, rs.y0Img, 0, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                             VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            barrier_img_mips(cmd, rs.y1Img, 0, 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                             VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            end_submit_wait(cmd);
-        }
+        VkCommandBuffer cmd = vku::begin_cmd(cmdBuf);
+        vku::barrier_img(cmd, rs.y0Img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        vku::barrier_img(cmd, rs.y1Img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                         VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        vku::end_submit_wait(device, queue, fence, cmd);
 
-        auto allocTile = [&](int chosenDiv, int numMips0, int w1, int h1, int numMips1,
-                             VkImage& p0, VkImageView& v0, VkImage& p1, VkImageView& v1) {
-            t.chosenDiv = chosenDiv;
-            if (t.bc7P0View) vkDestroyImageView(device, t.bc7P0View, nullptr);
-            if (t.bc7P0Img)  vkDestroyImage(device, t.bc7P0Img, nullptr);
-            if (t.bc7P0Mem)  vkFreeMemory(device, t.bc7P0Mem, nullptr);
-            if (t.bc7P1View) vkDestroyImageView(device, t.bc7P1View, nullptr);
-            if (t.bc7P1Img)  vkDestroyImage(device, t.bc7P1Img, nullptr);
-            if (t.bc7P1Mem)  vkFreeMemory(device, t.bc7P1Mem, nullptr);
-            create_bc7_img(TILE_TEX_RES, TILE_TEX_RES, uint32_t(numMips0), t.bc7P0Img, t.bc7P0Mem, t.bc7P0View);
-            create_bc7_img(uint32_t(w1), uint32_t(h1), uint32_t(numMips1), t.bc7P1Img, t.bc7P1Mem, t.bc7P1View);
-            p0 = t.bc7P0Img; v0 = t.bc7P0View; p1 = t.bc7P1Img; v1 = t.bc7P1View;
-        };
-        t.bc7Bytes = enc.encode_from_gpu_images_adaptive(
-            TILE_TEX_RES, TILE_TEX_RES, /*hasCh7=*/true, rdLambda, allocTile,
-            t.matGPU.M0, t.matGPU.M1, t.matGPU.bias, &t.chosenDiv,
-            toksvigNormals, t.matGPU.latMean0, t.matGPU.latMean1, rs.y0Img, rs.y1Img);
+        t.bc7Bytes = encode_tile_bc7(t, enc, rdLambda, toksvigNormals, rs.y0Img, rs.y1Img);
         t.matGPU.tex0Idx = uint32_t(t.texSlotP0);
         t.matGPU.tex1Idx = uint32_t(t.texSlotP1);
-        t.matGPU.flags = 1u;
-
-        // Release uncompressed scratch slot immediately back to pool!
-        rs.inUse = false;
-        rs.ownerTile = -1;
-        t.rawSlot = -1;
-        t.isUncompressed = false;
-
-        auto t1 = std::chrono::steady_clock::now();
-        return std::chrono::duration<double, std::milli>(t1 - t0).count();
-    }
-
-    void barrier_img_mips(VkCommandBuffer cmd, VkImage img, uint32_t baseMip, uint32_t mipCount,
-                          VkImageLayout oldL, VkImageLayout newL, VkAccessFlags srcA, VkAccessFlags dstA) const {
-        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        b.srcAccessMask = srcA; b.dstAccessMask = dstA;
-        b.oldLayout = oldL; b.newLayout = newL;
-        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = img; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, baseMip, mipCount, 0, 1};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        rs.inUse = false; rs.ownerTile = -1; t.rawSlot = -1; t.isUncompressed = false;
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
     int add_tile(int parentId, int level, int slot, float ox, float oz, float sz) {
         QuadTile t{};
-        t.id = int(tiles.size());
-        t.parentId = parentId;
-        t.level = level;
-        t.childSlot = slot;
-        t.originX = ox; t.originZ = oz; t.size = sz;
-        t.dirty = true; t.isLeaf = true;
-
-        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ci.imageType = VK_IMAGE_TYPE_2D;
-        ci.format = VK_FORMAT_R32G32_SFLOAT;
-        ci.extent = {TILE_TEX_RES, TILE_TEX_RES, 1};
-        ci.mipLevels = 1; ci.arrayLayers = 1; ci.samples = VK_SAMPLE_COUNT_1_BIT;
-        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        VK_CHECK(vkCreateImage(device, &ci, nullptr, &t.heightImg));
-        VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(device, t.heightImg, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size;
-        ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &t.heightMem));
-        VK_CHECK(vkBindImageMemory(device, t.heightImg, t.heightMem, 0));
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = t.heightImg; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R32G32_SFLOAT;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VK_CHECK(vkCreateImageView(device, &vi, nullptr, &t.heightView));
-
-        VkCommandBuffer cmd = begin_cmd();
-        barrier_img(cmd, t.heightImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
-                    VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
-        end_submit_wait(cmd);
-
+        t.id = int(tiles.size()); t.parentId = parentId; t.level = level; t.childSlot = slot;
+        t.originX = ox; t.originZ = oz; t.size = sz; t.dirty = true; t.isLeaf = true;
+        auto him = vku::create_img(pd, device, TILE_TEX_RES, TILE_TEX_RES, VK_FORMAT_R32G32_SFLOAT,
+                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        t.heightImg = him.img; t.heightMem = him.mem; t.heightView = him.view;
+        VkCommandBuffer cmd = vku::begin_cmd(cmdBuf);
+        vku::barrier_img(cmd, t.heightImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                         VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+        vku::end_submit_wait(device, queue, fence, cmd);
         tiles.push_back(t);
         return t.id;
     }
 
     void subdivide_tile(int idx) {
         tiles[idx].isLeaf = false;
-        float ox = tiles[idx].originX;
-        float oz = tiles[idx].originZ;
-        float hs = tiles[idx].size * 0.5f;
+        float ox = tiles[idx].originX, oz = tiles[idx].originZ, hs = tiles[idx].size * 0.5f;
         int lv = tiles[idx].level + 1;
-        add_tile(idx, lv, 0, ox,      oz,      hs);
-        add_tile(idx, lv, 1, ox + hs, oz,      hs);
-        add_tile(idx, lv, 2, ox,      oz + hs, hs);
-        add_tile(idx, lv, 3, ox + hs, oz + hs, hs);
+        add_tile(idx, lv, 0, ox, oz, hs);      add_tile(idx, lv, 1, ox + hs, oz, hs);
+        add_tile(idx, lv, 2, ox, oz + hs, hs); add_tile(idx, lv, 3, ox + hs, oz + hs, hs);
     }
 
-    // Build a clean crack-free nested quadtree from 4096 m root down to 128 m ground-level showcase tiles!
-    // Every tile subdivided has all 4 quadrants populated, giving 16 rendered leaf tiles covering the entire
-    // 4096 m x 4096 m planetary sector with 16x higher density right around the ground-level showcase (0, 0).
     void build_cascaded_hierarchy() {
         tiles.clear();
-        // Level 0: [-2048, +2048] (size 4096 m)
-        int root = add_tile(-1, 0, 0, -2048.0f, -2048.0f, 4096.0f);
-        subdivide_tile(root); // Level 1: 4 tiles (2048 m), indices 1..4
-
-        // Subdivide all 4 Level-1 tiles so Level 2 has 16 tiles (1024 m), then subdivide the 4 central
-        // Level-2 tiles around (0,0) down to Level 3 (512 m), then the 4 central Level-3 tiles down to
-        // Level 4 (256 m), and the 4 central Level-4 tiles down to Level 5 (128 m -> ~0.5 m/texel!).
+        subdivide_tile(add_tile(-1, 0, 0, -2048.0f, -2048.0f, 4096.0f));
         auto subdivide_near_origin = [&](int targetLevel, float maxDist) {
             std::vector<int> toSplit;
-            for (const auto& t : tiles) {
-                if (t.level == targetLevel && t.isLeaf) {
-                    float cx = t.originX + t.size * 0.5f;
-                    float cz = t.originZ + t.size * 0.5f;
-                    if (std::abs(cx) <= maxDist && std::abs(cz) <= maxDist)
-                        toSplit.push_back(t.id);
-                }
-            }
+            for (const auto& t : tiles)
+                if (t.level == targetLevel && t.isLeaf &&
+                    std::abs(t.originX + t.size * 0.5f) <= maxDist && std::abs(t.originZ + t.size * 0.5f) <= maxDist)
+                    toSplit.push_back(t.id);
             for (int id : toSplit) subdivide_tile(id);
         };
-
-        subdivide_near_origin(1, 1500.0f); // Level 2: 1024m tiles (full coverage)
-        subdivide_near_origin(2,  700.0f); // Level 3: 512m tiles around [-1024, +1024]
-        subdivide_near_origin(3,  350.0f); // Level 4: 256m tiles around [-512, +512]
-        subdivide_near_origin(4,  180.0f); // Level 5: 128m tiles around [-256, +256]
-    }
-
-    uint32_t find_mem(uint32_t bits, VkMemoryPropertyFlags props) const {
-        VkPhysicalDeviceMemoryProperties mp{};
-        vkGetPhysicalDeviceMemoryProperties(pd, &mp);
-        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
-            if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & props) == props) return i;
-        throw std::runtime_error("PlanetQuadtree: no matching memory type");
-    }
-
-    Buf create_buf(size_t sz, VkBufferUsageFlags usage, VkMemoryPropertyFlags props) const {
-        Buf b{}; b.size = sz;
-        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        ci.size = sz; ci.usage = usage; ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        VK_CHECK(vkCreateBuffer(device, &ci, nullptr, &b.buf));
-        VkMemoryRequirements mr{}; vkGetBufferMemoryRequirements(device, b.buf, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size; ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, props);
-        VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &b.mem));
-        VK_CHECK(vkBindBufferMemory(device, b.buf, b.mem, 0));
-        return b;
-    }
-
-    void destroy_buf(Buf& b) const {
-        if (b.buf) vkDestroyBuffer(device, b.buf, nullptr);
-        if (b.mem) vkFreeMemory(device, b.mem, nullptr);
-        b = {};
-    }
-
-    void create_bc7_img(uint32_t w, uint32_t h, uint32_t mips,
-                        VkImage& img, VkDeviceMemory& mem, VkImageView& view) const {
-        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ci.imageType = VK_IMAGE_TYPE_2D; ci.format = VK_FORMAT_BC7_UNORM_BLOCK;
-        ci.extent = {w, h, 1}; ci.mipLevels = mips; ci.arrayLayers = 1;
-        ci.samples = VK_SAMPLE_COUNT_1_BIT; ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        VK_CHECK(vkCreateImage(device, &ci, nullptr, &img));
-        VkMemoryRequirements mr{}; vkGetImageMemoryRequirements(device, img, &mr);
-        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        ai.allocationSize = mr.size;
-        ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        VK_CHECK(vkAllocateMemory(device, &ai, nullptr, &mem));
-        VK_CHECK(vkBindImageMemory(device, img, mem, 0));
-        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vi.image = img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_BC7_UNORM_BLOCK;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1};
-        VK_CHECK(vkCreateImageView(device, &vi, nullptr, &view));
-    }
-
-    VkCommandBuffer begin_cmd() const {
-        VK_CHECK(vkResetCommandBuffer(cmdBuf, 0));
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        VK_CHECK(vkBeginCommandBuffer(cmdBuf, &bi));
-        return cmdBuf;
-    }
-
-    void end_submit_wait(VkCommandBuffer cmd) const {
-        VK_CHECK(vkEndCommandBuffer(cmd));
-        VK_CHECK(vkResetFences(device, 1, &fence));
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
-        VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
-        VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
-    }
-
-    void barrier_img(VkCommandBuffer cmd, VkImage img, VkImageLayout oldL, VkImageLayout newL,
-                     VkAccessFlags srcA, VkAccessFlags dstA) const {
-        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-        b.srcAccessMask = srcA; b.dstAccessMask = dstA;
-        b.oldLayout = oldL; b.newLayout = newL;
-        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = img; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        subdivide_near_origin(1, 1500.0f);
+        subdivide_near_origin(2,  700.0f);
+        subdivide_near_origin(3,  350.0f);
+        subdivide_near_origin(4,  180.0f);
     }
 };
 
